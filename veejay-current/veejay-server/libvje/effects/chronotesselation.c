@@ -20,6 +20,7 @@
 
  
 #include "common.h"
+#include "chronotesselation.h"
 #include <math.h>
 #include <stdint.h>
 #include <veejaycore/vjmem.h>
@@ -40,6 +41,16 @@
 #define P_COLOR_SHIFT      11 
 #define P_GRID_DENSITY     12 
 
+#define CT_MAX_THICKNESS 16
+
+typedef struct {
+    int16_t sx;
+    int16_t sy;
+    int16_t u;
+    int16_t v;
+    int luma;
+} ct_splat_t;
+
 typedef struct {
     int w;
     int h;
@@ -58,6 +69,12 @@ typedef struct {
     uint8_t *trail_y;
     uint8_t *trail_u;
     uint8_t *trail_v;
+
+    ct_splat_t *splat;   /* projected points, one slice of w entries per grid row */
+    int *row_count;      /* valid points per grid row */
+    int *bucket_start;   /* per screen-row bucket offsets into order[] */
+    int *bucket_cur;
+    int *order;          /* splat indices sorted by screen row, grid order within */
 
     float eff_feedback_mix;
     float eff_yaw_speed;
@@ -195,8 +212,13 @@ void *chronotesselation_malloc(int w, int h)
 
     size_t total_u8 = (size_t) c->len * 6;
     c->prev_y = (uint8_t *) vj_malloc(total_u8);
-    if (!c->prev_y) {
-        free(c);
+    c->splat = (ct_splat_t *) vj_malloc(sizeof(ct_splat_t) * (size_t) c->len);
+    c->order = (int *) vj_malloc(sizeof(int) * (size_t) c->len);
+    c->row_count = (int *) vj_calloc(sizeof(int) * (size_t) h);
+    c->bucket_start = (int *) vj_calloc(sizeof(int) * (size_t) (h + CT_MAX_THICKNESS + 1));
+    c->bucket_cur = (int *) vj_calloc(sizeof(int) * (size_t) (h + CT_MAX_THICKNESS + 1));
+    if (!c->prev_y || !c->splat || !c->order || !c->row_count || !c->bucket_start || !c->bucket_cur) {
+        chronotesselation_free(c);
         return NULL;
     }
 
@@ -219,7 +241,12 @@ void *chronotesselation_malloc(int w, int h)
 void chronotesselation_free(void *ptr)
 {
     chronotesselation_t *c = (chronotesselation_t *) ptr;
-    free(c->prev_y); 
+    free(c->prev_y);
+    free(c->splat);
+    free(c->order);
+    free(c->row_count);
+    free(c->bucket_start);
+    free(c->bucket_cur);
     free(c);
 }
 
@@ -291,7 +318,7 @@ void chronotesselation_apply(void *ptr, VJFrame *frame, int *args)
 
     int fb_alpha = (int)(c->eff_feedback_mix * 2.56f);
     int interval = clampi((int)(c->eff_interval + 0.5f), 1, 64);
-    int thickness = clampi((int)(c->eff_thickness + 0.5f), 1, 16);
+    int thickness = clampi((int)(c->eff_thickness + 0.5f), 1, CT_MAX_THICKNESS);
     int step_size = clampi((int)(c->eff_grid_density + 0.5f), 1, 16);
     
     float f_pitch = (c->eff_pitch / 1000.0f) * M_PI;
@@ -367,25 +394,40 @@ void chronotesselation_apply(void *ptr, VJFrame *frame, int *args)
         V[i] = 128;
     }
 
-    #pragma omp for schedule(static)
-    for (int y = step_size; y < h - step_size; y += step_size) {
-        
+    /* Splatting runs in three phases so that every output pixel is written by
+       exactly one thread, in an order that does not depend on the team size:
+       1. project each grid row into its own slice of c->splat (disjoint),
+       2. bucket the projected points by screen row (serial, sparse),
+       3. each thread renders the output rows it owns from the buckets. */
+    const int grid_rows = (h - 2 * step_size > 0) ? ((h - 2 * step_size - 1) / step_size) + 1 : 0;
+    const int nbuckets = h + thickness - 1;
+    ct_splat_t *restrict splat = c->splat;
+    int *restrict row_count = c->row_count;
+    int *restrict bucket_start = c->bucket_start;
+    int *restrict bucket_cur = c->bucket_cur;
+    int *restrict order = c->order;
+
+    #pragma omp for schedule(dynamic, 8)
+    for (int gy = 0; gy < grid_rows; gy++) {
+        const int y = step_size + gy * step_size;
         float cy = ((float)y / h) - 0.5f;
-        
+        ct_splat_t *out = splat + (size_t)gy * w;
+        int n = 0;
+
         for (int x = step_size; x < w - step_size; x += step_size) {
             int i = y * w + x;
             int z_int = c->height[i];
-            
+
             if (z_int > 24) {
                 int z_l = c->height[i - 1];
                 int z_u = c->height[(y - 1) * w + x];
-                
+
                 int c_curr = z_int / interval;
-                
+
                 if (c_curr != (z_l / interval) || c_curr != (z_u / interval)) {
-                    
+
                     float cx = (((float)x / w) - 0.5f) * aspect;
-                    
+
                     float orig_z = ((float)z_int / 255.0f) * z_mult;
 
                     float rx = cx * cos_y - cy * sin_y;
@@ -393,45 +435,112 @@ void chronotesselation_apply(void *ptr, VJFrame *frame, int *args)
                     float rz = orig_z;
 
                     float px = rx;
-                    float py = ry * cos_p - rz * sin_p;
-                    float pz = ry * sin_p + rz * cos_p; 
-                    
-                    float cam_dist = 1.8f; 
+                    float proj_y = ry * cos_p - rz * sin_p;
+                    float pz = ry * sin_p + rz * cos_p;
+
+                    float cam_dist = 1.8f;
                     float final_z = pz + cam_dist;
 
-                    int sx = (int)(((px * fov) / final_z) * w) + (w / 2);
-                    int sy = (int)(((py * fov) / final_z) * h) + (h / 2);
+                    float fsx = ((px * fov) / final_z) * w;
+                    float fsy = ((proj_y * fov) / final_z) * h;
 
-                    for(int dy = 0; dy < thickness; dy++) {
-                        for(int dx = 0; dx < thickness; dx++) {
-                            int draw_x = sx + dx;
-                            int draw_y = sy + dy;
+                    if (!(fabsf(fsx) < 1.0e6f) || !(fabsf(fsy) < 1.0e6f))
+                        continue;
 
-                            if (draw_x >= 0 && draw_x < w && draw_y >= 0 && draw_y < h) {
-                                
-                                float dist_to_scan = fabsf(orig_z - scan_z);
-                                float scan_intensity = fmaxf(0.0f, 1.0f - (dist_to_scan / 0.15f)); 
-                                
-                                float depth_fade = fmaxf(0.0f, 1.0f - ((final_z - 0.5f) / 2.5f));
+                    int sx = (int)fsx + (w / 2);
+                    int sy = (int)fsy + (h / 2);
 
-                                float base_glow = 0.5f;
-                                float final_intensity = (base_glow + scan_intensity * 0.5f) * depth_fade;
-                                int plot_luma = (int)(final_intensity * 255.0f);
-                                
-                                int out_idx = draw_y * w + draw_x;
-                                
-                                int current_y = tr_y[out_idx];
-                                tr_y[out_idx] = sf_u8(current_y + plot_luma);
+                    if (sx + thickness <= 0 || sx >= w || sy + thickness <= 0 || sy >= h)
+                        continue;
 
-                                float hue = ((float)z_int / 255.0f) * M_PI * 4.0f + shift_rad;
-                                int u_col = 128 + (int)(cosf(hue) * chroma_q);
-                                int v_col = 128 + (int)(sinf(hue) * chroma_q);
+                    float dist_to_scan = fabsf(orig_z - scan_z);
+                    float scan_intensity = fmaxf(0.0f, 1.0f - (dist_to_scan / 0.15f));
 
-                                tr_u[out_idx] = sf_u8( sf_blend(tr_u[out_idx], u_col, plot_luma) );
-                                tr_v[out_idx] = sf_u8( sf_blend(tr_v[out_idx], v_col, plot_luma) );
-                            }
-                        }
-                    }
+                    float depth_fade = fmaxf(0.0f, 1.0f - ((final_z - 0.5f) / 2.5f));
+
+                    float base_glow = 0.5f;
+                    float final_intensity = (base_glow + scan_intensity * 0.5f) * depth_fade;
+
+                    float hue = ((float)z_int / 255.0f) * M_PI * 4.0f + shift_rad;
+
+                    out[n].sx = (int16_t) sx;
+                    out[n].sy = (int16_t) sy;
+                    out[n].u = (int16_t) (128 + (int)(cosf(hue) * chroma_q));
+                    out[n].v = (int16_t) (128 + (int)(sinf(hue) * chroma_q));
+                    out[n].luma = (int)(final_intensity * 255.0f);
+                    n++;
+                }
+            }
+        }
+        row_count[gy] = n;
+    }
+
+    #pragma omp single
+    {
+        memset(bucket_start, 0, sizeof(int) * (size_t)(nbuckets + 1));
+        for (int gy = 0; gy < grid_rows; gy++) {
+            const ct_splat_t *in = splat + (size_t)gy * w;
+            for (int n = 0; n < row_count[gy]; n++)
+                bucket_start[in[n].sy + thickness]++;
+        }
+        for (int b = 0; b < nbuckets; b++) {
+            bucket_start[b + 1] += bucket_start[b];
+            bucket_cur[b] = bucket_start[b];
+        }
+        for (int gy = 0; gy < grid_rows; gy++) {
+            const ct_splat_t *in = splat + (size_t)gy * w;
+            for (int n = 0; n < row_count[gy]; n++)
+                order[bucket_cur[in[n].sy + thickness - 1]++] = gy * w + n;
+        }
+    }
+
+    /* bucket b holds splats with top row b - (thickness - 1); row r is
+       covered by buckets r .. r + thickness - 1 */
+    #pragma omp for schedule(dynamic, 8)
+    for (int r = 0; r < h; r++) {
+        uint8_t *ry_out = tr_y + (size_t)r * w;
+        uint8_t *ru_out = tr_u + (size_t)r * w;
+        uint8_t *rv_out = tr_v + (size_t)r * w;
+        const int b_hi = (r + thickness - 1 < nbuckets - 1) ? r + thickness - 1 : nbuckets - 1;
+
+        /* merge the buckets touching this row by grid index, so the splats
+           land in the same order as a plain serial scan of the grid */
+        int cur[CT_MAX_THICKNESS];
+        int end[CT_MAX_THICKNESS];
+        int nlist = 0;
+
+        for (int b = r; b <= b_hi; b++) {
+            if (bucket_start[b] < bucket_start[b + 1]) {
+                cur[nlist] = bucket_start[b];
+                end[nlist] = bucket_start[b + 1];
+                nlist++;
+            }
+        }
+
+        while (nlist > 0) {
+            int sel = 0;
+            for (int j = 1; j < nlist; j++) {
+                if (order[cur[j]] < order[cur[sel]])
+                    sel = j;
+            }
+
+            const ct_splat_t *sp = &splat[order[cur[sel]]];
+
+            if (++cur[sel] == end[sel]) {
+                nlist--;
+                cur[sel] = cur[nlist];
+                end[sel] = end[nlist];
+            }
+
+            {
+                const int x0 = sp->sx > 0 ? sp->sx : 0;
+                const int x1 = (sp->sx + thickness < w) ? sp->sx + thickness : w;
+                const int plot_luma = sp->luma;
+
+                for (int draw_x = x0; draw_x < x1; draw_x++) {
+                    ry_out[draw_x] = sf_u8(ry_out[draw_x] + plot_luma);
+                    ru_out[draw_x] = sf_u8( sf_blend(ru_out[draw_x], sp->u, plot_luma) );
+                    rv_out[draw_x] = sf_u8( sf_blend(rv_out[draw_x], sp->v, plot_luma) );
                 }
             }
         }

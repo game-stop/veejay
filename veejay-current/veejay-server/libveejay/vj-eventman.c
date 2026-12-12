@@ -1739,12 +1739,14 @@ void		vj_init_vevo_events(void)
 				0,
 				NULL );
 	index_map_[VIMS_V4L_CALI]				=	_new_event(
-				"%s",
+				"%d %s",
 				VIMS_V4L_CALI,
 				"Write calibration data to file",
 				vj_event_cali_write_file,
-				1,
+				2,
 				VIMS_REQUIRE_ALL_PARAMS | VIMS_LONG_PARAMS,
+				"Stream ID (0=current)",
+				0,
 				"Filename",
 				NULL,
 				NULL );

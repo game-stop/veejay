@@ -2415,7 +2415,10 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 
       if(strncasecmp((char*)data,"LIST",4) == 0)
       {
-         if( avi_read(AVI->fdes,data,4) != 4 ) ERR_EXIT(AVI_ERR_READ)
+         if( avi_read(AVI->fdes,data,4) != 4 ) {
+            if(hdrl_data) free(hdrl_data);
+            ERR_EXIT(AVI_ERR_READ)
+         }
          n -= 4;
          if(strncasecmp((char*)data,"hdrl",4) == 0)
          {
@@ -2453,7 +2456,10 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 
          AVI->n_idx = AVI->max_idx = n/16;
          AVI->idx = (unsigned  char((*)[16]) ) vj_malloc(n);
-         if(AVI->idx==0) ERR_EXIT(AVI_ERR_NO_MEM)
+         if(AVI->idx==0) {
+            if(hdrl_data) free(hdrl_data);
+            ERR_EXIT(AVI_ERR_NO_MEM)
+         }
          if(avi_read(AVI->fdes, (unsigned char*)AVI->idx, n) != n ) {
 	     free ( AVI->idx); AVI->idx=NULL;
 	     AVI->n_idx = 0;
@@ -2931,7 +2937,11 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	    continue;
 	 }
 
-	 if (avi_read(AVI->fdes, en, chunk_bytes) != (ssize_t) chunk_bytes) {
+	 /* dwSize may already include the chunk header, so a read of
+	    dwSize + header can run past the end of the file when this is
+	    the last chunk: accept a short read and use what was read */
+	 const ssize_t got = avi_read(AVI->fdes, en, chunk_bytes);
+	 if (got < (ssize_t) hdrl_len) {
 	    veejay_msg(VEEJAY_MSG_ERROR, "[avilib] (%s) cannot read from offset 0x%llx %ld bytes; broken (incomplete) file?", 
 		  __FILE__, (unsigned long long)AVI->video_superindex->aIndex[j].qwOffset,
 		  (unsigned long)AVI->video_superindex->aIndex[j].dwSize+hdrl_len);
@@ -2943,6 +2953,8 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	 /* 8 bytes per entry, the count comes from the file */
 	 if ((uint64_t) nrEntries * 8 > (uint64_t) AVI->video_superindex->aIndex[j].dwSize)
 	    nrEntries = AVI->video_superindex->aIndex[j].dwSize / 8;
+	 if ((uint64_t) nrEntries * 8 > (uint64_t) (got - hdrl_len))
+	    nrEntries = (uint32_t) ((got - hdrl_len) / 8);
 #ifdef DEBUG_ODML
 	 //printf("[%d:0] Video nrEntries %ld\n", j, nrEntries);
 #endif
@@ -3022,7 +3034,9 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	       continue;
 	    }
 
-	    if (avi_read(AVI->fdes, en, chunk_bytes) != (ssize_t) chunk_bytes) {
+	    /* a short read is accepted, see the video index above */
+	    const ssize_t got = avi_read(AVI->fdes, en, chunk_bytes);
+	    if (got < (ssize_t) hdrl_len) {
 	       veejay_msg(VEEJAY_MSG_ERROR, "[avilib] (%s) cannot read from offset 0x%llx; broken (incomplete) file?", 
 		     __FILE__,(unsigned long long) AVI->track[audtr].audio_superindex->aIndex[j].qwOffset);
 	       free(chunk_start);
@@ -3033,6 +3047,8 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	    /* 8 bytes per entry, the count comes from the file */
 	    if ((uint64_t) nrEntries * 8 > (uint64_t) AVI->track[audtr].audio_superindex->aIndex[j].dwSize)
 	       nrEntries = AVI->track[audtr].audio_superindex->aIndex[j].dwSize / 8;
+	    if ((uint64_t) nrEntries * 8 > (uint64_t) (got - hdrl_len))
+	       nrEntries = (uint32_t) ((got - hdrl_len) / 8);
 #ifdef DEBUG_ODML
 	    //printf("[%d:%d] Audio nrEntries %ld\n", j, audtr, nrEntries);
 #endif

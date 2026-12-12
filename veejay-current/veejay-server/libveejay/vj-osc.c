@@ -1077,7 +1077,37 @@ static void vj_osc_fire_raw(const osc_val *vals, int n)
 			return;
 		}
 	}
-	else if(strncasecmp(msg, "BUN", 3) != 0 && strncasecmp(msg, "KEY", 3) != 0) {
+	else if(strncasecmp(msg, "BUN", 3) == 0) {
+		/* a bundle may only carry events that are available over OSC */
+		const char *b = strchr(msg, '{');
+		const char *e = b ? strchr(b, '}') : NULL;
+		if(!b || !e) {
+			veejay_msg(VEEJAY_MSG_ERROR, "OSC /osc/vims: malformed bundle");
+			free(msg);
+			return;
+		}
+		for(const char *q = b + 1; q < e; ) {
+			while(q < e && (*q == ' ' || *q == ';'))
+				q++;
+			if(q >= e)
+				break;
+			if(e - q < 3 || !isdigit((unsigned char) q[0]) || !isdigit((unsigned char) q[1]) ||
+			   !isdigit((unsigned char) q[2])) {
+				veejay_msg(VEEJAY_MSG_ERROR, "OSC /osc/vims: bundle contains a non-VIMS message");
+				free(msg);
+				return;
+			}
+			int bid = (q[0] - '0') * 100 + (q[1] - '0') * 10 + (q[2] - '0');
+			if(!vj_osc_event_exposed(bid) && !vj_osc_is_bundle_slot(bid)) {
+				veejay_msg(VEEJAY_MSG_ERROR, "OSC /osc/vims: bundle contains VIMS %03d, which is not available over OSC", bid);
+				free(msg);
+				return;
+			}
+			const char *semi = memchr(q, ';', (size_t)(e - q));
+			q = semi ? semi + 1 : e;
+		}
+	}
+	else if(strncasecmp(msg, "KEY", 3) != 0) {
 		veejay_msg(VEEJAY_MSG_ERROR, "OSC /osc/vims: '%s' is not a VIMS message", msg);
 		free(msg);
 		return;
@@ -1188,6 +1218,13 @@ static int vj_osc_reply_dest(NetworkReturnAddressPtr ra, const osc_val *vals, in
 				snprintf(host, sizeof(host), "127.0.0.1");
 			if(inet_pton(AF_INET, host, &(dest->sin_addr)) != 1) {
 				veejay_msg(VEEJAY_MSG_ERROR, "OSC: reply host must be a numeric IPv4 address, not '%s'", host);
+				return 0;
+			}
+			/* replies go to the sender or to this machine only, so a forged
+			   request cannot direct the (large) reply at a third party */
+			if(dest->sin_addr.s_addr != ra->cl_addr.sin_addr.s_addr &&
+			   (ntohl(dest->sin_addr.s_addr) >> 24) != 127) {
+				veejay_msg(VEEJAY_MSG_ERROR, "OSC: reply host %s is neither the sender nor this machine", host);
 				return 0;
 			}
 		}

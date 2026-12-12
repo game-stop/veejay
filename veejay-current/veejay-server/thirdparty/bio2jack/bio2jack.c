@@ -109,8 +109,9 @@
  *
  *  - Client threads (JACK_Write, JACK_Read, open/close/flush/reset): the
  *    lifetime of client, resamplers, resample buffers and ringbuffers is
- *    serialised on drv->mutex. Write/Read only block on it when no lifecycle
- *    operation (open/close/reconnect) is in progress.
+ *    serialised on drv->mutex. Write/Read never wait behind a lifecycle
+ *    operation (open/close/reconnect): those raise lifecycle_busy before they
+ *    take drv->mutex, and an I/O path that sees it raised gives up.
  *
  *  - Observers (byte counts, positions, latency, clock): hold handle_mutex
  *    briefly while dereferencing client / ringbuffer pointers. Pointers are
@@ -132,8 +133,10 @@ typedef struct jack_driver_s
 
   volatile int rt_enabled;
   volatile unsigned long rt_seq;
-  volatile int lifecycle_busy;
+  volatile int lifecycle_busy; /* number of open/close/reconnect paths in progress */
   volatile int shutdown_pending;
+  volatile int play_reset_pending; /* JACK_ResetBuffer deferred to JACK_ServiceLocked */
+  volatile int rec_reset_pending;  /* JACK_ResetInputBuffer deferred likewise */
 
   volatile int resize_pending;
   volatile int srate_pending;
@@ -170,7 +173,6 @@ typedef struct jack_driver_s
   unsigned long bytes_per_jack_output_frame;
   unsigned long bytes_per_jack_input_frame;
 
-  volatile int xrun_pending;
   volatile int xrun_flag;
 
   volatile unsigned long last_hw_frame_count;
@@ -262,6 +264,8 @@ static long JACK_get_required_free_frames(jack_driver_t *drv, int client_frames)
 static void JACK_CleanupDriver(jack_driver_t *drv);
 static int JACK_BuildOutputResampler(jack_driver_t *drv);
 static int JACK_BuildInputResampler(jack_driver_t *drv);
+static void JACK_FlushPlaybackLocked(jack_driver_t *drv);
+static void JACK_FlushCaptureLocked(jack_driver_t *drv);
 
 static int JACK_PortIsOwnClient(jack_driver_t *drv, const char *port_name)
 {
@@ -758,21 +762,46 @@ static inline jack_driver_t *JACK_GetDriverRaw(int deviceID)
   return &outDev[deviceID];
 }
 
+#define JACK_LOCKIO_POLL_NS 250000L
+
+static void JACK_LifecycleEnter(jack_driver_t *drv)
+{
+  atomic_add_fetch_old_int(&drv->lifecycle_busy, 1);
+}
+
+static void JACK_LifecycleLeave(jack_driver_t *drv)
+{
+  atomic_add_fetch_old_int(&drv->lifecycle_busy, -1);
+}
+
 /*
  * Lock drv->mutex for an I/O path (JACK_Write, JACK_Read, buffer resets).
- * Waits behind another I/O path, but gives up when an open/close/reconnect
- * holds the lock, so the caller treats it as back-pressure / no data.
+ * Waits behind another I/O path, but gives up as soon as an open/close/
+ * reconnect is in progress (it may be waiting for the lock or holding it),
+ * so the caller treats it as back-pressure / no data. The wait is done in
+ * short slices so a lifecycle operation that starts while this thread is
+ * waiting is noticed.
  */
 static int JACK_LockIO(jack_driver_t *drv)
 {
-  if (pthread_mutex_trylock(&drv->mutex) == 0)
-    return 1;
+  for (;;)
+  {
+    if (atomic_load_int(&drv->lifecycle_busy) > 0)
+      return 0;
 
-  if (atomic_load_int(&drv->lifecycle_busy))
-    return 0;
+    if (pthread_mutex_trylock(&drv->mutex) == 0)
+    {
+      if (atomic_load_int(&drv->lifecycle_busy) > 0)
+      {
+        pthread_mutex_unlock(&drv->mutex);
+        return 0;
+      }
+      return 1;
+    }
 
-  pthread_mutex_lock(&drv->mutex);
-  return 1;
+    struct timespec ts = {0, JACK_LOCKIO_POLL_NS};
+    nanosleep(&ts, NULL);
+  }
 }
 
 /*
@@ -824,11 +853,28 @@ static void JACK_ApplyPendingLocked(jack_driver_t *drv)
       drv->jack_sample_rate = rate;
       JACK_RecalculateRatios(drv);
 
+      int failed = 0;
+
       if (drv->num_output_channels > 0 && JACK_BuildOutputResampler(drv) != 0)
+      {
         ERR("Failed to rebuild output resampler for %ld Hz", rate);
+        failed = 1;
+      }
 
       if (drv->num_input_channels > 0 && JACK_BuildInputResampler(drv) != 0)
+      {
         ERR("Failed to rebuild input resampler for %ld Hz", rate);
+        failed = 1;
+      }
+
+      if (failed)
+      {
+        /* without a resampler the device can not be used: let
+           JACK_ServiceLocked reconnect it under the backoff policy */
+        veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Reconnecting to JACK to recover the resampler");
+        atomic_store_int(&drv->jackd_died, TRUE);
+        return;
+      }
 
       resize = TRUE;
     }
@@ -836,6 +882,12 @@ static void JACK_ApplyPendingLocked(jack_driver_t *drv)
 
   if (resize)
     JACK_ResizeRingBuffers(drv, drv->SPVF);
+
+  if (atomic_exchange_int(&drv->play_reset_pending, FALSE))
+    JACK_FlushPlaybackLocked(drv);
+
+  if (atomic_exchange_int(&drv->rec_reset_pending, FALSE))
+    JACK_FlushCaptureLocked(drv);
 
   if (drv->retired_ringbuffer_count > 0)
     JACK_ReclaimRetiredRingbuffers(drv, 0);
@@ -854,7 +906,8 @@ static int JACK_ServiceLocked(jack_driver_t *drv)
 
   if (atomic_load_int(&drv->jackd_died))
   {
-    atomic_store_int(&drv->lifecycle_busy, TRUE);
+    /* drv->mutex is already held: other I/O paths waiting for it give up */
+    JACK_LifecycleEnter(drv);
 
     if (atomic_exchange_int(&drv->shutdown_pending, FALSE))
       veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Jack has shutdown. Audio reconnect will use the JACK backoff policy.");
@@ -865,7 +918,7 @@ static int JACK_ServiceLocked(jack_driver_t *drv)
     if (JACK_OpenDevice(drv) == ERR_SUCCESS)
       veejay_msg(VEEJAY_MSG_INFO, "[AUDIO] Reconnected to JACK");
 
-    atomic_store_int(&drv->lifecycle_busy, FALSE);
+    JACK_LifecycleLeave(drv);
 
     if (atomic_load_int(&drv->jackd_died) || !drv->client)
       return 0;
@@ -873,7 +926,7 @@ static int JACK_ServiceLocked(jack_driver_t *drv)
 
   JACK_ApplyPendingLocked(drv);
 
-  return 1;
+  return atomic_load_int(&drv->jackd_died) ? 0 : 1;
 }
 
 #define SAMPLE_MAX_16BIT 32767.0f
@@ -936,16 +989,16 @@ sample_silence_float(sample_t *dst, unsigned long nsamples)
 }
 
 /*
- * JACK notification thread. Two independent consumers:
- *   xrun_pending - consumed by the writer (JACK_Write) to flush playback
- *   xrun_flag    - consumed by the application (JACK_XRUNHandled)
+ * JACK notification thread. The xrun callback is server wide (it also fires
+ * for xruns of other clients), so playback is not flushed here: that would
+ * add an audible gap on every xrun. xrun_flag is consumed by the application
+ * (JACK_XRUNHandled).
  */
 static int
 JACK_xrun_callback(void *arg)
 {
   jack_driver_t *drv = (jack_driver_t *)arg;
 
-  atomic_store_int(&drv->xrun_pending, 1);
   atomic_store_int(&drv->xrun_flag, 1);
 
   atomic_store_uint(&drv->last_callback_frame, 0);
@@ -1820,7 +1873,6 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
   atomic_store_int(&drv->jackd_died, FALSE);
   atomic_store_int(&drv->resize_pending, FALSE);
   atomic_store_int(&drv->srate_pending, FALSE);
-  atomic_store_int(&drv->xrun_pending, 0);
   atomic_store_uint(&drv->play_flush_req, 0);
   atomic_store_uint(&drv->play_flush_ack, 0);
 
@@ -2370,16 +2422,26 @@ int JACK_OpenEx(int *deviceID, unsigned int bits_per_channel,
     return ERR_OPENING_JACK;
   }
 
+  /* raised before locking, so I/O paths never wait behind the open */
+  JACK_LifecycleEnter(drv);
   pthread_mutex_lock(&drv->mutex);
-  atomic_store_int(&drv->lifecycle_busy, TRUE);
 
   retval = JACK_OpenExLocked(drv, deviceID, bits_per_channel, rate,
                              input_channels, output_channels,
                              jack_port_name, jack_port_name_count,
                              jack_port_flags, SPVF);
 
-  atomic_store_int(&drv->lifecycle_busy, FALSE);
+  if (retval != ERR_SUCCESS && !drv->allocated)
+  {
+    /* the slot stays free: forget the failure so the next open starts
+       with a fresh reconnect policy instead of a used-up one */
+    JACK_ResetReconnectPolicy(drv);
+    atomic_store_int(&drv->shutdown_pending, FALSE);
+    atomic_store_int(&drv->jackd_died, FALSE);
+  }
+
   pthread_mutex_unlock(&drv->mutex);
+  JACK_LifecycleLeave(drv);
   pthread_mutex_unlock(&device_mutex);
 
   return retval;
@@ -2399,8 +2461,8 @@ int JACK_Close(int deviceID)
     return -1;
   }
 
-  /* I/O paths that are already waiting for the lock give up */
-  atomic_store_int(&drv->lifecycle_busy, TRUE);
+  /* raised before locking: I/O paths waiting for the lock give up */
+  JACK_LifecycleEnter(drv);
   pthread_mutex_lock(&drv->mutex);
 
   atomic_exchange_int(&drv->state, CLOSED);
@@ -2415,12 +2477,14 @@ int JACK_Close(int deviceID)
 
   atomic_store_int(&drv->shutdown_pending, FALSE);
   atomic_store_int(&drv->jackd_died, FALSE);
+  atomic_store_int(&drv->play_reset_pending, FALSE);
+  atomic_store_int(&drv->rec_reset_pending, FALSE);
 
   drv->allocated = FALSE;
   atomic_exchange_int(&drv->in_use, FALSE);
 
-  atomic_store_int(&drv->lifecycle_busy, FALSE);
   pthread_mutex_unlock(&drv->mutex);
+  JACK_LifecycleLeave(drv);
   pthread_mutex_unlock(&device_mutex);
 
   return 0;
@@ -2506,9 +2570,6 @@ static long JACK_WriteLocked(jack_driver_t *drv, unsigned char *data, unsigned l
         (unsigned long)in_frames * (unsigned long)bytes_per_frame);
     return in_frames;
   }
-
-  if (atomic_exchange_int(&drv->xrun_pending, 0))
-    JACK_FlushPlaybackLocked(drv);
 
   /* wait until the process thread has drained the playback ring */
   if (atomic_load_uint(&drv->play_flush_ack) != atomic_load_uint(&drv->play_flush_req))
@@ -3493,8 +3554,17 @@ void JACK_ResetBuffer(int deviceID)
 {
   jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
 
-  if (!drv || !JACK_LockIO(drv))
+  if (!drv)
     return;
+
+  if (!JACK_LockIO(drv))
+  {
+    /* busy with open/close/reconnect: applied by JACK_ServiceLocked */
+    atomic_store_int(&drv->play_reset_pending, TRUE);
+    return;
+  }
+
+  atomic_store_int(&drv->play_reset_pending, FALSE);
 
   if (drv->allocated)
     JACK_FlushPlaybackLocked(drv);
@@ -3506,8 +3576,17 @@ void JACK_ResetInputBuffer(int deviceID)
 {
   jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
 
-  if (!drv || !JACK_LockIO(drv))
+  if (!drv)
     return;
+
+  if (!JACK_LockIO(drv))
+  {
+    /* busy with open/close/reconnect: applied by JACK_ServiceLocked */
+    atomic_store_int(&drv->rec_reset_pending, TRUE);
+    return;
+  }
+
+  atomic_store_int(&drv->rec_reset_pending, FALSE);
 
   if (drv->allocated)
     JACK_FlushCaptureLocked(drv);
@@ -3625,7 +3704,6 @@ static void JACK_CleanupDriver(jack_driver_t *drv)
 
   atomic_store_int(&drv->resize_pending, FALSE);
   atomic_store_int(&drv->srate_pending, FALSE);
-  atomic_store_int(&drv->xrun_pending, 0);
   atomic_store_uint(&drv->play_flush_req, 0);
   atomic_store_uint(&drv->play_flush_ack, 0);
 

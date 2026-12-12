@@ -18,6 +18,7 @@
 #define LAV_IO_H
 
 #include <config.h>
+#include <pthread.h>
 #include <libel/avilib.h>
 #include <libvje/vje.h>
 #ifdef SUPPORT_READ_DV2
@@ -75,7 +76,13 @@ typedef struct
    size_t	       mmap_size;
    int	       bogus_len;
    int	       codec_id;
+   pthread_mutex_t io_lock; /* serialises seek+read on the shared file handle */
 } lav_file_t;
+
+/* Hold around a position+read sequence: the render thread (video) and the
+   audio producer (audio) share the same lav_file_t and its file position. */
+void lav_lock(lav_file_t *lav_file);
+void lav_unlock(lav_file_t *lav_file);
 
 void set_fourcc(lav_file_t *lav_file,const char *fourcc);
 int lav_detect_endian (void);

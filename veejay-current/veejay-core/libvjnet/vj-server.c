@@ -70,6 +70,8 @@ typedef struct {
 	void *pool;
 	int broken; /* a message was cut off; the link is dropped at the next update */
 	char *orphan_msg; /* K/X buffer still being parsed when the link was closed */
+	int mcast_pos; /* multicast: read position in the datagram held in recv_buf */
+	int mcast_len; /* multicast: length of that datagram */
 } vj_link;
 
 typedef struct
@@ -78,6 +80,20 @@ typedef struct
 	mcast_receiver	*r; // for taking commands
 	int type;
 } vj_proto;
+
+/* largest UDP datagram, a multicast VIMS datagram is read whole */
+#define VJ_SERVER_MCAST_DGRAM_MAX 65536
+
+/* the link for link_id, or NULL when it does not exist. A multicast server
+   has only link 0. */
+static vj_link *vj_server_get_link(vj_server *vje, int link_id)
+{
+	if( !vje || !vje->link || link_id < 0 || link_id >= VJ_MAX_CONNECTIONS )
+		return NULL;
+	if( vje->use_mcast && link_id != 0 )
+		return NULL;
+	return ((vj_link**) vje->link)[link_id];
+}
 
 static int default_timeout_sec = 10;
 
@@ -148,7 +164,20 @@ static	int	_vj_server_multicast( vj_server *v, char *group_name, int port )
 	}
 
 	v->protocol = (void**) proto;
-	link = (vj_link **) vj_malloc(sizeof(vj_link *) * VJ_MAX_CONNECTIONS);
+
+	if( v->server_type == V_CMD && v->recv_bufsize < VJ_SERVER_MCAST_DGRAM_MAX ) {
+		char *rb = (char*) vj_calloc( sizeof(char) * VJ_SERVER_MCAST_DGRAM_MAX );
+		if(!rb) {
+			veejay_msg(VEEJAY_MSG_ERROR, "Out of memory");
+			return 0;
+		}
+		free( v->recv_buf );
+		v->recv_buf = rb;
+		v->recv_bufsize = VJ_SERVER_MCAST_DGRAM_MAX;
+	}
+
+	/* unused entries stay NULL: only link 0 exists */
+	link = (vj_link **) vj_calloc(sizeof(vj_link *) * VJ_MAX_CONNECTIONS);
 
 	if(!link)
 	{
@@ -718,8 +747,9 @@ int vj_server_send( vj_server *vje, int link_id, uint8_t *buf, int len )
 	unsigned int total = 0;
 	unsigned int bytes_left = len;
 	vj_link **Link = (vj_link**) vje->link;
-	
-	if( !Link[link_id]->in_use ) { 
+	vj_link *l = vj_server_get_link( vje, link_id );
+
+	if( !l || !l->in_use ) {
 		return 0;
 	}
 
@@ -764,7 +794,8 @@ int vj_server_send( vj_server *vje, int link_id, uint8_t *buf, int len )
 int	vj_server_link_can_write( vj_server *vje, int link_id)
 {
 	vj_link **Link = (vj_link**) vje->link;
-	if( !Link[link_id]->in_use || Link[link_id]->handle < 0 )
+	vj_link *l = vj_server_get_link( vje, link_id );
+	if( !l || !l->in_use || l->handle < 0 )
 		return 0;
 
 	int r;
@@ -783,8 +814,9 @@ int	vj_server_link_can_write( vj_server *vje, int link_id)
 int	vj_server_link_can_read( vj_server *vje, int link_id)
 {
 	vj_link **Link = (vj_link**) vje->link;
+	vj_link *l = vj_server_get_link( vje, link_id );
 
-	if( !Link[link_id]->in_use )
+	if( !l || !l->in_use || l->handle < 0 )
 		return 0;
 
 	if( Link[link_id]->broken )
@@ -882,7 +914,9 @@ int _vj_server_new_client(vj_server *vje, int socket_fd)
 int _vj_server_del_client(vj_server * vje, int link_id)
 {
 	vj_link **Link = (vj_link**) vje->link;
-	if(!Link[link_id]->in_use) {
+	vj_link *l = vj_server_get_link( vje, link_id );
+	/* the multicast link is not a connection: it is never closed */
+	if( !l || !l->in_use || vje->use_mcast ) {
 		return 0;
 	}
 
@@ -905,14 +939,17 @@ int _vj_server_del_client(vj_server * vje, int link_id)
 	Link[link_id]->handle = -1;
 	Link[link_id]->promote = 0;
 
-	/* K/X payloads are heap buffers: release those not handed out yet.
-	   The last one handed out may still be parsed by the caller that
-	   closes this link, so it is kept until the next queue reset. */
+	/* K/X payloads are heap buffers: release all of them, except the last
+	   one handed out, which may still be parsed by the caller that closes
+	   this link; that one is kept until the next queue reset. The ones
+	   handed out before it are done with. */
 	{
 		int i;
 		const int retrieved = Link[link_id]->n_retrieved;
-		for( i = retrieved; i < Link[link_id]->n_queued; i ++ ) {
+		for( i = 0; i < Link[link_id]->n_queued; i ++ ) {
 			vj_message *m = Link[link_id]->m_queue[i];
+			if( i == retrieved - 1 )
+				continue;
 			if( m->allocated && m->msg )
 				free( m->msg );
 			m->msg = NULL;
@@ -949,14 +986,15 @@ void	vj_server_close_connection(vj_server *vje, int link_id )
 }
 int	vj_server_client_promoted( vj_server *vje, int link_id)
 {
-	vj_link **Link= (vj_link**) vje->link;
-	return Link[link_id]->promote;	
+	vj_link *l = vj_server_get_link( vje, link_id );
+	return l ? l->promote : 0;
 }
 void	vj_server_client_promote( vj_server *vje, int link_id)
 {
-	
-	vj_link **Link= (vj_link**) vje->link; 
-	Link[link_id]->promote = 1;	
+	vj_link *l = vj_server_get_link( vje, link_id );
+	if( !l )
+		return;
+	l->promote = 1;
 	if( vje->logfd ) {
 		fprintf(vje->logfd, "promote link %d\n", link_id );
 	}
@@ -976,6 +1014,12 @@ int vj_server_poll(vj_server * vje)
 	if( vje->use_mcast )
 	{
 		vj_proto **proto = (vj_proto**) vje->protocol;
+		vj_link *l = vj_server_get_link( vje, 0 );
+		if( !proto || !proto[0] || !proto[0]->r || !l )
+			return 0;
+		/* the rest of a datagram that did not fit the message queue */
+		if( l->mcast_pos < l->mcast_len )
+			return 1;
 		return mcast_poll( proto[0]->r );
 	}
 
@@ -1038,9 +1082,9 @@ static void	_vj_server_empty_queue(vj_server *vje, int link_id)
 
 void		vj_server_init_msg_pool(vj_server *vje, int link_id )
 {
-	vj_link **Link = (vj_link**) vje->link;
-	if( Link[link_id]->pool == NULL ) {
-		Link[link_id]->pool = vj_simple_pool_init( MSG_POOL_SIZE * sizeof(char) );
+	vj_link *l = vj_server_get_link( vje, link_id );
+	if( l && l->pool == NULL ) {
+		l->pool = vj_simple_pool_init( MSG_POOL_SIZE * sizeof(char) );
 	}
 }
 
@@ -1136,16 +1180,77 @@ static  void vj_server_log_msg(vj_server *vje, int link_id, char *buf, int buf_l
     printbuf( vje->logfd, (uint8_t*) buf, buf_len );
 }
 
+/*
+ * Multicast VIMS arrives as datagrams, each holding whole messages. The
+ * current datagram is kept in recv_buf and consumed from there; a new one is
+ * only received (without blocking) at a message boundary (may_fetch).
+ * Returns the number of bytes copied, 0 when nothing is available, -1 on error.
+ */
+static int vj_server_mcast_read(vj_server *vje, int link_id, char *buffer, int len, int may_fetch)
+{
+    vj_link *l = vj_server_get_link( vje, link_id );
+    vj_proto **proto = (vj_proto**) vje->protocol;
+
+    if( !l || len <= 0 )
+        return 0;
+
+    if( l->mcast_pos >= l->mcast_len ) {
+        ssize_t n;
+
+        l->mcast_pos = 0;
+        l->mcast_len = 0;
+
+        if( !may_fetch || !proto || !proto[0] || !proto[0]->r )
+            return 0;
+
+        do {
+            n = recv( proto[0]->r->sock_fd, vje->recv_buf, (size_t) vje->recv_bufsize, MSG_DONTWAIT );
+        } while( n < 0 && errno == EINTR );
+
+        if( n < 0 ) {
+            if( errno == EAGAIN || errno == EWOULDBLOCK )
+                return 0;
+            veejay_msg(VEEJAY_MSG_ERROR, "Multicast receive error: %s", strerror(errno));
+            return -1;
+        }
+
+        if( n == 0 )
+            return 0;
+
+        l->mcast_len = (int) n;
+
+        if( vje->logfd )
+            vj_server_log_msg( vje, link_id, vje->recv_buf, l->mcast_len );
+    }
+
+    const int avail = l->mcast_len - l->mcast_pos;
+    const int c = ( len < avail ) ? len : avail;
+
+    memcpy( buffer, vje->recv_buf + l->mcast_pos, (size_t) c );
+    l->mcast_pos += c;
+
+    return c;
+}
+
+/* drop the rest of the current multicast datagram */
+static void vj_server_mcast_discard(vj_server *vje, int link_id)
+{
+    vj_link *l = vj_server_get_link( vje, link_id );
+    if( l ) {
+        l->mcast_pos = 0;
+        l->mcast_len = 0;
+    }
+}
+
 static int vj_server_socket_consume(vj_server *vje, int sock_fd, int link_id, char *buffer, int buf_size, int flag)
 {
     ssize_t n = 0;
+
+    if( vje->use_mcast )
+        return vj_server_mcast_read( vje, link_id, buffer, buf_size, 1 );
+
     do {
-        if(!vje->use_mcast) {
-            n = recv(sock_fd, buffer, buf_size, flag);
-        } else {
-            vj_proto **proto = (vj_proto**) vje->protocol;
-            n = mcast_recv(proto[0]->r, (void*)buffer, buf_size);
-        }
+        n = recv(sock_fd, buffer, buf_size, flag);
     } while(n < 0 && errno == EINTR);
 	
     if( n == -1 ) {
@@ -1172,10 +1277,11 @@ static int vj_server_socket_consume(vj_server *vje, int sock_fd, int link_id, ch
 /* a stalled client may hold the render thread for at most this long between two chunks */
 #define VJ_SERVER_RECV_IDLE_MS 250
 /* a whole message must arrive within this base time plus 1 ms per
-   VJ_SERVER_RECV_MIN_RATE bytes, so a client trickling bytes cannot hold
-   the render thread indefinitely */
+   VJ_SERVER_RECV_MIN_RATE bytes (about 1 MB/s, so multi-MB uploads over a
+   slower remote link still make it), while a client trickling bytes cannot
+   hold the render thread indefinitely */
 #define VJ_SERVER_RECV_BASE_MS 2000
-#define VJ_SERVER_RECV_MIN_RATE 4096
+#define VJ_SERVER_RECV_MIN_RATE 1024
 /* upper bound for the payload of a K (keyframe) or X (long string) message */
 #define VJ_SERVER_MAX_LONG_MSG (64 * 1024 * 1024)
 
@@ -1194,8 +1300,9 @@ static int vj_server_recv_exact(vj_server *vje, int sock_fd, int link_id, char *
     if( len <= 0 )
         return -1;
 
+    /* a message never spans two datagrams */
     if( vje->use_mcast )
-        return vj_server_socket_consume( vje, sock_fd, link_id, buffer, len, 0 );
+        return vj_server_mcast_read( vje, link_id, buffer, len, 0 );
 
     deadline = vj_server_now_ms() + VJ_SERVER_RECV_BASE_MS + (long long) len / VJ_SERVER_RECV_MIN_RATE;
 
@@ -1396,19 +1503,21 @@ static int vj_server_update_get_msg_type(vj_server *vje, int sock_fd, int link_i
 
 static int vj_server_msg_pending(vj_server *vje, int id)
 {
-	int sock_fd = vje->handle;
-	vj_link **Link = (vj_link**) vje->link;
+	int sock_fd;
+	vj_link *l = vj_server_get_link( vje, id );
 
-	if(!Link[id]->in_use)
+	if( !l || !l->in_use )
 		return 0;
 
-    if(!vje->use_mcast)
-	{
-		sock_fd = Link[id]->handle;
+	/* multicast reads from the receiver socket and never uses sock_fd:
+	   any non zero value means "try to read" (reads do not block) */
+	if( vje->use_mcast )
+		return 1;
 
-		if(!FD_ISSET( sock_fd, &(vje->fds)) )
-			return 0; //@ nothing to receive, fall through
-	}
+	sock_fd = l->handle;
+
+	if( sock_fd < 0 || !FD_ISSET( sock_fd, &(vje->fds)) )
+		return 0; //@ nothing to receive, fall through
 
     return sock_fd;
 }
@@ -1423,6 +1532,12 @@ static int vj_server_queue_vims_messages( vj_server *vje, int sock_fd, int id )
     while( (msg_type=vj_server_update_get_msg_type(vje,sock_fd, id)) > 0 ) {
 
         if( num_msg >= VJ_MAX_PENDING_MSG ) {
+            if( vje->use_mcast ) {
+                /* put the type token back: the rest of the datagram is
+                   handled by the next update */
+                Link[id]->mcast_pos --;
+                goto gremlin_pool;
+            }
             veejay_msg(VEEJAY_MSG_ERROR, "Queue too small to handle all VIMS messages");
             vj_server_flush(sock_fd);
             goto gremlin_pool;
@@ -1445,12 +1560,19 @@ static int vj_server_queue_vims_messages( vj_server *vje, int sock_fd, int id )
         }
     }     
 
+    /* multicast: a datagram with garbage instead of a type token is dropped */
+    if( msg_type < 0 && vje->use_mcast )
+        vj_server_mcast_discard( vje, id );
+
     goto gremlin_pool;
 
 broken_link:
-    /* the rest of the stream cannot be trusted: run what arrived intact, then drop the link */
+    /* the rest of the stream cannot be trusted: run what arrived intact, then drop the link.
+       Multicast has no link to drop: only the rest of the datagram is discarded. */
     if( !vje->use_mcast )
         Link[id]->broken = 1;
+    else
+        vj_server_mcast_discard( vje, id );
 
 gremlin_pool:
         
@@ -1463,6 +1585,9 @@ gremlin_pool:
 int	vj_server_update( vj_server *vje, int id )
 {
 	vj_link **Link = (vj_link**) vje->link;
+	if( !vj_server_get_link( vje, id ) )
+		return -1;
+
 	if( Link[id]->pool || Link[id]->n_queued > 0 )
 		_vj_server_empty_queue(vje, id);
 
@@ -1473,6 +1598,11 @@ int	vj_server_update( vj_server *vje, int id )
 
     int sock_fd = vj_server_msg_pending( vje,id );
     if( sock_fd == 0 )
+        return 0;
+
+    /* D/V messages are queued in the pool */
+    vj_server_init_msg_pool( vje, id );
+    if( !Link[id]->pool )
         return 0;
 
     return vj_server_queue_vims_messages(vje, sock_fd, id );
@@ -1541,14 +1671,15 @@ void vj_server_shutdown(vj_server *vje)
 
 int	vj_server_link_used( vj_server *vje, int link_id)
 {
-	vj_link **Link = (vj_link**) vje->link;
-	return Link[link_id]->in_use;
+	vj_link *l = vj_server_get_link( vje, link_id );
+	return l ? l->in_use : 0;
 }
 
 char *vj_server_retrieve_msg(vj_server *vje, int id, int *str_len )
 {
 	vj_link **Link = (vj_link**) vje->link;
-   	if (!Link[id]->in_use)
+	vj_link *l = vj_server_get_link( vje, id );
+   	if (!l || !l->in_use)
 		return NULL;
 
 	int index = Link[id]->n_retrieved;

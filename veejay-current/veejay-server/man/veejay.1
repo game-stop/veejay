@@ -662,12 +662,16 @@ each argument its help text and default value.  The same text is written to
 the console.  Without arguments,
 .B /osc/help
 replies with a short usage line.
+.PP
+Replies go to the sender's address, or to the given port and host.  The host
+must be the sender's own address or a loopback address (127.x.x.x).
 .TP
 .B /osc/vims """NNN:arguments;"""
 Execute a VIMS text message, for example
 .BR """080:1;""" .
 Further OSC arguments are appended, separated by spaces.  Messages starting
-with BUN and KEY are accepted as well.
+with BUN and KEY are accepted as well; every message in a BUN bundle must be
+an event that is available over OSC.
 .TP
 .B /osc/sender host port
 Send a

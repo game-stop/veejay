@@ -579,6 +579,14 @@ static inline int vj_perform_audio_media_valid(const editlist *el)
     return el && el->has_audio && vj_perform_audio_params_valid(el);
 }
 
+/* whole audio samples per video frame, 0 when the editlist has no usable rate or fps */
+static inline int vj_perform_audio_samples_per_frame(const editlist *el)
+{
+    if(!el || el->audio_rate <= 0 || el->video_fps <= 0.0)
+        return 0;
+    return (int)((double)el->audio_rate / el->video_fps);
+}
+
 #ifdef HAVE_JACK
 static volatile int  vj_audio_jack_start_failures_ = 0;
 static volatile int  vj_audio_jack_start_giveup_ = 0;
@@ -974,6 +982,7 @@ typedef struct
     VJFrame *offline_frame;
     float *fade_lut;
     float *gain_lut[2];
+    int gain_lut_len;
 
 } performer_global_t;
 
@@ -3783,6 +3792,8 @@ int vj_init_audio_fader_luts(veejay_t *info) {
     global->gain_lut[1][max_samples_per_frame - 1] = 1.0f;
     global->gain_lut[1][max_samples_per_frame - 2] = 1.0f;
 
+    global->gain_lut_len = max_samples_per_frame;
+
     int mid = max_samples_per_frame / 2;
     int last = max_samples_per_frame - 1;
 
@@ -3983,7 +3994,9 @@ static performer_t *vj_perform_init_performer(veejay_t *info, int chain_id)
 
     veejay_memset( p->rgba_buffer[0], 0, frame_len * 2 );
 
-    p->subrender_buffer[0] = (uint8_t*) vj_malloc( frame_len );
+    /* 4 planes of subrender output, followed by the p0/p1 reference frames
+       (4 planes each) used by vj_perform_preprocess_secundary */
+    p->subrender_buffer[0] = (uint8_t*) vj_malloc( frame_len * 3 );
     if(!p->subrender_buffer[0]) {
         return NULL;
     }
@@ -4568,14 +4581,6 @@ int vj_perform_audio_start(veejay_t * info)
         return 0;
     }
 
-    if ( res == 2 )
-    {
-        vj_jack_stop();
-        info->audio = NO_AUDIO;
-        veejay_msg(VEEJAY_MSG_ERROR,"Please run jackd with a sample rate of %ld",(long)el->audio_rate );
-        return 0;
-    }
-
     vj_audio_jack_start_backoff_reset();
 
     if(vj_jack_has_input())
@@ -4995,7 +5000,8 @@ static long long vj_perform_fx_transport_tick(veejay_t *info, int id, int mode, 
     in.loop_edges = atomic_load_int(&settings->fx_loop_edges);
 
 #ifdef HAVE_JACK
-    if(t->mode == VJ_FX_TRANSPORT_BEAT_NUDGED) {
+    if(t->mode == VJ_FX_TRANSPORT_BEAT_NUDGED ||
+       (t->mode == VJ_FX_TRANSPORT_ELASTIC && t->nudge > 0)) {
         vj_audio_beat_snapshot_t snap;
         if(vj_audio_beat_get_snapshot(&settings->audio_beat, &snap)) {
             in.kick = snap.kick;
@@ -5024,7 +5030,7 @@ static void vj_perform_apply_first(veejay_t *info,performer_t *p, vjp_kf *todo_i
     }
 
     if(n_params > SAMPLE_MAX_PARAMETERS) {
-        veejay_msg(VEEJAY_MSG_WARNING, "FX %d has more than %d parameters", SAMPLE_MAX_PARAMETERS);
+        veejay_msg(VEEJAY_MSG_WARNING, "FX %d has more than %d parameters", e, SAMPLE_MAX_PARAMETERS);
         n_params = SAMPLE_MAX_PARAMETERS;
     }
 
@@ -6621,7 +6627,7 @@ int perform_slow_motion(
         return 0;
 
     const int frame_bytes = el->audio_bps;
-    const int pred_len = el->audio_rate / el->video_fps;
+    const int pred_len = vj_perform_audio_samples_per_frame(el);
     audio_edge_t *edge = p->audio_edge;
 
     if (frame_bytes <= 0 || pred_len <= 0)
@@ -6933,8 +6939,11 @@ int vj_perform_fill_audio_buffers(
     sample_ptr->cur_sfd = atomic_load_int(&settings->audio_slice);
     sample_ptr->speed = atomic_load_int(&settings->current_playback_speed);
 
-    int num_samples = (el->audio_rate / el->video_fps);
+    int num_samples = vj_perform_audio_samples_per_frame(el);
     int result = 0;
+
+    if (num_samples <= 0)
+        return 0;
 
     if (sample_ptr->max_sfd > 1) {
         long long slow_audio_frame = atomic_load_long_long(&settings->current_frame_num);
@@ -8376,7 +8385,8 @@ static int vj_perform_record_audio_expected_frames(veejay_t *info, editlist *el,
     if(rec_fps <= 0.0)
         return 0;
 
-    if(p->audio_rec_rate_key != el->audio_rate || p->audio_rec_fps_key <= 0.0)
+    if(p->audio_rec_rate_key != el->audio_rate || p->audio_rec_fps_key <= 0.0 ||
+       fabs(p->audio_rec_fps_key - rec_fps) > 1e-6)
     {
         p->audio_rec_frame_index = 0;
         p->audio_rec_rate_key = el->audio_rate;
@@ -11797,7 +11807,7 @@ static int32_t read_sample(const uint8_t *buf, int bytes_per_sample) {
     int32_t s = 0;
 
     switch (bytes_per_sample) {
-        case 1: s = (int8_t)buf[0]; break;
+        case 1: s = (int32_t)buf[0]; break; /* 8-bit PCM is unsigned */
         case 2: s = (int16_t)(buf[0] | (buf[1] << 8)); break;
         case 3:
             s = buf[0] | (buf[1] << 8) | (buf[2] << 16);
@@ -11813,6 +11823,18 @@ static int32_t read_sample(const uint8_t *buf, int bytes_per_sample) {
 }
 
 static void write_sample(uint8_t *buf, int bytes_per_sample, int32_t s) {
+    if (bytes_per_sample == 1) {
+        /* 8-bit PCM is unsigned: callers pass the value already offset by 128 */
+        buf[0] = (uint8_t)(s < 0 ? 0 : (s > 255 ? 255 : s));
+        return;
+    }
+    if (bytes_per_sample == 4) {
+        buf[0] = (uint8_t)s;
+        buf[1] = (uint8_t)(s >> 8);
+        buf[2] = (uint8_t)(s >> 16);
+        buf[3] = (uint8_t)(s >> 24);
+        return;
+    }
     int32_t max_val = (1 << (bytes_per_sample*8 - 1)) - 1;
     int32_t min_val = -(1 << (bytes_per_sample*8 - 1));
     if (s > max_val) s = max_val;
@@ -11868,17 +11890,18 @@ static void vj_audio_apply_volume(uint8_t *data, int frames, int frame_bytes, in
 
     const size_t total_bytes = (size_t)frames * (size_t)frame_bytes;
 
-    if(volume <= 0) {
-        veejay_memset(data, 0, total_bytes);
-        return;
-    }
-
     if(channels <= 0)
         channels = 1;
 
     const int bps = frame_bytes / channels;
     if(bps <= 0 || bps > 4 || bps * channels != frame_bytes)
         return;
+
+    if(volume <= 0) {
+        /* 8-bit PCM is unsigned; its silence is 0x80 */
+        veejay_memset(data, (bps == 1 ? 0x80 : 0), total_bytes);
+        return;
+    }
 
     const int64_t gain = gain_q31[volume];
     const size_t elements = (size_t)frames * (size_t)channels;
@@ -11887,8 +11910,8 @@ static void vj_audio_apply_volume(uint8_t *data, int frames, int frame_bytes, in
     switch(bps) {
         case 1:
             for(size_t i = 0; i < elements; i++) {
-                const int32_t s = (int8_t)p[i];
-                p[i] = (uint8_t)(int8_t)((s * gain) >> 31);
+                const int32_t s = (int32_t)p[i] - 128;
+                p[i] = (uint8_t)((int32_t)(((int64_t)s * gain) >> 31) + 128);
             }
             break;
 
@@ -11957,14 +11980,21 @@ int vj_audio_crossfade_buffers(
     float opacity_b
 ) {
 
-    if (num_samples <= 0)
+    if (num_samples <= 0 || num_channels <= 0)
         return 0;
+
+    if (!g->gain_lut[0] || !g->gain_lut[1] || g->gain_lut_len < 2) {
+        veejay_memset(out, (bytesperframe == num_channels ? 0x80 : 0),
+                      (size_t)num_samples * (size_t)bytesperframe);
+        return num_samples;
+    }
 
     t = fminf(fmaxf(t, 0.0f), 1.0f);
 
     int bps = bytesperframe / num_channels;
 
-    const int lut_max = (int)ceil(num_samples) - 1;
+    /* the gain table is indexed by transition progress, over its own length */
+    const int lut_max = g->gain_lut_len - 1;
     const float fidx = t * (float)lut_max;
     const int idx0 = (int)fidx;
     const int idx1 = (idx0 < lut_max) ? idx0 + 1 : idx0;
@@ -11991,8 +12021,10 @@ int vj_audio_crossfade_buffers(
         for (int ch = 0; ch < num_channels; ch++) {
             const int off = (i * num_channels + ch) * bps;
 
-            float sa = buf_a ? (float)read_sample(&buf_a[off], bps) : 0.0f;
-            float sb = buf_b ? (float)read_sample(&buf_b[off], bps) : 0.0f;
+            /* a missing side is silence (128 for unsigned 8-bit PCM) */
+            const float silence = (bps == 1) ? 128.0f : 0.0f;
+            float sa = buf_a ? (float)read_sample(&buf_a[off], bps) : silence;
+            float sb = buf_b ? (float)read_sample(&buf_b[off], bps) : silence;
 
             if (bps == 1) {
                 sa -= 128.0f;
@@ -13239,7 +13271,7 @@ static double vj_perform_runtime_audio_rate(veejay_t *info, editlist *el)
         double fps = settings->output_fps;
         if (fps <= 0.0)
             fps = el->video_fps;
-        rate = fps / (double)el->video_fps;
+        rate = (el->video_fps > 0.0) ? fps / (double)el->video_fps : 1.0;
     }
 
     if (rate < 0.01)
@@ -13850,9 +13882,11 @@ static int vj_perform_queue_audio_frame_buf(veejay_t *info, performer_t *p, uint
         return 0;
 
     if(!el->has_audio || speed == 0 || target_frame == -1) {
-        num_samples = (el->audio_rate / el->video_fps);
+        num_samples = vj_perform_audio_samples_per_frame(el);
         int bps = el->audio_bps;
-        veejay_memset( a_buf, 0, num_samples * bps);
+        if(num_samples <= 0 || bps <= 0)
+            return 0;
+        veejay_memset( a_buf, (el->audio_chans > 0 && bps == el->audio_chans ? 0x80 : 0), (size_t)num_samples * (size_t)bps);
         return num_samples;
     }
 

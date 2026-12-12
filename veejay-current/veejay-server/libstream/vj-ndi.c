@@ -1033,7 +1033,7 @@ vj_ndi_receiver *vj_ndi_receiver_create(const char *source_name,
     receiver->source_name = vj_ndi_strdup(resolved_name);
     receiver->width = width;
     receiver->height = height;
-    receiver->fps = fps;
+    receiver->fps = (fps > 0.0) ? fps : 25.0;
     receiver->audio_rate = audio_rate;
     receiver->audio_channels = audio_channels;
     receiver->audio_bits = 16;

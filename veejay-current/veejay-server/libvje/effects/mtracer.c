@@ -163,8 +163,13 @@ static inline uint8_t mtracer_overlay_pixel(int mode, int a, int b)
             return mtracer_y(a + (2 * b) - 255);
 
         case VJ_EFFECT_BLEND_ADDTEST4:
-            b -= 255;
-            return b <= pixel_Y_lo_ ? (uint8_t)a : (uint8_t)((a * a) / b);
+            if(a < pixel_Y_lo_)
+                a = pixel_Y_lo_;
+            if(b < pixel_Y_lo_)
+                b = pixel_Y_lo_;
+            if(b < 1)
+                b = 1;
+            return mtracer_u8((a * a) / b);
 
         case VJ_EFFECT_BLEND_MULSUB:
             b = 255 - b;

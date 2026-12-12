@@ -113,6 +113,8 @@ typedef struct
     long         num_frames[MAX_EDIT_LIST_FILES];
     long         max_frame_sizes[MAX_EDIT_LIST_FILES];
     uint64_t    *frame_list;
+    uint64_t    **retired_frame_lists; /* replaced lists, freed by vj_el_free */
+    int         num_retired_frame_lists;
 
     int last_afile;
     long last_apos;
@@ -147,7 +149,6 @@ void vj_el_init(int out, int sj, int dw, int dh, float fps);
 int vj_el_is_dv(editlist *el);
 void vj_el_free(editlist *el);
 
-int vj_el_get_audio_frame_at(editlist *el, uint32_t nframe, uint8_t *dst, int speed);
 
 int vj_el_append_video_file(editlist *el, char *filename);
 
@@ -160,7 +161,10 @@ int vj_el_get_video_frame_ex(editlist *el,
                              vj_el_chroma requested_chroma,
                              vj_el_chroma *actual_chroma);
 
-int vj_el_get_audio_frame(editlist *el, uint32_t nframe, uint8_t *dst);
+int vj_el_get_audio_frame(editlist *el, long long nframe, uint8_t *dst);
+/* Install a new frame list of 'count' entries while other threads may read the
+   old one: the old list is kept until vj_el_free. */
+int vj_el_publish_frame_list(editlist *el, uint64_t *list, uint64_t count);
 int vj_el_retarget_audio(editlist *el,
                          long sample_rate,
                          int channels,

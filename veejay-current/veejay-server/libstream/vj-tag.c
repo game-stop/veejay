@@ -1668,9 +1668,20 @@ int vj_tag_new(int type, char *filename, int stream_nr, editlist * el, int pix_f
         break;
     case VJ_TAG_TYPE_NDI:
         snprintf(tag->source_name, SOURCE_NAME_LEN, "%s", filename ? filename : "");
-        tag->priv = vj_ndi_receiver_create(tag->source_name, w, h, fps,
-                                           (_tag_info->dummy && _tag_info->dummy->arate > 0) ? _tag_info->dummy->arate : 48000,
-                                           (_tag_info->dummy && _tag_info->dummy->achans > 0) ? _tag_info->dummy->achans : 2);
+        {
+            /* NDI audio is delivered as 16-bit PCM in the format audio playback was opened with */
+            int ndi_arate = (_tag_info->dummy && _tag_info->dummy->arate > 0) ? _tag_info->dummy->arate : 48000;
+            int ndi_achans = (_tag_info->dummy && _tag_info->dummy->achans > 0) ? _tag_info->dummy->achans : 2;
+            if(el && el->has_audio && el->audio_rate > 0 && el->audio_chans > 0) {
+                ndi_arate = (int) el->audio_rate;
+                ndi_achans = el->audio_chans;
+                if(el->audio_bits != 16)
+                    veejay_msg(VEEJAY_MSG_WARNING,
+                               "NDI audio is 16-bit, project audio is %d-bit; NDI audio will not play correctly",
+                               el->audio_bits);
+            }
+            tag->priv = vj_ndi_receiver_create(tag->source_name, w, h, fps, ndi_arate, ndi_achans);
+        }
         if(!tag->priv) {
             veejay_msg(VEEJAY_MSG_ERROR, "Unable to open NDI source '%s'", tag->source_name);
             goto TAG_NEW_FAILED;
@@ -2303,7 +2314,7 @@ int vj_tag_get_effect(int t1, int position)
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
         return -1;
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
         return -1;
     if (tag->effect_chain[position]->e_flag == 0)
         return -1;
@@ -2314,7 +2325,7 @@ void *vj_tag_get_plugin(int t1, int position, void *instance)
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
     return NULL;
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return NULL;
 
     if( instance != NULL )
@@ -3024,6 +3035,8 @@ int vj_tag_get_effect_any(int t1, int position) {
     vj_tag *tag = vj_tag_get(t1);
     if(!tag )
        return 0;
+    if(position < 0 || position >= SAMPLE_MAX_EFFECTS)
+        return 0;
     return tag->effect_chain[position]->effect_id;
 }
 
@@ -3060,6 +3073,8 @@ int vj_tag_chain_reset_kf( int s1, int entry )
 {
    vj_tag *tag = vj_tag_get(s1);
    if (!tag) return -1;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return -1;
    tag->effect_chain[entry]->kf_status = 0;
    tag->effect_chain[entry]->kf_type = 0;
    if(tag->effect_chain[entry]->kf)
@@ -3073,6 +3088,8 @@ int vj_tag_get_kf_status(int s1, int entry, int *type )
    vj_tag *tag = vj_tag_get(s1);
    if (!tag)
     return 0;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return 0;
    if(type != NULL)
        *type = tag->effect_chain[entry]->kf_type;
 
@@ -3084,6 +3101,8 @@ void    vj_tag_set_kf_type(int s1, int entry, int type )
    vj_tag *tag = vj_tag_get(s1);
    if (!tag)
     return;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return;
    tag->effect_chain[entry]->kf_type = type;
 }
 
@@ -3091,6 +3110,8 @@ int vj_tag_chain_set_kf_status( int s1, int entry, int status )
 {
    vj_tag *tag = vj_tag_get(s1);
    if (!tag) return -1;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return -1;
    tag->effect_chain[entry]->kf_status = status;
    return 1;    
 }
@@ -3100,7 +3121,7 @@ unsigned char *vj_tag_chain_get_kfs( int s1, int entry, int parameter_id, int *l
    vj_tag *tag = vj_tag_get(s1);
    if (!tag)
     return NULL;
-   if ( entry < 0 || entry > SAMPLE_MAX_EFFECTS )
+   if ( entry < 0 || entry >= SAMPLE_MAX_EFFECTS )
         return NULL;
    if(keyframe_is_chain_opacity_parameter(parameter_id))
        return vj_tag_chain_fade_get_kfs(s1, len);
@@ -3117,6 +3138,8 @@ void    *vj_tag_get_kf_port( int s1, int entry )
 {
     vj_tag *tag = vj_tag_get(s1);
     if(!tag) return NULL;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return NULL;
         return tag->effect_chain[entry]->kf;
 }
 
@@ -3193,7 +3216,7 @@ int vj_tag_get_chain_status(int t1, int position)
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
     return -1;
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
     return tag->effect_chain[position]->e_flag;
 }
@@ -3202,7 +3225,7 @@ int vj_tag_set_chain_status(int t1, int position, int status)
 {
     vj_tag *tag = vj_tag_get(t1);
     
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
     tag->effect_chain[position]->e_flag = status;
     return 1;
@@ -3245,7 +3268,7 @@ int vj_tag_get_effect_arg(int t1, int position, int argnr)
     return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
-    if (argnr < 0 || argnr > SAMPLE_MAX_PARAMETERS)
+    if (argnr < 0 || argnr >= SAMPLE_MAX_PARAMETERS)
     return -1;
 
     return tag->effect_chain[position]->arg[argnr];
@@ -3258,7 +3281,7 @@ int vj_tag_set_effect_arg(int t1, int position, int argnr, int value)
     return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
-    if (argnr < 0 || argnr > SAMPLE_MAX_PARAMETERS)
+    if (argnr < 0 || argnr >= SAMPLE_MAX_PARAMETERS)
     return -1;
 
     tag->effect_chain[position]->arg[argnr] = value;
@@ -3487,6 +3510,8 @@ int vj_tag_get_subrender(int t1, int position, int *do_subrender)
     vj_tag *tag = vj_tag_get(t1);
     if(!tag)
         return -1;
+    if(position < 0 || position >= SAMPLE_MAX_EFFECTS)
+        return -1;
     *do_subrender = tag->effect_chain[position]->is_rendering;
     return tag->subrender;
 }
@@ -3628,6 +3653,8 @@ int vj_tag_chain_remove(int t1, int index)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
+        return -1;
+    if(index < 0 || index >= SAMPLE_MAX_EFFECTS)
         return -1;
 
     if( tag->effect_chain[index]->effect_id != -1 ) {
@@ -4308,7 +4335,6 @@ static void tagParseEffect(xmlDocPtr doc, xmlNodePtr cur, vj_tag *tag, int ident
     if (cur == NULL)
         return;
 
-    xmlNodePtr curarg = cur;
 
     while (cur != NULL)
     {
@@ -4391,7 +4417,7 @@ static void tagParseEffect(xmlDocPtr doc, xmlNodePtr cur, vj_tag *tag, int ident
         else {
             if(anim)
             {        
-                tagParseKeys( doc, curarg->xmlChildrenNode, tag->effect_chain[chain_index]->kf);
+                tagParseKeys( doc, anim, tag->effect_chain[chain_index]->kf);
             }
         }
     }
@@ -4519,8 +4545,10 @@ void tagParseStreamFX(char *sampleFile, xmlDocPtr doc, xmlNodePtr cur, void *fon
         } else if( !xmlStrcmp(cur->name, (const xmlChar*) "loop_stat_stop")) {
         	loop_stat_stop = get_xml_int(doc,cur);
         } else if (!xmlStrcmp(cur->name, (const xmlChar *) XMLTAG_EFFECTS)) {
-            fx[k] = cur->xmlChildrenNode;
-            k++;
+            if (k < (int)(sizeof(fx) / sizeof(fx[0]))) {
+                fx[k] = cur->xmlChildrenNode;
+                k++;
+            }
         } else  if(!xmlStrcmp(cur->name, (const xmlChar*) XMLTAG_TRANSITION_SHAPE)) {
             transition_shape = get_xml_int(doc,cur);
         } else if(!xmlStrcmp(cur->name, (const xmlChar*) XMLTAG_TRANSITION_LENGTH)) {

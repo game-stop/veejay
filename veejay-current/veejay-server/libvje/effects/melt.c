@@ -40,9 +40,6 @@
 #define LUT_MASK     (LUT_SIZE - 1)
 #define COS_OFFSET   (LUT_SIZE >> 2)
 
-static int16_t sin_lut_q14[LUT_SIZE];
-static int lut_initialized = 0;
-
 typedef struct {
     uint8_t *bufY;
     uint8_t *bufU;
@@ -52,6 +49,7 @@ typedef struct {
     int32_t time_q16;
     int first_frame;
     uint32_t seed;
+    int16_t sin_lut_q14[LUT_SIZE];
 } melt_t;
 
 static inline int clampi(int v, int lo, int hi)
@@ -65,17 +63,12 @@ static inline uint8_t melt_blend255(uint8_t a, uint8_t b, int alpha)
     return (uint8_t)(((x + 1) + (x >> 8)) >> 8);
 }
 
-static void init_trig_lut_q14(void)
+static void init_trig_lut_q14(int16_t *sin_lut_q14)
 {
-    if(lut_initialized)
-        return;
-
     for(int i = 0; i < LUT_SIZE; i++) {
         const float angle = ((float)i * 6.28318530718f) / (float)LUT_SIZE;
         sin_lut_q14[i] = (int16_t)(a_sin(angle) * (float)TRIG_SCALE);
     }
-
-    lut_initialized = 1;
 }
 
 static inline int32_t get_hash_rand(uint32_t x, uint32_t y, uint32_t seed)
@@ -183,7 +176,7 @@ void *melt_malloc(int w, int h)
     t->first_frame = 1;
     t->seed = 0x12345678u;
 
-    init_trig_lut_q14();
+    init_trig_lut_q14(t->sin_lut_q14);
 
     return (void*) t;
 }
@@ -215,6 +208,7 @@ void melt_apply(void *ptr, VJFrame *A, int *args)
 
     int32_t *restrict vx = t->vx;
     int32_t *restrict vy = t->vy;
+    const int16_t *restrict sin_lut_q14 = t->sin_lut_q14;
 
     const int32_t ce_factor = curl_amt * ((speed_q8 * intensity) >> 4);
     const int32_t energy_base = (speed_q8 * intensity) >> 8;

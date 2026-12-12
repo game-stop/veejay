@@ -1184,6 +1184,8 @@ static struct {                 /* hardcoded keyboard layout (the default keys) 
 struct {
     int vims_id;
 } dont_forward_vims[] = {
+    { VIMS_QUIT },
+    { VIMS_CLOSE },
     { VIMS_VIEWPORT },
     { VIMS_FRONTBACK },
     { VIMS_PROJECTION },
@@ -1509,6 +1511,62 @@ static inline char *append_msg(char *dst, const char *str)
     memcpy(dst, str, len);
     dst[len] = '\0';
     return dst + len;
+}
+
+/* Growable reply buffer for list replies whose size depends on how many
+   samples or streams exist. Appends a 3-digit length prefixed message. */
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+    size_t max; /* largest payload the reply header can describe */
+} vj_reply_buf_t;
+
+static int vj_reply_buf_init(vj_reply_buf_t *r, size_t max)
+{
+    r->cap = SEND_BUF;
+    r->len = 0;
+    r->max = max;
+    r->buf = (char*) vj_calloc(r->cap);
+    return r->buf != NULL;
+}
+
+/* returns 0 when the message does not fit within r->max or memory runs out */
+static int vj_reply_buf_add_msg(vj_reply_buf_t *r, const char *str)
+{
+    size_t len = strlen(str);
+    if(len > 999) len = 999;
+    const size_t need = r->len + 3 + len + 1;
+    if(need - 1 > r->max)
+        return 0;
+    if(need > r->cap) {
+        size_t cap = r->cap;
+        while(cap < need)
+            cap *= 2;
+        char *nb = (char*) realloc(r->buf, cap);
+        if(!nb)
+            return 0;
+        r->buf = nb;
+        r->cap = cap;
+    }
+    format_msg(r->buf + r->len, str);
+    r->len += 3 + len;
+    return 1;
+}
+
+/* header of 'digits' zero padded decimal length, then the payload */
+static char *vj_reply_buf_finish(vj_reply_buf_t *r, int digits)
+{
+    char *out = (char*) vj_calloc((size_t)digits + r->len + 1);
+    if(out) {
+        snprintf(out, (size_t)digits + 1, "%0*zu", digits, r->len);
+        if(r->len)
+            memcpy(out + digits, r->buf, r->len);
+        out[digits + r->len] = '\0';
+    }
+    free(r->buf);
+    r->buf = NULL;
+    return out;
 }
 
 static void vj_event_free_string_list(char **list)
@@ -2331,10 +2389,18 @@ static void vj_event_parse_bundle_text(veejay_t *v, char *msg)
     int offset = 3;
     char atomic_msg[256];
 
-    if (msg[offset] != ':') return;
+    /* "NNN:CCC{...}": a 3 digit selector, ':' and exactly 3 digits for the count */
+    if (strlen(msg) < 8 || msg[offset] != ':') return;
 
     offset++;
-    if (sscanf(msg + offset, "%03d", &num_msg) <= 0 || num_msg <= 0) {
+    if (!isdigit((unsigned char) msg[offset]) ||
+        !isdigit((unsigned char) msg[offset + 1]) ||
+        !isdigit((unsigned char) msg[offset + 2])) {
+        veejay_msg(VEEJAY_MSG_ERROR, "(VIMS) Invalid number of messages in bundle: %s", msg);
+        return;
+    }
+    num_msg = (msg[offset] - '0') * 100 + (msg[offset + 1] - '0') * 10 + (msg[offset + 2] - '0');
+    if (num_msg <= 0) {
         veejay_msg(VEEJAY_MSG_ERROR, "(VIMS) Invalid number of messages in bundle: %s", msg);
         return;
     }
@@ -2834,9 +2900,25 @@ static int vj_parse_and_queue_to_master(
         }
     }
 
+    /* buf may live in the link's receive pool, which an event (e.g. one that
+       closes the link) can release: keep what is forwarded before parsing */
+    char *fwd_copy = NULL;
+    if(should_forward) {
+        fwd_copy = (char*) malloc((size_t) prefix_len + (size_t) payload_len + 1);
+        if(!fwd_copy)
+            should_forward = 0;
+        else {
+            memcpy(fwd_copy, buf, prefix_len);
+            if(payload_len > 0)
+                memcpy(fwd_copy + prefix_len, colon + 1, payload_len);
+            fwd_copy[prefix_len + payload_len] = '\0';
+        }
+    }
+
     int ok = vj_event_parse_msg(v, (char*)buf, len);
     if(!ok) {
-        veejay_msg(0, "Error while parsing '%.*s'", len, buf);
+        veejay_msg(0, "Error while parsing '%.*s'", len, fwd_copy ? fwd_copy : "");
+        free(fwd_copy);
         return 0;
     }
 
@@ -2851,6 +2933,7 @@ static int vj_parse_and_queue_to_master(
 
     if(inject_len <= 0 || inject_len >= (int)sizeof(inject)) {
         veejay_msg(0, "Buffer misuse while building forwarded VIMS message");
+        free(fwd_copy);
         return 0;
     }
 
@@ -2865,8 +2948,10 @@ static int vj_parse_and_queue_to_master(
             new_cap = (new_cap * 2) + 64;
 
         char *tmp = realloc(*to_master_buf, new_cap);
-        if(!tmp)
+        if(!tmp) {
+            free(fwd_copy);
             return 0;
+        }
 
         *to_master_buf = tmp;
         *to_master_capacity = new_cap;
@@ -2874,16 +2959,17 @@ static int vj_parse_and_queue_to_master(
 
     char *dst = *to_master_buf + *to_master_size;
 
-    memcpy(dst, buf, prefix_len);
+    memcpy(dst, fwd_copy, prefix_len);
     dst += prefix_len;
 
     memcpy(dst, inject, inject_len);
     dst += inject_len;
 
     if(payload_len > 0) {
-        memcpy(dst, colon + 1, payload_len);
+        memcpy(dst, fwd_copy + prefix_len, payload_len);
         dst += payload_len;
     }
+    free(fwd_copy);
 
     *dst = ';';
     dst++;
@@ -3019,13 +3105,16 @@ void vj_event_update_remote(void *ptr)
              res = vj_server_update(v->vjs[VEEJAY_PORT_MAT],0 );
             if(res > 0)
             {
-                v->uc->current_link = 0;
+                /* multicast commands have no TCP connection to reply on */
+                const int saved_link = v->uc->current_link;
+                v->uc->current_link = -1;
                 char *buf = NULL;
                 int len =0;
                 while( ( buf = vj_server_retrieve_msg( v->vjs[VEEJAY_PORT_MAT], 0, &len )) != NULL )
                 {   
                     vj_event_parse_and_maybe_requeue_events( v, buf,len );
                 }
+                v->uc->current_link = saved_link;
             }
         }
     }
@@ -4107,6 +4196,7 @@ void    vj_event_sub_render_entry( void *ptr, const char format[], va_list ap )
         SAMPLE_DEFAULTS(args[0]);
 
         if(args[1] == -1) args[1] = sample_get_selected_entry(args[0]);
+        if(v_chi(args[1])) return;
 
         int entry_render = 0;
         int subrender = sample_get_subrender(args[0],args[1],&entry_render);
@@ -4125,6 +4215,7 @@ void    vj_event_sub_render_entry( void *ptr, const char format[], va_list ap )
         STREAM_DEFAULTS(args[0]);
         
         if(args[1] == -1) args[1] = vj_tag_get_selected_entry(args[0]);
+        if(v_chi(args[1])) return;
 
         int entry_render = 0;
         int subrender = vj_tag_get_subrender(args[0],args[1],&entry_render);
@@ -4586,7 +4677,11 @@ void    vj_event_set_volume(void *ptr, const char format[], va_list ap)
         {
             veejay_msg(VEEJAY_MSG_INFO, "Volume set to %d", args[0]);
         }
-#else       
+        else
+        {
+            veejay_msg(VEEJAY_MSG_WARNING, "Volume not set: audio playback is not active");
+        }
+#else
         veejay_msg(VEEJAY_MSG_ERROR, "Audio support not compiled in");
 #endif
     }
@@ -9037,7 +9132,7 @@ void vj_event_entry_up(void *ptr, const char format[], va_list ap)
         if(SAMPLE_PLAYING(v))
         {
             c = sample_get_selected_entry(v->uc->sample_id) + args[0];
-            if(c >= SAMPLE_MAX_EFFECTS) c = 0;
+            c = ((c % SAMPLE_MAX_EFFECTS) + SAMPLE_MAX_EFFECTS) % SAMPLE_MAX_EFFECTS;
             sample_set_selected_entry( v->uc->sample_id, c);
             effect_id = sample_get_effect_any(v->uc->sample_id, c );
             flag = sample_get_chain_status(v->uc->sample_id,c);
@@ -9045,7 +9140,7 @@ void vj_event_entry_up(void *ptr, const char format[], va_list ap)
         if(STREAM_PLAYING(v))
         {
             c = vj_tag_get_selected_entry(v->uc->sample_id)+args[0];
-            if( c>= SAMPLE_MAX_EFFECTS) c = 0;
+            c = ((c % SAMPLE_MAX_EFFECTS) + SAMPLE_MAX_EFFECTS) % SAMPLE_MAX_EFFECTS;
             vj_tag_set_selected_entry(v->uc->sample_id,c);
             effect_id = vj_tag_get_effect_any(v->uc->sample_id,c);
             flag = vj_tag_get_chain_status(v->uc->sample_id,c);
@@ -9071,7 +9166,7 @@ void vj_event_entry_down(void *ptr, const char format[] ,va_list ap)
         if(SAMPLE_PLAYING(v))
         {
             c = sample_get_selected_entry( v->uc->sample_id ) - args[0];
-            if(c < 0) c = SAMPLE_MAX_EFFECTS-1;
+            c = ((c % SAMPLE_MAX_EFFECTS) + SAMPLE_MAX_EFFECTS) % SAMPLE_MAX_EFFECTS;
             sample_set_selected_entry( v->uc->sample_id, c);
             effect_id = sample_get_effect_any(v->uc->sample_id, c );
             flag = sample_get_chain_status(v->uc->sample_id,c);
@@ -9079,7 +9174,7 @@ void vj_event_entry_down(void *ptr, const char format[] ,va_list ap)
         if(STREAM_PLAYING(v))
         {
             c = vj_tag_get_selected_entry(v->uc->sample_id) - args[0];
-            if(c<0) c= SAMPLE_MAX_EFFECTS-1;
+            c = ((c % SAMPLE_MAX_EFFECTS) + SAMPLE_MAX_EFFECTS) % SAMPLE_MAX_EFFECTS;
             vj_tag_set_selected_entry(v->uc->sample_id,c);
             effect_id = vj_tag_get_effect_any(v->uc->sample_id,c);
             flag = vj_tag_get_chain_status(v->uc->sample_id,c);
@@ -13693,57 +13788,35 @@ void vj_event_print_info(void *ptr, const char format[], va_list ap)
 void vj_event_send_track_list(void *ptr, const char format[], va_list ap)
 {
     veejay_t *v = (veejay_t*)ptr;
+    vj_reply_buf_t r;
 
-    char *s_print_buf = get_print_buf(0);
-    char *p = s_print_buf;
-
-    p += 5; // reserve space for total length
+    if(!vj_reply_buf_init(&r, 99999))
+        return;
 
     int n = vj_tag_highest();
-    if (n >= 1)
+    for (int i = 0; i <= n; i++)
     {
-        char *print_buf = get_print_buf(SEND_BUF);
-        char *q = print_buf;
-
-        for (int i = 0; i <= n; i++)
+        if (vj_tag_exists(i))
         {
-            if (vj_tag_exists(i))
+            vj_tag *tag = vj_tag_get(i);
+            if (tag->source_type == VJ_TAG_TYPE_NET)
             {
-                vj_tag *tag = vj_tag_get(i);
-                if (tag->source_type == VJ_TAG_TYPE_NET)
-                {
-                    char space[320];
-                    snprintf(space,
-                             sizeof(space),
-                             "%s %d %d",
-                             tag->source_name,
-                             tag->video_channel,
-                             tag->id);
-                    q = FORMAT_MSG(q, space);
-                }
+                char space[320];
+                snprintf(space,
+                         sizeof(space),
+                         "%s %d %d",
+                         tag->source_name,
+                         tag->video_channel,
+                         tag->id);
+                if(!vj_reply_buf_add_msg(&r, space))
+                    break;
             }
         }
-
-        size_t total_len = q - print_buf;
-
-        vj_event_write_u05(s_print_buf, total_len);
-
-        p = APPEND_MSG(p, print_buf);
-
-        free(print_buf);
-    }
-    else
-    {
-        s_print_buf[0] = '0';
-        s_print_buf[1] = '0';
-        s_print_buf[2] = '0';
-        s_print_buf[3] = '0';
-        s_print_buf[4] = '0';
-        p = s_print_buf + 5;
     }
 
-    *p = '\0';
-
+    char *s_print_buf = vj_reply_buf_finish(&r, 5);
+    if(!s_print_buf)
+        return;
     SEND_MSG(v, s_print_buf);
     free(s_print_buf);
 }
@@ -13752,6 +13825,7 @@ void vj_event_send_tag_list(void *ptr, const char format[], va_list ap)
 {
     int args[1];
     veejay_t *v = (veejay_t*)ptr;
+    vj_reply_buf_t r;
 
     P_A(args, sizeof(args), NULL, 0, format, ap);
 
@@ -13759,61 +13833,42 @@ void vj_event_send_tag_list(void *ptr, const char format[], va_list ap)
     if (args[0] > 0)
         start_from_tag = args[0];
 
-    char *s_print_buf = get_print_buf(0);
-    char *p = s_print_buf;
-    p += 5;
+    if(!vj_reply_buf_init(&r, 99999))
+        return;
 
     int n = vj_tag_highest();
-    if (n >= 1)
+    for (int i = start_from_tag; i <= n; i++)
     {
-        char *print_buf = get_print_buf(SEND_BUF);
-        char *q = print_buf;
-
-        for (int i = start_from_tag; i <= n; i++)
+        if (vj_tag_exists(i))
         {
-            if (vj_tag_exists(i))
-            {
-                vj_tag *tag = vj_tag_get(i);
-                char source_name[255];
-                vj_tag_get_source_name(i, source_name, sizeof(source_name));
+            vj_tag *tag = vj_tag_get(i);
+            char source_name[255];
+            vj_tag_get_source_name(i, source_name, sizeof(source_name));
 
-                char line[512];
-                int line_len = snprintf(line, sizeof(line), "%05d%02d%03d%03d%03d%03d%03zu%s",
-                    i,
-                    vj_tag_get_type(i),
-                    tag->color_r,
-                    tag->color_g,
-                    tag->color_b,
-                    tag->opacity,
-                    strlen(source_name),
-                    source_name
-                );
+            char line[512];
+            int line_len = snprintf(line, sizeof(line), "%05d%02d%03d%03d%03d%03d%03zu%s",
+                i,
+                vj_tag_get_type(i),
+                tag->color_r,
+                tag->color_g,
+                tag->color_b,
+                tag->opacity,
+                strlen(source_name),
+                source_name
+            );
 
-                if (line_len < 0 || line_len >= (int)sizeof(line))
-                    continue;
+            if (line_len < 0 || line_len >= (int)sizeof(line))
+                continue;
 
-                q = FORMAT_MSG(q, line);
-            }
+            /* the 5 digit header limits the reply; clients continue from the last id */
+            if(!vj_reply_buf_add_msg(&r, line))
+                break;
         }
-
-        size_t total_len = q - print_buf;
-
-        vj_event_write_u05(s_print_buf, total_len);
-
-        p = APPEND_MSG(p, print_buf);
-        free(print_buf);
-    }
-    else
-    {
-        s_print_buf[0] = '0';
-        s_print_buf[1] = '0';
-        s_print_buf[2] = '0';
-        s_print_buf[3] = '0';
-        s_print_buf[4] = '0';
-        p = s_print_buf + 5;
     }
 
-    *p = '\0';
+    char *s_print_buf = vj_reply_buf_finish(&r, 5);
+    if(!s_print_buf)
+        return;
     SEND_MSG(v, s_print_buf);
     free(s_print_buf);
 }
@@ -14436,23 +14491,18 @@ void vj_event_send_sample_list(void *ptr, const char format[], va_list ap)
     veejay_t *v = (veejay_t*)ptr;
     int args[2];
     int start_from_sample = 1;
+    vj_reply_buf_t r;
 
     P_A(args, sizeof(args), NULL, 0, format, ap);
     if (args[0] > 0)
         start_from_sample = args[0];
 
-    char *s_print_buf = get_print_buf(0);
-    memset(s_print_buf, 0, 9 );
-    char *p = s_print_buf;
-
-    p += 8;
+    if(!vj_reply_buf_init(&r, 99999999))
+        return;
 
     int n = sample_highest();
     if (n > 1)
     {
-        char *print_buf = get_print_buf(SEND_BUF);
-        char *q = print_buf;
-
         for (int i = start_from_sample; i <= n; i++)
         {
             if (!sample_exists(i))
@@ -14473,27 +14523,14 @@ void vj_event_send_sample_list(void *ptr, const char format[], va_list ap)
             if (cmd_len <= 0 || cmd_len >= (int)sizeof(cmd))
                 continue;
 
-            char line[sizeof(cmd) + 16];
-            FORMAT_MSG(line, cmd);
-            q = APPEND_MSG(q, line);
+            if(!vj_reply_buf_add_msg(&r, cmd))
+                break;
         }
-
-        size_t total_len = q - print_buf;
-        char temp_h[10];
-        snprintf(temp_h, 10, "%08zu", total_len);
-        memcpy(s_print_buf, temp_h, 8);
-        p = s_print_buf + 8;
-        p = APPEND_MSG(p, print_buf);
-
-        free(print_buf);
-    }
-    else
-    {
-        for (int i = 0; i < 8; i++)
-            s_print_buf[i] = '0';
-        s_print_buf[8] = '\0';
     }
 
+    char *s_print_buf = vj_reply_buf_finish(&r, 8);
+    if(!s_print_buf)
+        return;
     SEND_MSG(v, s_print_buf);
     free(s_print_buf);
 }
@@ -14593,6 +14630,10 @@ void vj_event_send_stream_args(void *ptr, const char format[], va_list ap)
             veejay_memset(tagargs, 0, sizeof(tagargs));
 
             vj_tag_generator_get_args(args[0], tagargs, &n_args, &id);
+            if (n_args < 0)
+                n_args = 0;
+            if (n_args > MAX_ARGUMENTS - 1)
+                n_args = MAX_ARGUMENTS - 1;
 
             char line[8192];
             char *p = line;
@@ -14607,6 +14648,7 @@ void vj_event_send_stream_args(void *ptr, const char format[], va_list ap)
             }
 
             p = vj_sprintf(p, tagargs[n_args]);
+            *p = '\0';
 
             char fline[8224];
             FORMAT_MSG(fline, line);

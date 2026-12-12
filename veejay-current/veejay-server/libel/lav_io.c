@@ -58,8 +58,9 @@ extern int get_ffmpeg_pixfmt(int p);
 
 extern int AVI_errno;
 static int _lav_io_default_chroma = CHROMAUNKNOWN;
-static char video_format=' ';
-static int  internal_error=0;
+/* per thread: video and audio are read from different threads */
+static __thread char video_format=' ';
+static __thread int  internal_error=0;
 
 #define ERROR_JPEG      1
 #define ERROR_MALLOC    2
@@ -233,9 +234,11 @@ lav_file_t *lav_open_output_file(char *filename, char format,
                     int width, int height, int interlaced, double fps,
                     int asize, int achans, long arate)
 {
-   lav_file_t *lav_fd = (lav_file_t*) vj_malloc(sizeof(lav_file_t));
+   lav_file_t *lav_fd = (lav_file_t*) vj_calloc(sizeof(lav_file_t));
 
    if(lav_fd==0) { internal_error=ERROR_MALLOC; return NULL; }
+
+   pthread_mutex_init(&lav_fd->io_lock, NULL);
 
    /* Set lav_fd */
 
@@ -419,11 +422,26 @@ int lav_close(lav_file_t *lav_file)
             break;
     }
 
-    if(lav_file) free(lav_file);
-    
+    if(lav_file) {
+        pthread_mutex_destroy(&lav_file->io_lock);
+        free(lav_file);
+    }
+
     lav_file = NULL;
 
     return ret;
+}
+
+void lav_lock(lav_file_t *lav_file)
+{
+    if(lav_file)
+        pthread_mutex_lock(&lav_file->io_lock);
+}
+
+void lav_unlock(lav_file_t *lav_file)
+{
+    if(lav_file)
+        pthread_mutex_unlock(&lav_file->io_lock);
 }
 
 long    lav_bytes_remain( lav_file_t *lav_file )
@@ -973,6 +991,7 @@ int lav_set_audio_position(lav_file_t *lav_file, long clip)
 
 int lav_read_audio(lav_file_t *lav_file, uint8_t *audbuf, long samps)
 {
+    video_format = lav_file->format; internal_error = 0; /* for error messages */
     if(!lav_file->has_audio)
     {
             internal_error = ERROR_NOAUDIO;
@@ -1057,6 +1076,8 @@ lav_file_t *lav_open_input_file(char *filename, size_t mmap_size)
    lav_file_t *lav_fd = (lav_file_t*) vj_calloc(sizeof(lav_file_t));
 
    if(lav_fd==0) { internal_error=ERROR_MALLOC; return NULL; }
+
+   pthread_mutex_init(&lav_fd->io_lock, NULL);
 
    /* Set lav_fd */
 
@@ -1468,7 +1489,7 @@ ERREXIT:
 
 const char *lav_strerror(void)
 {
-   static char error_string[1024];
+   static __thread char error_string[1024];
 
    switch(internal_error)
    {

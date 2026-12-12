@@ -19,6 +19,7 @@
  */
 
 #include "common.h"
+#include "volumetrictelemetry.h"
 #include <math.h>
 #include <stdint.h>
 #include <veejaycore/vjmem.h>
@@ -39,6 +40,16 @@
 #define P_COLOR_SHIFT      11 
 #define P_GRID_DENSITY     12 
 
+#define VT_MAX_RADIUS 16 /* P_THICKNESS max 32 */
+
+typedef struct {
+    int16_t sx;
+    int16_t sy;
+    int16_t u;
+    int16_t v;
+    float amp;
+} vt_splat_t;
+
 typedef struct {
     int w;
     int h;
@@ -57,6 +68,12 @@ typedef struct {
     uint8_t *trail_y;
     uint8_t *trail_u;
     uint8_t *trail_v;
+
+    vt_splat_t *splat;   /* projected points, one slice of w entries per grid row */
+    int *row_count;      /* valid points per grid row */
+    int *bucket_start;   /* per screen-row bucket offsets into order[] */
+    int *bucket_cur;
+    int *order;          /* splat indices sorted by screen row, grid order within */
 
     // Smoothed parameters
     float eff_feedback_mix;
@@ -206,8 +223,13 @@ void *volumetrictelemetry_malloc(int w, int h)
 
     size_t total_u8 = (size_t) c->len * 6;
     c->prev_y = (uint8_t *) vj_malloc(total_u8);
-    if (!c->prev_y) {
-        free(c);
+    c->splat = (vt_splat_t *) vj_malloc(sizeof(vt_splat_t) * (size_t) c->len);
+    c->order = (int *) vj_malloc(sizeof(int) * (size_t) c->len);
+    c->row_count = (int *) vj_calloc(sizeof(int) * (size_t) h);
+    c->bucket_start = (int *) vj_calloc(sizeof(int) * (size_t) (h + 2 * VT_MAX_RADIUS + 2));
+    c->bucket_cur = (int *) vj_calloc(sizeof(int) * (size_t) (h + 2 * VT_MAX_RADIUS + 2));
+    if (!c->prev_y || !c->splat || !c->order || !c->row_count || !c->bucket_start || !c->bucket_cur) {
+        volumetrictelemetry_free(c);
         return NULL;
     }
 
@@ -230,7 +252,12 @@ void *volumetrictelemetry_malloc(int w, int h)
 void volumetrictelemetry_free(void *ptr)
 {
     volumetrictelemetry_t *c = (volumetrictelemetry_t *) ptr;
-    free(c->prev_y); 
+    free(c->prev_y);
+    free(c->splat);
+    free(c->order);
+    free(c->row_count);
+    free(c->bucket_start);
+    free(c->bucket_cur);
     free(c);
 }
 
@@ -306,6 +333,7 @@ void volumetrictelemetry_apply(void *ptr, VJFrame *frame, int *args)
     
     int t_rad = (int)(c->eff_thickness + 0.5f) / 2;
     if (t_rad < 1) t_rad = 1;
+    if (t_rad > VT_MAX_RADIUS) t_rad = VT_MAX_RADIUS;
     float max_r = (float)t_rad + 0.5f;
 
     float f_pitch = (c->eff_pitch / 1000.0f) * M_PI;
@@ -382,21 +410,37 @@ void volumetrictelemetry_apply(void *ptr, VJFrame *frame, int *args)
         V[i] = 128;
     }
 
+    /* Splatting runs in three phases so that every output pixel is written by
+       exactly one thread, in an order that does not depend on the team size:
+       1. project each grid row into its own slice of c->splat (disjoint),
+       2. bucket the projected points by screen row (serial, sparse),
+       3. each thread renders the output rows it owns from the buckets. */
+    const int grid_rows = (h - 2 * step_size > 0) ? ((h - 2 * step_size - 1) / step_size) + 1 : 0;
+    const int nbuckets = h + 2 * t_rad;
+    vt_splat_t *restrict splat = c->splat;
+    int *restrict row_count = c->row_count;
+    int *restrict bucket_start = c->bucket_start;
+    int *restrict bucket_cur = c->bucket_cur;
+    int *restrict order = c->order;
+
     #pragma omp for schedule(dynamic, 8)
-    for (int y = step_size; y < h - step_size; y += step_size) {
+    for (int gy = 0; gy < grid_rows; gy++) {
+        const int y = step_size + gy * step_size;
         float cy = ((float)y / h) - 0.5f;
-        
+        vt_splat_t *out = splat + (size_t)gy * w;
+        int n = 0;
+
         for (int x = step_size; x < w - step_size; x += step_size) {
             int i = y * w + x;
             int z_int = c->height[i];
-            
+
             if (z_int > 24) {
                 int z_l = c->height[i - 1];
                 int z_u = c->height[(y - 1) * w + x];
                 int c_curr = z_int / interval;
-                
+
                 if (c_curr != (z_l / interval) || c_curr != (z_u / interval)) {
-                    
+
                     float cx = (((float)x / w) - 0.5f) * aspect;
                     float orig_z = ((float)z_int / 255.0f) * z_mult;
 
@@ -405,60 +449,119 @@ void volumetrictelemetry_apply(void *ptr, VJFrame *frame, int *args)
                     float rz = orig_z;
 
                     float px = rx;
-                    float py = ry * cos_p - rz * sin_p;
-                    float pz = ry * sin_p + rz * cos_p; 
-                    
-                    float cam_dist = 1.8f; 
+                    float proj_y = ry * cos_p - rz * sin_p;
+                    float pz = ry * sin_p + rz * cos_p;
+
+                    float cam_dist = 1.8f;
                     float final_z = pz + cam_dist;
 
                     if (final_z < 0.05f)
                         continue;
 
                     int sx = (int)(((px * fov) / final_z) * w) + (w / 2);
-                    int sy = (int)(((py * fov) / final_z) * h) + (h / 2);
+                    int sy = (int)(((proj_y * fov) / final_z) * h) + (h / 2);
 
                     float dist_to_scan = fabsf(orig_z - scan_z);
-                    float scan_intensity = fmaxf(0.0f, 1.0f - (dist_to_scan / 0.15f)); 
+                    float scan_intensity = fmaxf(0.0f, 1.0f - (dist_to_scan / 0.15f));
 
                     if (scan_intensity > 0.05f) {
                         float jitter = sinf(orig_z * 300.0f + time_f * 5.0f);
                         sx += (int)(jitter * scan_intensity * 14.0f); // Max 14px horizontal tear
                     }
 
+                    if (sx + t_rad < 0 || sx - t_rad >= w || sy + t_rad < 0 || sy - t_rad >= h)
+                        continue;
+
                     float shimmer = 0.6f + 0.4f * sinf(orig_z * 40.0f - time_f * 2.0f + px * 20.0f);
+                    float depth_fade = fmaxf(0.0f, 1.0f - ((final_z - 0.5f) / 2.5f));
+                    float hue = ((float)z_int / 255.0f) * M_PI * 4.0f + shift_rad;
 
-                    for(int dy = -t_rad; dy <= t_rad; dy++) {
-                        for(int dx = -t_rad; dx <= t_rad; dx++) {
-                            
-                            float dist = sqrtf((float)(dx*dx + dy*dy));
-                            
-                            if (dist <= max_r) {
-                                int draw_x = sx + dx;
-                                int draw_y = sy + dy;
+                    out[n].sx = (int16_t) sx;
+                    out[n].sy = (int16_t) sy;
+                    out[n].u = (int16_t) (128 + (int)(cosf(hue) * chroma_q));
+                    out[n].v = (int16_t) (128 + (int)(sinf(hue) * chroma_q));
+                    out[n].amp = ((0.4f * shimmer) + (scan_intensity * 0.7f)) * depth_fade;
+                    n++;
+                }
+            }
+        }
+        row_count[gy] = n;
+    }
 
-                                if (draw_x >= 0 && draw_x < w && draw_y >= 0 && draw_y < h) {
-                                    
-                                    float dot_falloff = 1.0f - (dist / max_r);
-                                    
-                                    float depth_fade = fmaxf(0.0f, 1.0f - ((final_z - 0.5f) / 2.5f));
+    #pragma omp single
+    {
+        memset(bucket_start, 0, sizeof(int) * (size_t)(nbuckets + 1));
+        for (int gy = 0; gy < grid_rows; gy++) {
+            const vt_splat_t *in = splat + (size_t)gy * w;
+            for (int n = 0; n < row_count[gy]; n++)
+                bucket_start[in[n].sy + t_rad + 1]++;
+        }
+        for (int b = 0; b < nbuckets; b++) {
+            bucket_start[b + 1] += bucket_start[b];
+            bucket_cur[b] = bucket_start[b];
+        }
+        for (int gy = 0; gy < grid_rows; gy++) {
+            const vt_splat_t *in = splat + (size_t)gy * w;
+            for (int n = 0; n < row_count[gy]; n++)
+                order[bucket_cur[in[n].sy + t_rad]++] = gy * w + n;
+        }
+    }
 
-                                    float final_intensity = ((0.4f * shimmer) + (scan_intensity * 0.7f)) * depth_fade * dot_falloff;
-                                    int plot_luma = (int)(final_intensity * 255.0f);
-                                    
-                                    if (plot_luma > 0) {
-                                        int out_idx = draw_y * w + draw_x;
-                                        
-                                        int current_y = tr_y[out_idx];
-                                        tr_y[out_idx] = sf_u8(current_y + plot_luma);
+    #pragma omp for schedule(dynamic, 8)
+    for (int r = 0; r < h; r++) {
+        uint8_t *ry_out = tr_y + (size_t)r * w;
+        uint8_t *ru_out = tr_u + (size_t)r * w;
+        uint8_t *rv_out = tr_v + (size_t)r * w;
+        const int b_hi = (r + 2 * t_rad < nbuckets - 1) ? r + 2 * t_rad : nbuckets - 1;
 
-                                        float hue = ((float)z_int / 255.0f) * M_PI * 4.0f + shift_rad;
-                                        int u_col = 128 + (int)(cosf(hue) * chroma_q);
-                                        int v_col = 128 + (int)(sinf(hue) * chroma_q);
+        /* merge the buckets touching this row by grid index, so the splats
+           land in the same order as a plain serial scan of the grid */
+        int cur[2 * VT_MAX_RADIUS + 1];
+        int end[2 * VT_MAX_RADIUS + 1];
+        int dys[2 * VT_MAX_RADIUS + 1];
+        int nlist = 0;
 
-                                        tr_u[out_idx] = sf_u8( sf_blend(tr_u[out_idx], u_col, plot_luma) );
-                                        tr_v[out_idx] = sf_u8( sf_blend(tr_v[out_idx], v_col, plot_luma) );
-                                    }
-                                }
+        for (int b = r; b <= b_hi; b++) {
+            if (bucket_start[b] < bucket_start[b + 1]) {
+                cur[nlist] = bucket_start[b];
+                end[nlist] = bucket_start[b + 1];
+                dys[nlist] = r - (b - t_rad);
+                nlist++;
+            }
+        }
+
+        while (nlist > 0) {
+            int sel = 0;
+            for (int j = 1; j < nlist; j++) {
+                if (order[cur[j]] < order[cur[sel]])
+                    sel = j;
+            }
+
+            const vt_splat_t *sp = &splat[order[cur[sel]]];
+            const int dy = dys[sel];
+
+            if (++cur[sel] == end[sel]) {
+                nlist--;
+                cur[sel] = cur[nlist];
+                end[sel] = end[nlist];
+                dys[sel] = dys[nlist];
+            }
+
+            {
+                for (int dx = -t_rad; dx <= t_rad; dx++) {
+                    float dist = sqrtf((float)(dx*dx + dy*dy));
+
+                    if (dist <= max_r) {
+                        int draw_x = sp->sx + dx;
+
+                        if (draw_x >= 0 && draw_x < w) {
+                            float dot_falloff = 1.0f - (dist / max_r);
+                            int plot_luma = (int)(sp->amp * dot_falloff * 255.0f);
+
+                            if (plot_luma > 0) {
+                                ry_out[draw_x] = sf_u8(ry_out[draw_x] + plot_luma);
+                                ru_out[draw_x] = sf_u8( sf_blend(ru_out[draw_x], sp->u, plot_luma) );
+                                rv_out[draw_x] = sf_u8( sf_blend(rv_out[draw_x], sp->v, plot_luma) );
                             }
                         }
                     }

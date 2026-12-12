@@ -1885,7 +1885,7 @@ int sample_get_chain_status(int s1, int position)
     sample = sample_get(s1);
     if (!sample)
     return -1;
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
     return sample->effect_chain[position]->e_flag;
 }
@@ -2005,7 +2005,7 @@ int sample_get_chain_volume(int s1, int position)
     sample = sample_get(s1);
     if (!sample)
     return -1;
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
     return sample->effect_chain[position]->volume; //FIXME drop or refactor
 }
@@ -2013,7 +2013,7 @@ int sample_get_chain_volume(int s1, int position)
 int sample_get_chain_audio(int s1, int position)
 {
     sample_info *sample = sample_get(s1);
-    if (sample) {
+    if (sample && position >= 0 && position < SAMPLE_MAX_EFFECTS) {
      return sample->effect_chain[position]->a_flag; //FIXME ignored currently
     }
     return -1;
@@ -2181,9 +2181,9 @@ int sample_get_effect_arg(int s1, int position, int argnr)
     sample = sample_get(s1);
     if (!sample)
     return -1;
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
-    if (argnr < 0 || argnr > SAMPLE_MAX_PARAMETERS)
+    if (argnr < 0 || argnr >= SAMPLE_MAX_PARAMETERS)
     return -1;
     return sample->effect_chain[position]->arg[argnr];
 }
@@ -2266,7 +2266,7 @@ int sample_has_extra_frame(int s1, int position)
     sample = sample_get(s1);
     if (!sample)
     return -1;
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
     if (sample->effect_chain[position]->effect_id == -1)
     return -1;
@@ -2290,9 +2290,9 @@ int sample_set_effect_arg(int s1, int position, int argnr, int value)
     sample_info *sample = sample_get(s1);
     if (!sample)
     return -1;
-    if (position >= SAMPLE_MAX_EFFECTS)
+    if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
     return -1;
-    if (argnr < 0 || argnr > SAMPLE_MAX_PARAMETERS)
+    if (argnr < 0 || argnr >= SAMPLE_MAX_PARAMETERS)
     return -1;
     sample->effect_chain[position]->arg[argnr] = value;
     return 1;
@@ -2756,6 +2756,8 @@ int sample_get_subrender(int s1, int position, int *do_subrender)
     sample_info *sample = sample_get(s1);
     if(!sample)
         return 0;
+    if(position < 0 || position >= SAMPLE_MAX_EFFECTS)
+        return 0;
     *do_subrender = sample->effect_chain[position]->is_rendering;
     return sample->subrender;
 }
@@ -2855,6 +2857,8 @@ int sample_chain_reset_kf( int s1, int entry )
 {
     sample_info *sample = sample_get(s1);
         if(!sample) return 0;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return 0;
     sample->effect_chain[entry]->kf_status = 0;
     sample->effect_chain[entry]->kf_type = 0;
     if(sample->effect_chain[entry]->kf)
@@ -2867,6 +2871,8 @@ void    *sample_get_kf_port( int s1, int entry )
 {
     sample_info *sample = sample_get(s1);
         if(!sample) return NULL;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return NULL;
     return sample->effect_chain[entry]->kf;
 }
 
@@ -2874,6 +2880,8 @@ int sample_get_kf_status( int s1, int entry, int *type )
 {
         sample_info *sample = sample_get(s1);
         if(!sample) return 0;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return 0;
     if(type != NULL)
         *type = sample->effect_chain[entry]->kf_type;
 
@@ -2884,6 +2892,8 @@ void    sample_set_kf_type(int s1, int entry, int type )
 {
         sample_info *sample = sample_get(s1);
         if(!sample) return;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return;
 
     sample->effect_chain[entry]->kf_type = type;
 }
@@ -2894,6 +2904,8 @@ int sample_chain_set_kf_status( int s1, int entry, int status )
    sample_info *sample = sample_get(s1);
    if (!sample)
     return -1;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return -1;
    sample->effect_chain[entry]->kf_status = status;
    return 1;    
 }
@@ -2927,7 +2939,7 @@ unsigned char * sample_chain_get_kfs( int s1, int entry, int parameter_id, int *
    sample_info *sample = sample_get(s1);
    if (!sample)
     return NULL;
-   if ( entry < 0 || entry > SAMPLE_MAX_EFFECTS )
+   if ( entry < 0 || entry >= SAMPLE_MAX_EFFECTS )
         return NULL;
    if(keyframe_is_chain_opacity_parameter(parameter_id))
        return sample_chain_fade_get_kfs(s1, len);
@@ -3078,7 +3090,7 @@ int sample_set_chain_audio(int s1, int chain_entry, int val)
     sample_info *sample = sample_get(s1);
     if (!sample)
     return -1;
-    if (chain_entry < 0 || chain_entry >= SAMPLE_MAX_PARAMETERS)
+    if (chain_entry < 0 || chain_entry >= SAMPLE_MAX_EFFECTS)
     return -1;
     sample->effect_chain[chain_entry]->a_flag = val;
     return 1;
@@ -3089,6 +3101,8 @@ int sample_set_chain_volume(int s1, int chain_entry, int volume)
     sample_info *sample = sample_get(s1);
     if (!sample)
     	return -1;
+    if(chain_entry < 0 || chain_entry >= SAMPLE_MAX_EFFECTS)
+        return -1;
     if (volume < 0)
 		volume = 100;
     
@@ -3264,6 +3278,8 @@ void    sample_chain_alloc_kf( int s1, int entry )
 {
     sample_info *sample = sample_get(s1);
         if(!sample) return;
+    if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
+        return;
     sample->effect_chain[entry]->kf = vpn( VEVO_ANONYMOUS_PORT );
 }
 
@@ -4058,7 +4074,13 @@ int sample_read_edl( sample_info *sample, SampleLoadMode load_mode )
                                                     plain_editlist->audio_rate,
                                                     plain_editlist->audio_chans,
                                                     plain_editlist->audio_bits);
-            if(audio_target < 0) {
+            /* vj_el_retarget_audio only converts FFmpeg-backed media; check the
+               resulting format the same way a new sample is checked */
+            if(audio_target < 0 ||
+               sample->edit_list->audio_rate != plain_editlist->audio_rate ||
+               sample->edit_list->audio_chans != plain_editlist->audio_chans ||
+               sample->edit_list->audio_bits != plain_editlist->audio_bits ||
+               sample->edit_list->audio_bps != plain_editlist->audio_bps) {
                 veejay_msg(VEEJAY_MSG_WARNING,
                            "Silencing sample audio that cannot match the project PCM format");
                 sample->edit_list->has_audio = 0;
@@ -4224,7 +4246,10 @@ int sample_readFromFile(char *sampleFile, void *vp, void *seq, void *font, void 
     {
         if (!xmlStrcmp(cur->name, (const xmlChar *) XMLTAG_SAMPLE)) {
             skel = sample_skeleton_new(0, 1);
-            if (skel == NULL) continue;
+            if (skel == NULL) {
+                cur = cur->next;
+                continue;
+            }
 
             void *d = vj_font_get_dict(font);
 

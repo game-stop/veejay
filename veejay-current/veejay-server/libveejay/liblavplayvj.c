@@ -12068,7 +12068,15 @@ void *veejay_audio_producer_thread(void *arg)
 
 #ifdef HAVE_JACK
     if (has_audio) {
-        anchor_s = (double) vj_jack_get_played_frames() / JACK_RATE;
+        /* the producer treats an anchor <= 0 as "not set yet": wait briefly for
+           JACK to report played frames, and never publish 0 */
+        const double jack_rate = (JACK_RATE > 0) ? (double) JACK_RATE : 48000.0;
+        for (int w = 0; w < 500 && vj_jack_get_played_frames() == 0 &&
+                        atomic_load_int(&settings->state) != LAVPLAY_STATE_STOP; w++)
+            usleep(1000);
+        anchor_s = (double) vj_jack_get_played_frames() / jack_rate;
+        if (anchor_s <= 0.0)
+            anchor_s = 1.0 / jack_rate;
 
         vj_runtime_publish_audio_clocks(settings, anchor_s, anchor_s);
         atomic_store_double(&settings->audio_start_offset, anchor_s);
@@ -14941,23 +14949,26 @@ int veejay_edit_paste(veejay_t * info, editlist *el, long destination)
         return 0;
     }
 
-    uint64_t *new_frame_list = (uint64_t*)realloc(el->frame_list,
-        (size_t)(new_count * sizeof(uint64_t)));
+    /* build the new list aside and publish it: the audio and render threads
+       keep reading the current one meanwhile */
+    uint64_t *new_frame_list = (uint64_t*) vj_malloc((size_t)(new_count * sizeof(uint64_t)));
 
 	if (!new_frame_list)
 	{
-		veejay_change_state_save(info, LAVPLAY_STATE_STOP);
+		veejay_msg(VEEJAY_MSG_ERROR, "Insufficient memory to paste into the Edit List");
 		return 0;
    	}
 
-    el->frame_list = new_frame_list;
-
     uint64_t dst = (uint64_t)destination;
-    for (i = old_count; i > dst; i--)
-		el->frame_list[(i - 1) + add_count] = el->frame_list[i - 1];
-
+    if (dst > 0)
+        veejay_memcpy(new_frame_list, el->frame_list, (size_t)(dst * sizeof(uint64_t)));
 	for (i = 0; i < add_count; i++)
-		el->frame_list[dst + i] = settings->save_list[i];
+		new_frame_list[dst + i] = settings->save_list[i];
+    if (old_count > dst)
+        veejay_memcpy(new_frame_list + dst + add_count, el->frame_list + dst,
+                      (size_t)((old_count - dst) * sizeof(uint64_t)));
+
+    vj_el_publish_frame_list(el, new_frame_list, new_count);
 
     long long min_fn = atomic_load_long_long(&settings->min_frame_num);
     if( destination < min_fn ) {
@@ -15180,10 +15191,11 @@ int veejay_edit_addmovie(veejay_t * info, editlist *el, char *movie, long start 
 {
 	video_playback_setup *settings =
 		(video_playback_setup *) info->settings;
-	uint64_t i,n;
+	uint64_t i;
+	long n;
 	uint64_t c = el->video_frames;
 	if( el->is_empty )
-		c -= 2;
+		c = (c >= 2) ? c - 2 : 0;
 
 	n = open_video_file(movie, el, info->preserve_pathnames, info->auto_deinterlace,1,
 		info->edit_list->video_norm, get_ffmpeg_pixfmt(info->pixel_format), info->video_output_width, info->video_output_height );
@@ -15194,21 +15206,24 @@ int veejay_edit_addmovie(veejay_t * info, editlist *el, char *movie, long start 
 		return 0;
 	}
 
-	el->frame_list = (uint64_t *) realloc(el->frame_list, (c + el->num_frames[n])*sizeof(uint64_t));
-	if (el->frame_list==NULL)
+	/* build the new list aside and publish it: the audio and render threads
+	   keep reading the current one meanwhile */
+	uint64_t *frame_list = (uint64_t *) vj_malloc((c + el->num_frames[n])*sizeof(uint64_t));
+	if (frame_list==NULL)
 	{
+		/* the editlist is in use: keep it as it is */
 		veejay_msg(VEEJAY_MSG_ERROR, "Insufficient memory to allocate frame_list");
-		vj_el_free(el);
 		return 0;
 	}
+	if (c > 0 && el->frame_list)
+		veejay_memcpy(frame_list, el->frame_list, (size_t)(c * sizeof(uint64_t)));
 
-	for (i = 0; i < el->num_frames[n]; i++)
+	for (i = 0; i < (uint64_t) el->num_frames[n]; i++)
 	{
-		el->frame_list[c ++] = EL_ENTRY(n, i);
+		frame_list[c ++] = EL_ENTRY(n, i);
 	}
- 
-	el->video_frames = c;
-    el->total_frames = el->video_frames - 1;
+
+	vj_el_publish_frame_list(el, frame_list, c);
 	atomic_store_long_long(&settings->min_frame_num, 0);
 	atomic_store_long_long(&settings->max_frame_num, (long long) el->total_frames);
 

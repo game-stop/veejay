@@ -55,6 +55,8 @@ typedef struct {
     int global_y;
     int boost_y;
     matrix_f matrix_placement;
+    int *place;          /* per tile x,y of the top-left corner on the output */
+    int draw_count;      /* tiles to composite this frame, 0 when skipping */
 } videowall_t;
 
 static void destroy_filmstrip(videowall_t *vw);
@@ -197,11 +199,14 @@ static void release_filmstrip(videowall_t *vw)
     if(vw->pictures) free(vw->pictures);
     if(vw->video_list) free(vw->video_list);
     if(vw->rt) free(vw->rt);
+    if(vw->place) free(vw->place);
 
     vw->frame_region = NULL;
     vw->pictures = NULL;
     vw->video_list = NULL;
     vw->rt = NULL;
+    vw->place = NULL;
+    vw->draw_count = 0;
     vw->num_videos = 0;
     vw->grid = 0;
     vw->frame_counter = 0;
@@ -262,7 +267,8 @@ static void *prepare_filmstrip(videowall_t *vw, int grid, int w, int h)
     }
 
     vw->rt = (int*) vj_calloc(sizeof(int) * (size_t)film_length);
-    if(!vw->rt) {
+    vw->place = (int*) vj_calloc(sizeof(int) * 2u * (size_t)film_length);
+    if(!vw->rt || !vw->place) {
         release_filmstrip(vw);
         return NULL;
     }
@@ -379,101 +385,6 @@ static void take_video(videowall_t *vw, VJFrame *src, int index)
     }
 }
 
-static void put_video_plane(uint8_t *restrict dst,
-                            const uint8_t *restrict src,
-                            int dst_w,
-                            int dst_h,
-                            int box_w,
-                            int box_h,
-                            int x,
-                            int y,
-                            int boost_y)
-{
-    if(!dst || !src || dst_w <= 0 || dst_h <= 0 || box_w <= 0 || box_h <= 0)
-        return;
-
-    int sx0 = 0;
-    int sy0 = 0;
-    int copy_w = box_w;
-    int copy_h = box_h;
-
-    if(x < 0) {
-        sx0 = -x;
-        copy_w += x;
-        x = 0;
-    }
-
-    if(y < 0) {
-        sy0 = -y;
-        copy_h += y;
-        y = 0;
-    }
-
-    if(x >= dst_w || y >= dst_h)
-        return;
-
-    if(x + copy_w > dst_w)
-        copy_w = dst_w - x;
-
-    if(y + copy_h > dst_h)
-        copy_h = dst_h - y;
-
-    if(copy_w <= 0 || copy_h <= 0)
-        return;
-
-    if(boost_y <= 0) {
-        for(int yy = 0; yy < copy_h; yy++) {
-            veejay_memcpy(
-                dst + (y + yy) * dst_w + x,
-                src + (sy0 + yy) * box_w + sx0,
-                copy_w
-            );
-        }
-    } else {
-        for(int yy = 0; yy < copy_h; yy++) {
-            uint8_t *restrict d = dst + (y + yy) * dst_w + x;
-            const uint8_t *restrict s = src + (sy0 + yy) * box_w + sx0;
-
-            for(int xx = 0; xx < copy_w; xx++)
-                d[xx] = clamp_u8((int)s[xx] + boost_y);
-        }
-    }
-}
-
-static void put_video(videowall_t *vw,
-                      VJFrame *dst,
-                      int index,
-                      matrix_t matrix,
-                      int off_x,
-                      int off_y,
-                      int boost_y)
-{
-    if(!vw || !dst || index < 0 || index >= vw->num_videos || !vw->video_list || !vw->video_list[index])
-        return;
-
-    const int box_w = vw->video_list[index]->w;
-    const int box_h = vw->video_list[index]->h;
-    const int x = matrix.w + off_x;
-    const int y = matrix.h + off_y;
-
-    for(int p = 0; p < 3; p++) {
-        if(!dst->data[p] || !vw->video_list[index]->data[p])
-            continue;
-
-        put_video_plane(
-            dst->data[p],
-            vw->video_list[index]->data[p],
-            dst->width,
-            dst->height,
-            box_w,
-            box_h,
-            x,
-            y,
-            (p == 0) ? boost_y : 0
-        );
-    }
-}
-
 void videoplay_apply(void *ptr, VJFrame *frame, VJFrame *B, int *args)
 {
     videowall_t *vw = (videowall_t*) ptr;
@@ -499,6 +410,7 @@ void videoplay_apply(void *ptr, VJFrame *frame, VJFrame *B, int *args)
         const int delay = clampi((vw->delay_env_q8 + 128) >> 8, 1, 250);
 
         vw->skip_processing = 0;
+        vw->draw_count = 0;
         if(wanted_videos != vw->num_videos || vw->num_videos <= 0 || vw->grid != grid) {
             release_filmstrip(vw);
 
@@ -575,37 +487,66 @@ void videoplay_apply(void *ptr, VJFrame *frame, VJFrame *B, int *args)
             vw->global_x = (vw->amp_x * wave_x) >> 8;
             vw->global_y = (vw->amp_y * wave_y) >> 8;
             vw->boost_y = (slide_q8 * 10) >> 8;
+
+            if(vw->matrix_placement && vw->place) {
+                for(int i = 0; i < vw->num_videos; i++) {
+                    const int slot = vw->rt[i];
+                    const matrix_t m = vw->matrix_placement(slot, grid, width, height);
+                    const int row = slot / grid;
+                    const int col = slot % grid;
+                    const int stagger_x = ((row ^ col) & 1) ? (vw->amp_x >> 1) : -(vw->amp_x >> 1);
+                    const int stagger_y = (row & 1) ? (vw->amp_y >> 1) : -(vw->amp_y >> 1);
+
+                    vw->place[2 * i] = m.w + vw->global_x + stagger_x;
+                    vw->place[2 * i + 1] = m.h + vw->global_y + stagger_y;
+                }
+                vw->draw_count = vw->num_videos;
+            }
         }
     }
 
-    const int skip_processing = vw->skip_processing;
-    const matrix_f matrix_placement = vw->matrix_placement;
-    const int amp_x = vw->amp_x;
-    const int amp_y = vw->amp_y;
-    const int global_x = vw->global_x;
-    const int global_y = vw->global_y;
+    /* Tiles may overlap (stagger / slide), so threads partition the output by
+       row; each row composites the tiles in index order, the last one wins. */
+    const int draw_count = vw->draw_count;
     const int boost_y = vw->boost_y;
+    const int *restrict place = vw->place;
+    const int box_w = draw_count > 0 ? vw->video_list[0]->w : 0;
+    const int box_h = draw_count > 0 ? vw->video_list[0]->h : 0;
 
-    if(!skip_processing && matrix_placement) {
-        #pragma omp for schedule(static)
-        for(int i = 0; i < vw->num_videos; i++) {
-            const int slot = vw->rt[i];
-            matrix_t m = matrix_placement(slot, grid, width, height);
+    #pragma omp for schedule(static)
+    for(int r = 0; r < height; r++) {
+        for(int i = 0; i < draw_count; i++) {
+            const int tx = place[2 * i];
+            const int ty = place[2 * i + 1];
 
-            const int row = slot / grid;
-            const int col = slot % grid;
-            const int stagger_x = ((row ^ col) & 1) ? (amp_x >> 1) : -(amp_x >> 1);
-            const int stagger_y = (row & 1) ? (amp_y >> 1) : -(amp_y >> 1);
+            if(r < ty || r >= ty + box_h)
+                continue;
 
-            put_video(
-                vw,
-                frame,
-                i,
-                m,
-                global_x + stagger_x,
-                global_y + stagger_y,
-                boost_y
-            );
+            const int x0 = tx > 0 ? tx : 0;
+            const int x1 = (tx + box_w < width) ? tx + box_w : width;
+
+            if(x1 <= x0)
+                continue;
+
+            const int src_off = (r - ty) * box_w + (x0 - tx);
+            const int dst_off = r * width + x0;
+            const int n = x1 - x0;
+            const picture_t *pic = vw->video_list[i];
+
+            for(int p = 0; p < 3; p++) {
+                if(!frame->data[p] || !pic->data[p])
+                    continue;
+
+                uint8_t *restrict d = frame->data[p] + dst_off;
+                const uint8_t *restrict s = pic->data[p] + src_off;
+
+                if(p == 0 && boost_y > 0) {
+                    for(int xx = 0; xx < n; xx++)
+                        d[xx] = clamp_u8((int)s[xx] + boost_y);
+                } else {
+                    veejay_memcpy(d, s, n);
+                }
+            }
         }
     }
 }

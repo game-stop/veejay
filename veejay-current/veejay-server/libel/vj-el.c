@@ -122,6 +122,7 @@ typedef struct
         AVFrame *frame;
         AVCodecContext  *context;
         uint8_t *tmp_buffer;
+        long tmp_buffer_max; /* largest compressed frame tmp_buffer can take */
 		int fmt;
         int ref;
 #ifdef SUPPORT_READ_DV2
@@ -1667,6 +1668,7 @@ static vj_decoder *_el_new_decoder( void *ctx, int id , int width, int height, f
 	
 
 	d->tmp_buffer = (uint8_t*) vj_malloc( sizeof(uint8_t) * safe_max_frame_size );
+	d->tmp_buffer_max = max_frame_size;
 	if(!d->tmp_buffer) {
 		_el_free_decoder(d);
 		return NULL;
@@ -2612,9 +2614,11 @@ int	vj_el_get_video_frame1(editlist *el, long nframe, uint8_t *dst[4])
 	int decoder_id = lav_video_compressor_type( el->lav_fd[N_EL_FILE(n)] );
 
 
+	lav_lock(el->lav_fd[N_EL_FILE(n)]);
 	res = lav_set_video_position(el->lav_fd[N_EL_FILE(n)], N_EL_FRAME(n));
 	if (res < 0)
 	{
+		lav_unlock(el->lav_fd[N_EL_FILE(n)]);
 		veejay_msg(VEEJAY_MSG_ERROR,"Error setting video position: %s",
 				lav_strerror());
 		return -1;
@@ -2626,20 +2630,29 @@ int	vj_el_get_video_frame1(editlist *el, long nframe, uint8_t *dst[4])
 		VJFrame *srci  = lav_get_frame_ptr( el->lav_fd[ N_EL_FILE(n) ] );
 		if( srci == NULL )
 		{
+			lav_unlock(el->lav_fd[N_EL_FILE(n)]);
 			veejay_msg(VEEJAY_MSG_ERROR, "Error decoding Image %ld",
 				N_EL_FRAME(n));
 			return -1;
 		}
 		int strides[4] = { el_out_->len, el_out_->uv_len, el_out_->uv_len,0 };
 		vj_frame_copy( srci->data, dst, strides );
+		lav_unlock(el->lav_fd[N_EL_FILE(n)]);
                 return 1;     
 	}
 
 	vj_decoder *d = (vj_decoder*) el->decoders[ N_EL_FILE(n) ];
 	if(lav_filetype( el->lav_fd[N_EL_FILE(n)] ) != 'x')
 	{
+		/* the frame size comes from the file's index: never read past tmp_buffer */
+		if(lav_frame_size(el->lav_fd[N_EL_FILE(n)], N_EL_FRAME(n)) > d->tmp_buffer_max) {
+			lav_unlock(el->lav_fd[N_EL_FILE(n)]);
+			veejay_msg(VEEJAY_MSG_ERROR, "Frame %ld is larger than the decoder buffer", N_EL_FRAME(n));
+			return -1;
+		}
 		res = lav_read_frame(el->lav_fd[N_EL_FILE(n)], d->tmp_buffer);
 	}
+	lav_unlock(el->lav_fd[N_EL_FILE(n)]);
 
 	uint8_t *data = d->tmp_buffer;
 	uint8_t *in[3] = { NULL,NULL,NULL };
@@ -2854,9 +2867,11 @@ int vj_el_get_video_frame_ex(editlist *el,
 
     int decoder_id = lav_video_compressor_type(el->lav_fd[N_EL_FILE(n)]);
 
+    lav_lock(el->lav_fd[N_EL_FILE(n)]);
     res = lav_set_video_position(el->lav_fd[N_EL_FILE(n)], N_EL_FRAME(n));
     if (res < 0)
     {
+        lav_unlock(el->lav_fd[N_EL_FILE(n)]);
         veejay_msg(VEEJAY_MSG_ERROR, "Error setting video position: %s", lav_strerror());
         return -1;
     }
@@ -2869,10 +2884,12 @@ int vj_el_get_video_frame_ex(editlist *el,
         VJFrame *srci = lav_get_frame_ptr(el->lav_fd[N_EL_FILE(n)]);
         if (srci == NULL)
         {
+            lav_unlock(el->lav_fd[N_EL_FILE(n)]);
             veejay_msg(VEEJAY_MSG_ERROR, "Error decoding Image %ld", N_EL_FRAME(n));
             return -1;
         }
         vj_frame_copy(srci->data, dst, strides);
+        lav_unlock(el->lav_fd[N_EL_FILE(n)]);
         ret_code = 1;
     }
     else
@@ -2880,8 +2897,16 @@ int vj_el_get_video_frame_ex(editlist *el,
         vj_decoder *d = (vj_decoder*) el->decoders[N_EL_FILE(n)];
         if (lav_filetype(el->lav_fd[N_EL_FILE(n)]) != 'x')
         {
+            /* the frame size comes from the file's index: never read past tmp_buffer */
+            if (lav_frame_size(el->lav_fd[N_EL_FILE(n)], N_EL_FRAME(n)) > d->tmp_buffer_max)
+            {
+                lav_unlock(el->lav_fd[N_EL_FILE(n)]);
+                veejay_msg(VEEJAY_MSG_ERROR, "Frame %ld is larger than the decoder buffer", N_EL_FRAME(n));
+                return -1;
+            }
             res = lav_read_frame(el->lav_fd[N_EL_FILE(n)], d->tmp_buffer);
         }
+        lav_unlock(el->lav_fd[N_EL_FILE(n)]);
 
         uint8_t *data = d->tmp_buffer;
         uint8_t *in[3] = { NULL, NULL, NULL };
@@ -3113,38 +3138,47 @@ int	test_video_frame( editlist *el, int n, lav_file_t *lav,int out_pix_fmt)
 	return ret;  
 } 
 
-int	vj_el_get_audio_frame(editlist *el, uint32_t nframe, uint8_t *dst)
+int	vj_el_get_audio_frame(editlist *el, long long nframe, uint8_t *dst)
 {
     int ret = 0;
-    uint64_t n;	
-	int ns0, ns1;
+    uint64_t n;
+    long long ns0, ns1;
+    const int silence = (el->audio_bps > 0 && el->audio_bps == el->audio_chans) ? 0x80 : 0;
 
 	if(el->is_empty)
 	{
-		int ns = el->audio_rate / el->video_fps;
-		veejay_memset( dst, 0, sizeof(uint8_t) * ns * el->audio_bps );
-		return 1;
+		if(el->audio_rate <= 0 || el->video_fps <= 0.0 || el->audio_bps <= 0)
+			return 0;
+		int ns = (int)((double)el->audio_rate / el->video_fps);
+		veejay_memset( dst, silence, (size_t) ns * el->audio_bps );
+		return ns;
 	}
 
-    if (!el->has_audio)
+    if (!el->has_audio || el->audio_rate <= 0 || el->video_fps <= 0.0 || el->audio_bps <= 0)
 		return 0;
-    
-	if (nframe < 0)
-		nframe = 0;
 
-	if (nframe > el->total_frames)
-		nframe = el->total_frames;
+	if (nframe < 0)
+	{
+		/* before the start of the editlist: one frame of silence */
+		int ns = (int)((double)el->audio_rate / el->video_fps);
+		veejay_memset( dst, silence, (size_t) ns * el->audio_bps );
+		return ns;
+	}
+
+	if ((uint64_t) nframe > el->total_frames)
+		nframe = (long long) el->total_frames;
 
     n = el->frame_list[nframe];
 
-    ns1 = (double) (N_EL_FRAME(n) + 1) * el->audio_rate / el->video_fps;
-    ns0 = (double) N_EL_FRAME(n) * el->audio_rate / el->video_fps;
+    ns1 = (long long) ((double) (N_EL_FRAME(n) + 1) * el->audio_rate / el->video_fps);
+    ns0 = (long long) ((double) N_EL_FRAME(n) * el->audio_rate / el->video_fps);
+
+    const int samples = (int)(ns1 - ns0);
+    if(samples <= 0)
+        return 0;
 
     int file_index = (int)N_EL_FILE(n);
     if(el->backend[file_index] == VJ_EL_BACKEND_FFMPEG) {
-        int samples = ns1 - ns0;
-        if(samples <= 0)
-            return 0;
         int got = 0;
         if(el->ffmpeg_input[file_index])
             got = vj_ffmpeg_input_get_audio_samples(el->ffmpeg_input[file_index],
@@ -3154,32 +3188,34 @@ int	vj_el_get_audio_frame(editlist *el, uint32_t nframe, uint8_t *dst)
         if(got == samples)
             return samples;
 
-        veejay_memset(dst, 0, (size_t)samples * (size_t)el->audio_bps);
+        veejay_memset(dst, silence, (size_t)samples * (size_t)el->audio_bps);
         veejay_msg(VEEJAY_MSG_DEBUG,
-                   "[FFMPEG-AUDIO] unavailable EDL audio file=%d sample=%d count=%d; using silence",
+                   "[FFMPEG-AUDIO] unavailable EDL audio file=%d sample=%lld count=%d; using silence",
                    file_index,
                    ns0,
                    samples);
         return samples;
     }
 
-    ret = lav_set_audio_position(el->lav_fd[file_index], ns0);
+    lav_lock(el->lav_fd[file_index]);
+    ret = lav_set_audio_position(el->lav_fd[file_index], (long) ns0);
 
     if (ret < 0)
     {
-	    veejay_msg(0,"Unable to seek to frame position %ld", ns0);
+	    lav_unlock(el->lav_fd[file_index]);
+	    veejay_msg(0,"Unable to seek to audio sample position %lld", ns0);
 		return -1;
 	}
 
-    ret = lav_read_audio(el->lav_fd[file_index], dst, (ns1 - ns0));
+    ret = lav_read_audio(el->lav_fd[file_index], dst, samples);
+    lav_unlock(el->lav_fd[file_index]);
+
     if (ret < 0) {
-	    veejay_msg(0, "Error reading audio data at frame position %ld", ns0);
-		int ns = el->audio_rate / el->video_fps;
-		veejay_memset( dst, 0, sizeof(uint8_t) * ns * el->audio_bps );
-		return 1;
+	    veejay_msg(0, "Error reading audio data at sample position %lld", ns0);
+		veejay_memset( dst, silence, (size_t) samples * el->audio_bps );
 	}
-    
-	return (ns1 - ns0);
+
+	return samples;
 }
 
 int	vj_el_init_420_frame(editlist *el, VJFrame *frame)
@@ -3222,64 +3258,6 @@ int	vj_el_init_422_frame(editlist *el, VJFrame *frame)
 	frame->format = el_pixel_format_;
 	return 1;
 }
-
-int	vj_el_get_audio_frame_at(editlist *el, uint32_t nframe, uint8_t *dst, int num )
-{
-	// get audio from current frame + n frames
-    int ret = 0;
-    uint64_t n;	
-    int ns0, ns1;
-
-    if (!el->has_audio)
-	return 0;
-
-    if  (!el->has_video)
-	{
-		int size = el->audio_rate / el->video_fps * el->audio_bps;
-		veejay_memset(dst,0,size);
-		return size;
-	}
-	if (nframe < 0)
-		nframe = 0;
-
-	if (nframe > el->total_frames)
-		nframe = el->total_frames;
-
-    n = el->frame_list[nframe];
-
-    ns1 = (double) (N_EL_FRAME(n) + num) * el->audio_rate / el->video_fps;
-    ns0 = (double) N_EL_FRAME(n) * el->audio_rate / el->video_fps;
-
-    int file_index = (int)N_EL_FILE(n);
-    if(el->backend[file_index] == VJ_EL_BACKEND_FFMPEG) {
-        int samples = ns1 - ns0;
-        if(samples <= 0)
-            return 0;
-        int got = 0;
-        if(el->ffmpeg_input[file_index])
-            got = vj_ffmpeg_input_get_audio_samples(el->ffmpeg_input[file_index],
-                                                     ns0,
-                                                     samples,
-                                                     dst);
-        if(got == samples)
-            return samples;
-        veejay_memset(dst, 0, (size_t)samples * (size_t)el->audio_bps);
-        return samples;
-    }
-
-    ret = lav_set_audio_position(el->lav_fd[file_index], ns0);
-
-    if (ret < 0)
-		return -1;
-
-    ret = lav_read_audio(el->lav_fd[file_index], dst, (ns1 - ns0));
-    if (ret < 0)
-		return -1;
-
-    return (ns1 - ns0);
-
-}
-
 
 editlist *vj_el_dummy(int flags, int deinterlace, int chroma, char norm, int width, int height, float fps, int fmt)
 {
@@ -3862,9 +3840,38 @@ void	vj_el_free(editlist *el)
 		free(el->frame_list );
 		el->frame_list = NULL;
 	}
+
+	for( int r = 0; r < el->num_retired_frame_lists; r ++ )
+		free( el->retired_frame_lists[r] );
+	free( el->retired_frame_lists );
+	el->retired_frame_lists = NULL;
+	el->num_retired_frame_lists = 0;
 	
 	free(el);
 	el = NULL;
+}
+
+int vj_el_publish_frame_list(editlist *el, uint64_t *list, uint64_t count)
+{
+	if(!el || !list || count == 0)
+		return 0;
+
+	uint64_t *old = el->frame_list;
+	if(old) {
+		uint64_t **r = (uint64_t**) realloc(el->retired_frame_lists,
+			sizeof(uint64_t*) * (size_t)(el->num_retired_frame_lists + 1));
+		/* when this fails the old list is leaked rather than freed while in use */
+		if(r) {
+			el->retired_frame_lists = r;
+			el->retired_frame_lists[el->num_retired_frame_lists++] = old;
+		}
+	}
+
+	/* readers clamp with total_frames: grow the list before the count */
+	__atomic_store_n(&el->frame_list, list, __ATOMIC_RELEASE);
+	el->video_frames = (long) count;
+	el->total_frames = count - 1;
+	return 1;
 }
 
 void	vj_el_print(editlist *el)
