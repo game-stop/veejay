@@ -92,7 +92,12 @@ int vj_yuv_stream_start_read(vj_yuv * yuv4mpeg, char *filename, int width,int he
 		return -1;
 	}
 
-	return vj_yuv_stream_start_read1( yuv4mpeg, fd, width,height );
+	if( vj_yuv_stream_start_read1( yuv4mpeg, fd, width,height ) != 0 ) {
+		close(fd);
+		yuv4mpeg->fd = -1;
+		return -1;
+	}
+	return 0;
 }
 
 int vj_yuv_stream_start_read_fd( vj_yuv *yuv4mpeg, int fd, int width,int height )
@@ -115,9 +120,19 @@ static int vj_yuv_stream_start_read1(vj_yuv * yuv4mpeg, int fd, int width, int h
 	w = y4m_si_get_width(&(yuv4mpeg->streaminfo));
     h = y4m_si_get_height(&(yuv4mpeg->streaminfo));
 
+	/* the dimensions come from the stream header */
+	if( w <= 0 || h <= 0 || (size_t) w > (size_t) (SIZE_MAX / 4) / (size_t) h ) {
+		veejay_msg(VEEJAY_MSG_ERROR, "yuv4mpeg: invalid frame size %dx%d", w, h );
+		return -1;
+	}
+
     yuv4mpeg->chroma = y4m_si_get_chroma( &(yuv4mpeg->streaminfo) );
 
-	yuv4mpeg->buf[0] = vj_calloc( sizeof(uint8_t) * ( w * h * 4) );
+	yuv4mpeg->buf[0] = vj_calloc( sizeof(uint8_t) * ( (size_t) w * (size_t) h * 4) );
+	if( yuv4mpeg->buf[0] == NULL ) {
+		veejay_msg(VEEJAY_MSG_ERROR, "yuv4mpeg: out of memory for %dx%d frames", w, h );
+		return -1;
+	}
 	yuv4mpeg->buf[1] = yuv4mpeg->buf[0] + (w*h);
 	yuv4mpeg->buf[2] = yuv4mpeg->buf[1] + (w*h);
 	yuv4mpeg->buf[3] = yuv4mpeg->buf[2] + (w*h);
@@ -202,23 +217,18 @@ static void	*y4m_writer_thread( void *data )
 {
 	vj_yuv *y4m = (vj_yuv*)data;
 
-	lock(y4m);
-	y4m->state = 1;
-	unlock(y4m);
-
 	for( ;; )
 	{
 		lock(y4m);
+		while( y4m->state && !y4m->frame_pending )
+			pthread_cond_wait( &(y4m->task), &(y4m->mutex));
 		if( y4m->state == 0 ) {
 			unlock(y4m);
-			goto Y4MTHREADEXIT;
+			break;
 		}
-		pthread_cond_wait( &(y4m->task), &(y4m->mutex));
+		y4m->frame_pending = 0;
+		y4m->writing = 1;
 		unlock(y4m);
-
-		if( y4m->state == 0 ) {
-			goto Y4MTHREADEXIT;
-		}
 
 		int error = y4m_write_frame(
 				y4m->fd,
@@ -226,17 +236,18 @@ static void	*y4m_writer_thread( void *data )
 				&(y4m->frameinfo),
 				y4m->dst->data);
 
+		lock(y4m);
+		y4m->writing = 0;
+		if (error != Y4M_OK)
+			y4m->state = 0; /* stop accepting frames */
+		unlock(y4m);
+
 		if (error != Y4M_OK) {
 			veejay_msg(VEEJAY_MSG_ERROR, "yuv4mpeg: %s", y4m_strerr(error));
-			goto Y4MTHREADEXIT;
-		}
-		
-		if( y4m->state == 0 ) {
-			goto Y4MTHREADEXIT;
+			break;
 		}
 	}
 
-Y4MTHREADEXIT:
 	veejay_msg(VEEJAY_MSG_INFO,"Exiting Y4M writer thread" );
 	return NULL;
 }
@@ -285,11 +296,23 @@ int vj_yuv_stream_start_write(vj_yuv *yuv4mpeg, VJFrame *frame, char *filename, 
 
     yuv4mpeg->has_audio = 0;
     pthread_mutex_init(&(yuv4mpeg->mutex), NULL);
+    pthread_cond_init(&(yuv4mpeg->task), NULL);
+    yuv4mpeg->frame_pending = 0;
+    yuv4mpeg->writing = 0;
+    yuv4mpeg->state = 1;
 
     int p_err = pthread_create(&(yuv4mpeg->thread), NULL, y4m_writer_thread, (void *)yuv4mpeg);
-    if (p_err == 0) {
-        veejay_msg(VEEJAY_MSG_INFO, "Created new Y4M writer thread");
+    if (p_err != 0) {
+        veejay_msg(VEEJAY_MSG_ERROR, "Unable to create Y4M writer thread: %s", strerror(p_err));
+        yuv4mpeg->state = 0;
+        pthread_cond_destroy(&(yuv4mpeg->task));
+        pthread_mutex_destroy(&(yuv4mpeg->mutex));
+        if (yuv4mpeg->fd > 2) close(yuv4mpeg->fd);
+        return -1;
     }
+
+    yuv4mpeg->thread_running = 1;
+    veejay_msg(VEEJAY_MSG_INFO, "Created new Y4M writer thread");
 
     return 0;
 }
@@ -297,23 +320,30 @@ int vj_yuv_stream_start_write(vj_yuv *yuv4mpeg, VJFrame *frame, char *filename, 
 
 void vj_yuv_stream_stop_write(vj_yuv * yuv4mpeg)
 {
+	/* stop the writer before releasing what it uses */
+	if( yuv4mpeg->thread_running ) {
+		lock( yuv4mpeg );
+		yuv4mpeg->state = 0;
+		pthread_cond_signal( &(yuv4mpeg->task) );
+		unlock( yuv4mpeg );
+
+		pthread_join( yuv4mpeg->thread, NULL );
+		yuv4mpeg->thread_running = 0;
+
+		pthread_mutex_destroy(&(yuv4mpeg->mutex));
+		pthread_cond_destroy(&(yuv4mpeg->task));
+	}
+
     y4m_fini_stream_info(&(yuv4mpeg->streaminfo));
     y4m_fini_frame_info(&(yuv4mpeg->frameinfo));
-    close(yuv4mpeg->fd);
+    if( yuv4mpeg->fd >= 0 )
+		close(yuv4mpeg->fd);
+    yuv4mpeg->fd = -1;
 
     if( yuv4mpeg->scaler ) {
 		yuv_free_swscaler( yuv4mpeg->scaler );
 		yuv4mpeg->scaler = NULL;
     }
-
-	lock( yuv4mpeg );
-	if( yuv4mpeg->state == 0 ) {
-		unlock(yuv4mpeg);
-		return;
-	}
-
-	yuv4mpeg->state = 0;
-	unlock(yuv4mpeg);
 
 	if( yuv4mpeg->src ) {
 		free( yuv4mpeg->src );
@@ -324,9 +354,6 @@ void vj_yuv_stream_stop_write(vj_yuv * yuv4mpeg)
 		free( yuv4mpeg->dst );
 		yuv4mpeg->dst = NULL;
 	}
-
-	pthread_mutex_destroy(&(yuv4mpeg->mutex));
-	pthread_cond_destroy(&(yuv4mpeg->task));
 }
 
 void vj_yuv_stream_stop_read(vj_yuv * yuv4mpeg)
@@ -412,6 +439,18 @@ int vj_yuv_put_frame(vj_yuv * vjyuv, uint8_t **src)
 		return -1;
 	}
 
+	if( !vjyuv->thread_running )
+		return 0;
+
+	/* dst is shared with the writer: a frame that arrives while the
+	   previous one is still being written is dropped */
+	lock(vjyuv);
+	if( !vjyuv->state || vjyuv->frame_pending || vjyuv->writing ) {
+		unlock(vjyuv);
+		return 0;
+	}
+	unlock(vjyuv);
+
 	vjyuv->src->data[0] = src[0];
 	vjyuv->src->data[1] = src[1];
 	vjyuv->src->data[2] = src[2];
@@ -419,6 +458,7 @@ int vj_yuv_put_frame(vj_yuv * vjyuv, uint8_t **src)
 	yuv_convert_and_scale( vjyuv->scaler, vjyuv->src, vjyuv->dst );
 	
 	lock(vjyuv);
+	vjyuv->frame_pending = 1;
 	pthread_cond_signal( &(vjyuv->task) );
 	unlock(vjyuv);
 	

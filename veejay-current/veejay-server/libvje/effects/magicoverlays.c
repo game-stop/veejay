@@ -599,11 +599,10 @@ void overlaymagic_addtest4(VJFrame *frame, VJFrame *frame2)
 
 OVERLAYMAGIC_FOR()
     for(int i = 0; i < len; i++) {
-        const int a = Y[i];
-        const int b = (int)Y2[i] - 255;
+        const int a = Y[i] > pixel_Y_lo_ ? Y[i] : pixel_Y_lo_;
+        const int b = Y2[i] > pixel_Y_lo_ ? Y2[i] : (pixel_Y_lo_ > 0 ? pixel_Y_lo_ : 1);
 
-        if(b > pixel_Y_lo_)
-            Y[i] = overlaymagic_u8((a * a) / b);
+        Y[i] = overlaymagic_u8((a * a) / b);
     }
 }
 

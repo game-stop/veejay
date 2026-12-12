@@ -592,6 +592,8 @@ void bowshock_apply(void *ptr, VJFrame *frame, int *args)
     const float snare_target = (float)snare_arg * 0.01f;
     const float hat_target = bs_clampf((float)hat_arg * (1.0f / 200.0f), 0.0f, 1.0f);
 
+#pragma omp single
+    {
     const float impact_delta = impact_target - s->last_impact;
     const float shock_delta = shock_target - s->last_shock;
     const float snare_delta = snare_target - s->last_snare;
@@ -618,8 +620,6 @@ void bowshock_apply(void *ptr, VJFrame *frame, int *args)
             snare_delta > 0.12f
         );
 
-#pragma omp single
-    {
     s->impact_env = bs_env(s->impact_env, impact_target, 0.82f, 0.095f);
     s->shock_env = bs_env(s->shock_env, shock_target, 0.78f, 0.075f);
     s->snare_env = bs_env(s->snare_env, snare_target, 0.86f, 0.190f);

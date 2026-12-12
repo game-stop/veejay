@@ -1404,12 +1404,8 @@ static int		viewport_configure(
 					int grid_resolution)
 {
 	int w = wid, h = hei;
-	if( grid_resolution <= 8 )
-		grid_resolution = GRID_START;
-	float rat = (h/(float)w);
-
-	v->grid_width = grid_resolution;
-	v->grid_height = grid_resolution * rat;
+	/* the grid dimensions belong to viewport_compute_grid, which sizes
+	   v->grid from them */
 	
 	v->points[X0] = (float) x1 * (float) w / 100.0;
 	v->points[Y0] = (float) y1 * (float) h / 100.0;
@@ -2876,6 +2872,8 @@ static	void	viewport_draw_grid(viewport_t *v, int width, int height, uint8_t *pl
 	int k = 0;
 	int n = v->grid_width * v->grid_height; 
 	int j = 0;
+	if( !grid || v->grid_width <= 0 || v->grid_height <= 0 )
+		return;
 	for( y = 0; y < v->grid_height; y ++) {	
 			k = y * v->grid_width;
 			j = k + v->grid_width-1;
@@ -2901,6 +2899,8 @@ static	void	viewport_draw_grid(viewport_t *v, int width, int height, uint8_t *pl
 static	void	viewport_draw_points(viewport_t *v, int width, int height, uint8_t *plane )
 {
 	int k;
+	if( !v->grid )
+		return;
 	for(k = 0; k < (v->grid_width*v->grid_height); k ++ ) 
 	{
 		int x=v->grid[k].x;
@@ -2912,25 +2912,33 @@ static	void	viewport_draw_points(viewport_t *v, int width, int height, uint8_t *
 static	void	viewport_compute_grid( viewport_t *v )
 {
 	int k = 0;
-	int gw = v->w/ v->grid_resolution;
-	int gh = v->h/v->grid_resolution;
-	v->grid_width = gw;
-	v->grid_height = gh;
+	int res = v->grid_resolution;
+	if( res > v->w ) res = v->w;
+	if( res > v->h ) res = v->h;
+	if( res < 1 ) res = 1;
+	int gw = v->w/ res;
+	int gh = v->h/ res;
 
 	int x,y;
 	if(v->grid) {
 		free(v->grid);
 		v->grid = NULL;
 	}
-	if(!v->grid) {
-		v->grid = (grid_t*) vj_malloc(sizeof(grid_t) * gw *gh);
-	}
+	v->grid_width = 0;
+	v->grid_height = 0;
+	if( gw <= 0 || gh <= 0 )
+		return;
+	v->grid = (grid_t*) vj_malloc(sizeof(grid_t) * gw *gh);
+	if( !v->grid )
+		return;
+	v->grid_width = gw;
+	v->grid_height = gh;
 	grid_t *grid = v->grid;
 
 	for(y = 0; y < gh; y ++ )
 		for( x = 0; x < gw; x ++ ) {
-			point_map_int( v->M, x * v->grid_resolution,
-				             y * v->grid_resolution,&(grid[k].x), &(grid[k].y));
+			point_map_int( v->M, x * res,
+				             y * res,&(grid[k].x), &(grid[k].y));
 			k++;
 		}
 }

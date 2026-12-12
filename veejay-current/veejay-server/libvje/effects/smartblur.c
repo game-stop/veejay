@@ -222,8 +222,11 @@ void *smartblur_malloc(int w, int h)
     const size_t plane_floats = (size_t)s->small_len;
     int thread_slots = omp_get_max_threads();
     const int advised_threads = vje_advise_num_threads(s->len);
+    const int procs = omp_get_num_procs();
     if(advised_threads > thread_slots)
         thread_slots = advised_threads;
+    if(procs > thread_slots)
+        thread_slots = procs;
     if(thread_slots < 1)
         thread_slots = 1;
     const size_t prefix_floats =

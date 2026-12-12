@@ -297,6 +297,12 @@ unsigned char *keyframe_pack(void *port, int parameter_id, int entry_id, int *rl
 }
 
 
+/* chain entries come from clients: keep them inside the effect chain */
+static int keyframe_fx_entry_valid(int fx_entry)
+{
+	return (fx_entry >= 0 && fx_entry < SAMPLE_MAX_EFFECTS);
+}
+
 int	keyframe_get_param_status( int lookup, int fx_entry, int parameter_id, int is_sample )
 {
 	void *port = NULL;
@@ -305,9 +311,9 @@ int	keyframe_get_param_status( int lookup, int fx_entry, int parameter_id, int i
         port = is_sample ? sample_get_chain_fade_kf_port(lookup)
                          : vj_tag_get_chain_fade_kf_port(lookup);
     } else if( is_sample ) {
-		port = sample_get_kf_port( lookup, fx_entry );
+		port = keyframe_fx_entry_valid( fx_entry ) ? sample_get_kf_port( lookup, fx_entry ) : NULL;
 	} else {
-		port = vj_tag_get_kf_port( lookup, fx_entry );
+		port = keyframe_fx_entry_valid( fx_entry ) ? vj_tag_get_kf_port( lookup, fx_entry ) : NULL;
 	}
 
 	if( port == NULL ) {
@@ -335,9 +341,9 @@ void	keyframe_set_param_status( int lookup, int fx_entry, int parameter_id, int 
         port = is_sample ? sample_get_chain_fade_kf_port(lookup)
                          : vj_tag_get_chain_fade_kf_port(lookup);
     } else if( is_sample ) {
-		port = sample_get_kf_port( lookup, fx_entry );
+		port = keyframe_fx_entry_valid( fx_entry ) ? sample_get_kf_port( lookup, fx_entry ) : NULL;
 	} else {
-		port = vj_tag_get_kf_port( lookup, fx_entry );
+		port = keyframe_fx_entry_valid( fx_entry ) ? vj_tag_get_kf_port( lookup, fx_entry ) : NULL;
 	}
 
 	if( port == NULL ) {
@@ -360,9 +366,9 @@ void    keyframe_clear_entry( int lookup, int fx_entry, int parameter_id, int is
         port = is_sample ? sample_get_chain_fade_kf_port(lookup)
                          : vj_tag_get_chain_fade_kf_port(lookup);
     } else if( is_sample ) {
-        port = sample_get_kf_port( lookup, fx_entry );
+        port = keyframe_fx_entry_valid( fx_entry ) ? sample_get_kf_port( lookup, fx_entry ) : NULL;
     } else {
-        port = vj_tag_get_kf_port( lookup, fx_entry );
+        port = keyframe_fx_entry_valid( fx_entry ) ? vj_tag_get_kf_port( lookup, fx_entry ) : NULL;
     }
 
     if( port == NULL ) {
@@ -472,6 +478,11 @@ int keyframe_unpack(unsigned char *in, int len,
                          : vj_tag_chain_fade_alloc_kf(lookup);
         fx_entry = VJ_KF_ENTRY_CHAIN_FADE;
     } else {
+        if (!keyframe_fx_entry_valid(fx_entry)) {
+            veejay_msg(VEEJAY_MSG_ERROR, "[FX Anim] invalid chain entry %d", fx_entry);
+            free(values);
+            return -1;
+        }
         port = is_sample ? sample_get_kf_port(lookup, fx_entry) : vj_tag_get_kf_port(lookup, fx_entry);
 
         if (!port && is_sample) {

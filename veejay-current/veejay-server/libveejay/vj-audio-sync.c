@@ -2323,14 +2323,20 @@ static void sync_publish_audio(vj_audio_sync_shared_t *s,
     if(!s || !src || frames <= 0 || channels <= 0 || rate <= 0)
         return;
 
-    if(!sync_prepare_ring(s, channels, bits, rate))
+    /* prepare and copy under one lock: another publisher may otherwise
+       resize the ring between the two */
+    sync_lock(s);
+
+    if(!sync_prepare_ring_locked(s, channels, bits, rate)) {
+        sync_unlock(s);
         return;
+    }
 
     frame_bytes = sync_load_i(&s->bytes_per_frame);
-    if(frame_bytes <= 0)
+    if(frame_bytes <= 0 || !s->ring || s->ring_frames <= 0) {
+        sync_unlock(s);
         return;
-
-    sync_lock(s);
+    }
 
     if(frames > s->ring_frames) {
         src += (size_t)(frames - s->ring_frames) * (size_t)frame_bytes;

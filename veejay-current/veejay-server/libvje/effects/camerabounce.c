@@ -263,7 +263,7 @@ static void camerabounce_build_radius_map(camera_t *c, int blur_arg, float blurE
             if (radius > 6.0f)
                 radius = 6.0f;
 
-            c->radius_map[row + x] = (radius < 0.5f) ? CB_COPY_RADIUS : (uint8_t)((int) radius);
+            c->radius_map[row + x] = (radius < 1.0f) ? CB_COPY_RADIUS : (uint8_t)((int) radius);
         }
     }
 

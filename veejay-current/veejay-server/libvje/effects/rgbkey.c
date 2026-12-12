@@ -213,8 +213,15 @@ void rgbkey_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
             const int xx = (uc * cos_q_fp + vc * sin_q_fp) >> 12;
             const int yy = (vc * cos_q_fp - uc * sin_q_fp) >> 12;
             const int abs_yy = yy < 0 ? -yy : yy;
-            const int dist_fp = (mag_fp - (xx << 12)) + (abs_yy * inv_wedge_slope_fp);
-            const int alpha = ((dist_fp - black_clip_fp) * inv_range_fp) >> 20;
+            const int64_t dist_fp = ((int64_t)mag_fp - ((int64_t)xx << 12)) + ((int64_t)abs_yy * (int64_t)inv_wedge_slope_fp);
+            int64_t alpha64 = ((dist_fp - (int64_t)black_clip_fp) * (int64_t)inv_range_fp) >> 20;
+
+            if(alpha64 < 0)
+                alpha64 = 0;
+            else if(alpha64 > 255)
+                alpha64 = 255;
+
+            const int alpha = (int)alpha64;
 
             Y[pos] = (uint8_t)clampi(alpha, 0, 255);
             Cb[pos] = 128;
@@ -229,8 +236,15 @@ void rgbkey_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
             const int xx = (uc * cos_q_fp + vc * sin_q_fp) >> 12;
             const int yy = (vc * cos_q_fp - uc * sin_q_fp) >> 12;
             const int abs_yy = yy < 0 ? -yy : yy;
-            const int dist_fp = (mag_fp - (xx << 12)) + (abs_yy * inv_wedge_slope_fp);
-            int alpha = ((dist_fp - black_clip_fp) * inv_range_fp) >> 20;
+            const int64_t dist_fp = ((int64_t)mag_fp - ((int64_t)xx << 12)) + ((int64_t)abs_yy * (int64_t)inv_wedge_slope_fp);
+            int64_t alpha64 = ((dist_fp - (int64_t)black_clip_fp) * (int64_t)inv_range_fp) >> 20;
+
+            if(alpha64 < 0)
+                alpha64 = 0;
+            else if(alpha64 > 255)
+                alpha64 = 255;
+
+            int alpha = (int)alpha64;
 
             if(LIKELY(alpha <= 0)) {
                 Y[pos] = Y2[pos];

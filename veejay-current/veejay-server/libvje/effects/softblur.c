@@ -268,7 +268,10 @@ static inline void softblur_blend_plane(const uint8_t *restrict src,
         return;
 
     if(mix_q8 <= 0) {
-        softblur_copy_plane(src, dst, len);
+#pragma omp single
+        {
+            softblur_copy_plane(src, dst, len);
+        }
         return;
     }
 

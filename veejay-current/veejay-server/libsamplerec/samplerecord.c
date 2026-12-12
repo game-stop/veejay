@@ -218,16 +218,25 @@ int sample_init_encoder(int sample_id, char *filename, int format, VJFrame *fram
 
 	sample_info *si;
 
-	if(! sample_try_filename( sample_id, filename,format ) )
-	{
-		return -1;
-	}  
-
 	si  = sample_get(sample_id);
 	if(!si)
 	{
 		 return -1;
 	}
+
+	/* sample_try_filename replaces encoder_destination, which a running
+	   encoder still uses */
+	if(si->encoder_active) {
+		veejay_msg(VEEJAY_MSG_ERROR, "Sample is already encoding to [%s]",
+		   si->encoder_destination);
+		return -1;
+	}
+
+	if(! sample_try_filename( sample_id, filename,format ) )
+	{
+		return -1;
+	}  
+
 	if(format < 0 || format >= NUM_ENCODERS)
 	{
 		veejay_msg(VEEJAY_MSG_ERROR, "Invalid format!");

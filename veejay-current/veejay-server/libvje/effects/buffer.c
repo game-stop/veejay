@@ -480,6 +480,11 @@ void buffer_apply(void *ptr, VJFrame *frame, int *args)
 
         buffer_slot_t *tap = buffer_get_tap(b, delay);
 
+        if(tap && (tap->frame.ssm != frame->ssm ||
+                   tap->frame.uv_len != frame->uv_len ||
+                   tap->frame.len != frame->len))
+            tap = NULL;
+
         if(!tap) {
             if(opacity >= 255) {
                 buffer_black(frame);

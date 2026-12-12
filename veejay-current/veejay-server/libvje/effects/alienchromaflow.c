@@ -210,8 +210,11 @@ void alienchromaflow_apply(void *ptr, VJFrame *frame, int *args)
         u_out += s * pastel * mask;
         v_out += c * pastel * mask;
 
-        py[i] = n->contrast_lut[y_orig];
         pu[i] = clamp_u8((int)(u_out + 128.5f));
         pv[i] = clamp_u8((int)(v_out + 128.5f));
     }
+
+    #pragma omp for schedule(static)
+    for(int i = 0; i < sz; i++)
+        py[i] = n->contrast_lut[py[i]];
 }

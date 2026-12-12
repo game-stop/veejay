@@ -118,7 +118,7 @@ typedef struct
 } veejay_preview_t;
 
 static int sendvims( vj_client *client, int vims_id, const char format[], ... );
-static int recvvims( vj_client *client, gint header_len, gint *payload, guchar *buffer, int *full_range );
+static int recvvims( vj_client *client, gint header_len, gint *payload, guchar *buffer, size_t buffer_size, int *full_range );
 static int veejay_get_image_data(veejay_track_t *v, int width, int height, int alpha_only );
 static int track_find(  veejay_preview_t *vp );
 static int veejay_process_status( veejay_preview_t *vp, veejay_track_t *v );
@@ -329,7 +329,7 @@ static	int	sendvims( vj_client *client, int vims_id, const char format[], ... )
 	return n > 0 ? 1 : n;
 }
 
-static int	recvvims( vj_client *client, gint header_len, gint *payload, guchar *buffer, int *full_range )
+static int	recvvims( vj_client *client, gint header_len, gint *payload, guchar *buffer, size_t buffer_size, int *full_range )
 {
 	unsigned char tmp_stack[64];
 	unsigned char *tmp = tmp_stack;
@@ -378,6 +378,16 @@ static int	recvvims( vj_client *client, gint header_len, gint *payload, guchar *
 			free(tmp);
 		veejay_msg(VEEJAY_MSG_ERROR, "Preview frame is empty");
 		return 0;
+	}
+
+	/* the length comes from the server; the stream cannot be resynced
+	   without reading the payload, so the connection is dropped */
+	if( !buffer || len > buffer_size )
+	{
+		if(tmp != tmp_stack)
+			free(tmp);
+		veejay_msg(VEEJAY_MSG_ERROR, "Preview frame of %zu bytes does not fit in %zu bytes", len, buffer_size);
+		return -1;
 	}
 
 	size_t bw = 0;
@@ -872,7 +882,7 @@ static int veejay_get_image_data(veejay_track_t *v, int width, int height, int a
 
     gint bw = 0;
     int full_range = 0;
-    res = recvvims(v->preview_fd, 13, &bw, v->data_buffer, &full_range);
+    res = recvvims(v->preview_fd, 13, &bw, v->data_buffer, v->data_buffer_size, &full_range);
     if (res <= 0 || bw <= 0) {
         veejay_msg(VEEJAY_MSG_WARNING, "Cannot get a preview image; only received %d bytes", bw);
         return res;

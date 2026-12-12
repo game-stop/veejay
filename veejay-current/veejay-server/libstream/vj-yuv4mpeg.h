@@ -24,7 +24,10 @@ typedef struct {
 	pthread_mutex_t mutex;
 	pthread_t thread;
 	pthread_cond_t task;
-	int state;
+	int state;          /* writer accepts frames */
+	int frame_pending;  /* dst holds a frame the writer has not taken yet */
+	int writing;        /* writer is reading dst */
+	int thread_running; /* writer thread created, mutex/cond initialized */
     y4m_stream_info_t streaminfo;
     y4m_frame_info_t frameinfo;
     y4m_ratio_t sar;

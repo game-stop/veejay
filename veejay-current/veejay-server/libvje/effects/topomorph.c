@@ -486,6 +486,8 @@ static void topo_nm_m##MODE_ID##_r##RADIUS_ID##_s##SAMPLE_ID(box_topomorph_t *re
     { \
         t->time += (double)args[P_SPEED] * 0.0000725 + (double)args[P_WARP_ENV] * 0.0000100 + (double)args[P_WARP_KICK] * 0.0000200; \
         t->phase += (double)args[P_ROT_SPEED] * 0.0000725 + (double)args[P_WARP_ENV] * 0.0000075 + (double)args[P_WARP_KICK] * 0.0000140; \
+        t->time -= floor(t->time); \
+        t->phase -= floor(t->phase); \
     } \
     const float branches = (float)args[P_BRANCHES]; \
     const float swirl = (float)args[P_SWIRL] * 0.001f; \
@@ -557,6 +559,8 @@ static void topo_m_m##MODE_ID##_r##RADIUS_ID##_s##SAMPLE_ID(box_topomorph_t *res
     { \
         t->time += (double)args[P_SPEED] * 0.00005 + (double)args[P_WARP_ENV] * 0.0000075 + (double)args[P_WARP_KICK] * 0.0000150; \
         t->phase += (double)args[P_ROT_SPEED] * 0.00005 + (double)args[P_WARP_ENV] * 0.0000060 + (double)args[P_WARP_KICK] * 0.0000110; \
+        t->time -= floor(t->time); \
+        t->phase -= floor(t->phase); \
     } \
     const float branches = (float)args[P_BRANCHES]; \
     const float swirl = (float)args[P_SWIRL] * 0.001f; \

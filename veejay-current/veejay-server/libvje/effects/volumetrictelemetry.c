@@ -411,6 +411,9 @@ void volumetrictelemetry_apply(void *ptr, VJFrame *frame, int *args)
                     float cam_dist = 1.8f; 
                     float final_z = pz + cam_dist;
 
+                    if (final_z < 0.05f)
+                        continue;
+
                     int sx = (int)(((px * fov) / final_z) * w) + (w / 2);
                     int sy = (int)(((py * fov) / final_z) * h) + (h / 2);
 

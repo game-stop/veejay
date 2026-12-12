@@ -354,6 +354,7 @@ void rgbkeysmooth_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
 
                     r_dest[x] = r_mid[x] + (((avg - r_mid[x]) * soft + 128) >> 8);
                 }
+            }
         }
 
         if(mode == 1) {
@@ -423,5 +424,4 @@ void rgbkeysmooth_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
                 Cr[i] = RGBKEYSMOOTH_DIV255((int)Cr[i] * a + (int)Cr2[i] * ia);
             }
         }
-    }
 }

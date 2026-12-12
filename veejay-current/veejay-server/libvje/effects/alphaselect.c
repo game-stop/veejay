@@ -125,14 +125,16 @@ void alphaselect_apply(void *ptr, VJFrame *frame, int *args)
             const int dx = mag_fp - xx;
             const int abs_dx = (dx < 0) ? -dx : dx;
 
-            int dist_fp =
-                abs_dx +
-                ((abs_yy * inv_wedge_slope_fp) >> 12);
+            const int64_t dist_fp =
+                (int64_t)abs_dx +
+                (((int64_t)abs_yy * (int64_t)inv_wedge_slope_fp) >> 12);
 
-            int alpha = ((dist_fp - black_clip_fp) * inv_range_fp) >> 20;
+            int64_t alpha64 = ((dist_fp - (int64_t)black_clip_fp) * (int64_t)inv_range_fp) >> 20;
 
-            if (alpha < 0) alpha = 0;
-            if (alpha > 255) alpha = 255;
+            if (alpha64 < 0) alpha64 = 0;
+            if (alpha64 > 255) alpha64 = 255;
+
+            int alpha = (int)alpha64;
 
             alpha ^= invert_xor;
 
@@ -158,14 +160,16 @@ void alphaselect_apply(void *ptr, VJFrame *frame, int *args)
             const int dx = mag_fp - xx;
             const int abs_dx = (dx < 0) ? -dx : dx;
 
-            int dist_fp =
-                abs_dx +
-                ((abs_yy * inv_wedge_slope_fp) >> 12);
+            const int64_t dist_fp =
+                (int64_t)abs_dx +
+                (((int64_t)abs_yy * (int64_t)inv_wedge_slope_fp) >> 12);
 
-            int alpha = ((dist_fp - black_clip_fp) * inv_range_fp) >> 20;
+            int64_t alpha64 = ((dist_fp - (int64_t)black_clip_fp) * (int64_t)inv_range_fp) >> 20;
 
-            if (alpha < 0) alpha = 0;
-            if (alpha > 255) alpha = 255;
+            if (alpha64 < 0) alpha64 = 0;
+            if (alpha64 > 255) alpha64 = 255;
+
+            int alpha = (int)alpha64;
 
             alpha ^= invert_xor;
 

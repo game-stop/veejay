@@ -1857,19 +1857,29 @@ static	int	livido_scan_parameters( void *plugin, void *plugger_port, int w, int 
 			vevo_property_set(vje_port, "min", VEVO_ATOM_TYPE_DOUBLE,1, &dtmp[0] );
 			dtmp[1] = 1.0; dtmp[0] = 1.0;
 			vevo_property_set(vje_port, "max", VEVO_ATOM_TYPE_DOUBLE,1, &dtmp[1] );
-			double *dv = get_dbl_arr_vevo( vje_port, "default" );
-			vevo_property_set(vje_port, "default", VEVO_ATOM_TYPE_DOUBLE,2,&dv );
-			vevo_property_set(vje_port, "value", VEVO_ATOM_TYPE_DOUBLE,2,&dv );
-			free(dv);
+			double *dv = get_dbl_arr_vevo( param, "default" );
+			if( dv ) {
+				if( vevo_property_num_elements( param, "default" ) >= 2 ) {
+					vevo_property_set(vje_port, "default", VEVO_ATOM_TYPE_DOUBLE,2,dv );
+					vevo_property_set(vje_port, "value", VEVO_ATOM_TYPE_DOUBLE,2,dv );
+				}
+				free(dv);
+			}
 		} else if (strcasecmp(kind, "COLOR" ) == 0 ) {
 			ikind = HOST_PARAM_COLOR; vj_np += 3; // fixme, should be 4
 			dtmp[0] = 0.0; dtmp[1] = 0.0; dtmp[2] = 0.0; dtmp[3] = 0.0;
 			vevo_property_set(vje_port, "min", VEVO_ATOM_TYPE_DOUBLE,4, &dtmp );
 			dtmp[0] = 1.0; dtmp[1] = 1.0; dtmp[2] = 1.0; dtmp[3] = 1.0;
 			vevo_property_set(vje_port, "max", VEVO_ATOM_TYPE_DOUBLE,4, &dtmp );
-			double *dv = get_dbl_arr_vevo( vje_port, "default" );
-			vevo_property_set(vje_port, "default", VEVO_ATOM_TYPE_DOUBLE,2,&dv );
-			free(dv);
+			double *dv = get_dbl_arr_vevo( param, "default" );
+			if( dv ) {
+				int n_dv = vevo_property_num_elements( param, "default" );
+				if( n_dv > 4 )
+					n_dv = 4;
+				if( n_dv >= 3 )
+					vevo_property_set(vje_port, "default", VEVO_ATOM_TYPE_DOUBLE,n_dv,dv );
+				free(dv);
+			}
 		} else if (strcasecmp(kind, "TEXT" ) == 0 ) {
 			ikind = HOST_PARAM_TEXT; 
 			vj_np ++;  
@@ -2643,23 +2653,39 @@ int	livido_get_num_input_parameters( void *instance )
 
 void	livido_get_default_parameters( void *instance, int *values )
 {
-	void *in_params;
 	int i;
-
-	if( vevo_property_get( instance, "in_parameters" ,0, &in_params ) != VEVO_NO_ERROR )
-		return;
 
 	int n_params = vevo_property_num_elements( instance, "in_parameters" );
 	if( n_params <= 0 ) {
 		return;
 	}
+
+	/* callers pass SAMPLE_MAX_PARAMETERS (16) sized arrays */
+	if( n_params > 16 )
+		n_params = 16;
 	
 	for( i = 0; i < n_params; i ++ ) {
-		void *templ;
-		if( vevo_property_get( in_params, "parent_template", 0, &templ ) != VEVO_NO_ERROR )
+		void *param = NULL;
+		void *templ = NULL;
+		if( vevo_property_get( instance, "in_parameters", i, &param ) != VEVO_NO_ERROR )
+			continue;
+		if( vevo_property_get( param, "parent_template", 0, &templ ) != VEVO_NO_ERROR )
 			continue;
 
-		vevo_property_get( templ, "default", i, &(values[i]));
+		switch( vevo_property_atom_type( templ, "default" ) ) {
+			case VEVO_ATOM_TYPE_INT:
+			case VEVO_ATOM_TYPE_BOOL:
+				vevo_property_get( templ, "default", 0, &(values[i]));
+				break;
+			case VEVO_ATOM_TYPE_DOUBLE: {
+				double dv = 0.0;
+				if( vevo_property_get( templ, "default", 0, &dv ) == VEVO_NO_ERROR )
+					values[i] = (int) dv;
+				}
+				break;
+			default:
+				break;
+		}
 	}
 }
 

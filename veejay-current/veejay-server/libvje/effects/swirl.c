@@ -348,9 +348,15 @@ void swirl_apply(void *ptr, VJFrame *frame, int *args)
     uint8_t *restrict srcCb = s->buf[1];
     uint8_t *restrict srcCr = s->buf[2];
 
-    veejay_memcpy(srcY,  Y,  len);
-    veejay_memcpy(srcCb, Cb, len);
-    veejay_memcpy(srcCr, Cr, len);
+#pragma omp sections
+    {
+#pragma omp section
+        { veejay_memcpy(srcY,  Y,  len); }
+#pragma omp section
+        { veejay_memcpy(srcCb, Cb, len); }
+#pragma omp section
+        { veejay_memcpy(srcCr, Cr, len); }
+    }
 
     int *restrict base_coords = s->cached_coords;
     int *restrict drive_coords = s->drive_coords;

@@ -50,23 +50,36 @@ vj_effect *deinterlace_init(int w, int h)
     return ve;
 }
 
+#define DEINTERLACE_STRIP 64
+
+/* the filter is recursive in y (row y reads the already filtered row y - 1),
+   so work is split into vertical column strips: each strip is filtered top
+   to bottom by one thread, which matches single threaded output exactly */
 static void deinterlace_plane(uint8_t *restrict src, int w, int h, int threshold)
 {
+    const int strips = (w + DEINTERLACE_STRIP - 1) / DEINTERLACE_STRIP;
+
 #pragma omp for schedule(static)
-    for(int y = 1; y < h - 1; y++)
+    for(int s = 0; s < strips; s++)
     {
-        uint8_t *restrict prev = src + (y - 1) * w;
-        uint8_t *restrict curr = src + y * w;
-        uint8_t *restrict next = src + (y + 1) * w;
+        const int x0 = s * DEINTERLACE_STRIP;
+        const int x1 = (x0 + DEINTERLACE_STRIP < w) ? (x0 + DEINTERLACE_STRIP) : w;
 
-        for(int x = 0; x < w; x++)
+        for(int y = 1; y < h - 1; y++)
         {
-            const unsigned p = prev[x];
-            const unsigned n = next[x];
-            const unsigned diff = (p > n) ? (p - n) : (n - p);
+            uint8_t *restrict prev = src + (y - 1) * w;
+            uint8_t *restrict curr = src + y * w;
+            uint8_t *restrict next = src + (y + 1) * w;
 
-            if(diff >= (unsigned)threshold)
-                curr[x] = (uint8_t)((p + n) >> 1);
+            for(int x = x0; x < x1; x++)
+            {
+                const unsigned p = prev[x];
+                const unsigned n = next[x];
+                const unsigned diff = (p > n) ? (p - n) : (n - p);
+
+                if(diff >= (unsigned)threshold)
+                    curr[x] = (uint8_t)((p + n) >> 1);
+            }
         }
     }
 }

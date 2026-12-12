@@ -172,14 +172,14 @@ static void short2str(unsigned char *dst, int32_t n)
 
 static uint64_t str2ullong(unsigned char *str)
 {
-   uint64_t r = (str[0] | (str[1]<<8) | (str[2]<<16) | (str[3]<<24));
-   uint64_t s = (str[4] | (str[5]<<8) | (str[6]<<16) | (str[7]<<24));
+   uint64_t r = ((uint32_t)str[0] | ((uint32_t)str[1]<<8) | ((uint32_t)str[2]<<16) | ((uint32_t)str[3]<<24));
+   uint64_t s = ((uint32_t)str[4] | ((uint32_t)str[5]<<8) | ((uint32_t)str[6]<<16) | ((uint32_t)str[7]<<24));
    return ((s<<32)&0xffffffff00000000ULL)|(r&0xffffffffULL);
 }
 
 static uint32_t str2ulong(unsigned char *str)
 {
-   return ( str[0] | (str[1]<<8) | (str[2]<<16) | (str[3]<<24) );
+   return ( (uint32_t)str[0] | ((uint32_t)str[1]<<8) | ((uint32_t)str[2]<<16) | ((uint32_t)str[3]<<24) );
 }
 static uint32_t str2ushort(unsigned char *str)
 {
@@ -2228,8 +2228,8 @@ avi_t *AVI_open_fd(int fd, int getIndex, long mmap_size)
 
   
   if (AVI_errno) {
+	  /* the parser already released AVI through AVI_close */
 	  avierror(AVI_errno);
-	  free(AVI);
 	  return NULL;
   }
   
@@ -2405,7 +2405,8 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
       if(oldpos==newpos) {
 	      veejay_msg(VEEJAY_MSG_WARNING, "[avilib] AVI stream is broken");
 	      /* This is a broken AVI stream... */
-	      return -1;
+	      if(hdrl_data) free(hdrl_data);
+	      ERR_EXIT(AVI_ERR_READ)
       }
       oldpos=newpos;
 
@@ -2418,6 +2419,12 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
          n -= 4;
          if(strncasecmp((char*)data,"hdrl",4) == 0)
          {
+            if(n <= 0) {
+               if(hdrl_data) free(hdrl_data);
+               ERR_EXIT(AVI_ERR_NO_HDRL)
+            }
+            if(hdrl_data) /* a second hdrl list replaces the first */
+               free(hdrl_data);
             hdrl_len = n;
             hdrl_data = (unsigned char *) vj_malloc(n);
             if(hdrl_data==0) ERR_EXIT(AVI_ERR_NO_MEM);
@@ -2426,7 +2433,10 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	    
 	    header_offset = lseek(AVI->fdes,0,SEEK_CUR);
 				 
-            if( avi_read(AVI->fdes,hdrl_data,n) != n ) ERR_EXIT(AVI_ERR_READ)
+            if( avi_read(AVI->fdes,hdrl_data,n) != n ) {
+               free(hdrl_data);
+               ERR_EXIT(AVI_ERR_READ)
+            }
          }
          else if(strncasecmp((char*)data,"movi",4) == 0)
          {
@@ -2454,11 +2464,15 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
    }
 
    if(!hdrl_data      ) ERR_EXIT(AVI_ERR_NO_HDRL)
-   if(!AVI->movi_start) ERR_EXIT(AVI_ERR_NO_MOVI)
+   if(!AVI->movi_start) {
+      free(hdrl_data);
+      ERR_EXIT(AVI_ERR_NO_MOVI)
+   }
 
-   /* Interpret the header list */
+   /* Interpret the header list. Every tag is checked against hdrl_len:
+      sizes and counts in the header come from the file. */
 
-   for(i=0;i<hdrl_len;)
+   for(i=0;i + 8 <= hdrl_len;)
    {
       /* List tags are completly ignored */
 
@@ -2471,6 +2485,10 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
       n = str2ulong(hdrl_data+i+4);
       n = PAD_EVEN(n);
 
+      /* tag payload must lie inside the header list */
+      if(n > hdrl_len - i - 8)
+         break;
+
 
       /* Interpret the tag and its args */
 
@@ -2480,7 +2498,9 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 #ifdef DEBUG_ODML
 	 printf("TAG   %c%c%c%c\n", (hdrl_data+i)[0], (hdrl_data+i)[1], (hdrl_data+i)[2], (hdrl_data+i)[3]);
 #endif
-         if(strncasecmp((char *)hdrl_data+i,"vids",4) == 0 && !vids_strh_seen)
+         if(n < 48)
+            lasttag = 0; /* too short for any strh we interpret */
+         else if(strncasecmp((char *)hdrl_data+i,"vids",4) == 0 && !vids_strh_seen)
          {
             veejay_memcpy(AVI->compressor,hdrl_data+i+4,4);
             AVI->compressor[4] = 0;
@@ -2500,16 +2520,15 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
          else if (strncasecmp ((char *)hdrl_data+i,"auds",4) ==0 && ! auds_strh_seen)
          {
 
+	   if(AVI->anum >= AVI_MAX_TRACKS) {
+	     veejay_msg(VEEJAY_MSG_ERROR, "[avilib] Only %d audio tracks supported", AVI_MAX_TRACKS);
+	     free(hdrl_data);
+	     ERR_EXIT(AVI_ERR_NO_AVI)
+	   }
+
 	   //inc audio tracks
 	   AVI->aptr=AVI->anum;
 	   ++AVI->anum;
-	   
-	   if(AVI->anum > AVI_MAX_TRACKS) {
-	     veejay_msg(VEEJAY_MSG_ERROR, "[avilib] Only %d audio tracks supported", AVI_MAX_TRACKS);
-		 if( AVI->idx )
-			 free(AVI->idx);
-	     return(-1);
-	   }
 	   
 	   AVI->track[AVI->aptr].audio_bytes = str2ulong(hdrl_data+i+32)*avi_sampsize(AVI, 0);
 	   AVI->track[AVI->aptr].audio_strn = num_stream;
@@ -2528,16 +2547,16 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
          }
          else if (strncasecmp ((char*)hdrl_data+i,"iavs",4) ==0 && ! auds_strh_seen) {
 	     veejay_msg(VEEJAY_MSG_ERROR, "[avilib] DV AVI Type 1 no supported");
-		 if( AVI->idx )
-			 free(AVI->idx);
-	     return (-1);
+	     free(hdrl_data);
+	     ERR_EXIT(AVI_ERR_NO_AVI)
 	 }
          else
             lasttag = 0;
          num_stream++;
       }
       else if(strncasecmp((char*)hdrl_data+i,"dmlh",4) == 0) {
-	  AVI->total_frames = str2ulong(hdrl_data+i+8);
+	  if(n >= 4)
+	     AVI->total_frames = str2ulong(hdrl_data+i+8);
 #ifdef DEBUG_ODML
 	 //fprintf(stderr, "real number of frames %d\n", AVI->total_frames);
 #endif
@@ -2546,16 +2565,21 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
       else if(strncasecmp((char *)hdrl_data+i,"strf",4)==0)
       {
          i += 8;
-         if(lasttag == 1)
+         if(lasttag == 1 && n >= (off_t) sizeof(alBITMAPINFOHEADER))
          {
             alBITMAPINFOHEADER bih;
-            
+            unsigned long bi_size;
+
             veejay_memcpy(&bih, hdrl_data + i, sizeof(alBITMAPINFOHEADER));
-            AVI->bitmap_info_header = (alBITMAPINFOHEADER *)
-              vj_malloc(str2ulong((unsigned char *)&bih.bi_size));
+            bi_size = str2ulong((unsigned char *)&bih.bi_size);
+            /* bi_size comes from the file: keep it inside the strf chunk */
+            if (bi_size < sizeof(alBITMAPINFOHEADER) || bi_size > (unsigned long) n)
+              bi_size = sizeof(alBITMAPINFOHEADER);
+            if (AVI->bitmap_info_header)
+              free(AVI->bitmap_info_header);
+            AVI->bitmap_info_header = (alBITMAPINFOHEADER *) vj_malloc(bi_size);
             if (AVI->bitmap_info_header != NULL)
-              veejay_memcpy(AVI->bitmap_info_header, hdrl_data + i,
-                     str2ulong((unsigned char *)&bih.bi_size));
+              veejay_memcpy(AVI->bitmap_info_header, hdrl_data + i, bi_size);
             
             AVI->width  = str2ulong(hdrl_data+i+4);
             AVI->height = str2ulong(hdrl_data+i+8);
@@ -2567,14 +2591,14 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
             AVI->compressor2[4] = 0;
 
          }
-         else if(lasttag == 2)
+         else if(lasttag == 2 && n >= 16)
          {
             alWAVEFORMATEX *wfe;
 			unsigned char *nwfe;
             int wfes;
             
-            if ((hdrl_len - i) < sizeof(alWAVEFORMATEX))
-              wfes = hdrl_len - i;
+            if (n < (off_t) sizeof(alWAVEFORMATEX))
+              wfes = n;
             else
               wfes = sizeof(alWAVEFORMATEX);
             wfe = (alWAVEFORMATEX *)vj_calloc(sizeof(alWAVEFORMATEX));
@@ -2593,6 +2617,8 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 		  				lseek(AVI->fdes, lpos, SEEK_SET);
 					}
 	      		}
+	      		if (AVI->wave_format_ex[AVI->aptr])
+	      			free(AVI->wave_format_ex[AVI->aptr]);
 	      		AVI->wave_format_ex[AVI->aptr] = wfe;
 	    	}
 
@@ -2613,12 +2639,21 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
       else if(strncasecmp((char*)hdrl_data+i,"indx",4) == 0) {
 	 unsigned char *a;
 
-	 if(lasttag == 1) // V I D E O
+	 /* 24 bytes of header plus 16 per entry, all inside this chunk */
+	 if(n + 8 < 32 ||
+	    (uint64_t) str2ulong(hdrl_data+i+12) > (uint64_t)(n + 8 - 32) / 16)
+	    lasttag = 0;
+
+	 if(lasttag == 1 && AVI->video_superindex == NULL) // V I D E O
 	 { 
 
 	    a = hdrl_data+i;
 
 	    AVI->video_superindex = (avisuperindex_chunk *) vj_calloc (sizeof (avisuperindex_chunk));
+	    if(AVI->video_superindex == NULL) {
+	       free(hdrl_data);
+	       ERR_EXIT(AVI_ERR_NO_MEM)
+	    }
 	    veejay_memcpy (AVI->video_superindex->fcc, a, 4);             a += 4;
 	    AVI->video_superindex->dwSize = str2ulong(a);          a += 4;
 	    AVI->video_superindex->wLongsPerEntry = str2ushort(a); a += 2;
@@ -2632,8 +2667,12 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 
 	    if (AVI->video_superindex->bIndexSubType != 0) {veejay_msg(VEEJAY_MSG_ERROR, "[avilib] Invalid Header, bIndexSubType != 0"); }
 	    
-	    AVI->video_superindex->aIndex = 
-	       vj_malloc (AVI->video_superindex->wLongsPerEntry * AVI->video_superindex->nEntriesInUse * sizeof (uint32_t));
+	    AVI->video_superindex->aIndex = (avisuperindex_entry *)
+	       vj_calloc ((size_t) AVI->video_superindex->nEntriesInUse * sizeof (avisuperindex_entry) + 1);
+	    if(AVI->video_superindex->aIndex == NULL) {
+	       free(hdrl_data);
+	       ERR_EXIT(AVI_ERR_NO_MEM)
+	    }
 
 	    // position of ix## chunks
 	    for (j=0; j<AVI->video_superindex->nEntriesInUse; ++j) {
@@ -2666,12 +2705,16 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	    AVI->is_opendml = 1;
 
 	 }
-         else if(lasttag == 2) // A U D I O
+         else if(lasttag == 2 && AVI->track[AVI->aptr].audio_superindex == NULL) // A U D I O
          {
 
 	    a = hdrl_data+i;
 
-	    AVI->track[AVI->aptr].audio_superindex = (avisuperindex_chunk *) vj_malloc (sizeof (avisuperindex_chunk));
+	    AVI->track[AVI->aptr].audio_superindex = (avisuperindex_chunk *) vj_calloc (sizeof (avisuperindex_chunk));
+	    if(AVI->track[AVI->aptr].audio_superindex == NULL) {
+	       free(hdrl_data);
+	       ERR_EXIT(AVI_ERR_NO_MEM)
+	    }
 	    veejay_memcpy (AVI->track[AVI->aptr].audio_superindex->fcc, a, 4);             a += 4;
 	    AVI->track[AVI->aptr].audio_superindex->dwSize = str2ulong(a);          a += 4;
 	    AVI->track[AVI->aptr].audio_superindex->wLongsPerEntry = str2ushort(a); a += 2;
@@ -2685,9 +2728,12 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 
 	    if (AVI->track[AVI->aptr].audio_superindex->bIndexSubType != 0) {veejay_msg(VEEJAY_MSG_ERROR, "[avilib] Invalid Header, bIndexSubType != 0"); }
 	    
-	    AVI->track[AVI->aptr].audio_superindex->aIndex = 
-	       vj_malloc (AVI->track[AVI->aptr].audio_superindex->wLongsPerEntry * 
-		     AVI->track[AVI->aptr].audio_superindex->nEntriesInUse * sizeof (uint32_t));
+	    AVI->track[AVI->aptr].audio_superindex->aIndex = (avisuperindex_entry *)
+	       vj_calloc ((size_t) AVI->track[AVI->aptr].audio_superindex->nEntriesInUse * sizeof (avisuperindex_entry) + 1);
+	    if(AVI->track[AVI->aptr].audio_superindex->aIndex == NULL) {
+	       free(hdrl_data);
+	       ERR_EXIT(AVI_ERR_NO_MEM)
+	    }
 
 	    // position of ix## chunks
 	    for (j=0; j<AVI->track[AVI->aptr].audio_superindex->nEntriesInUse; ++j) {
@@ -2873,7 +2919,10 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
       for (j=0; j<AVI->video_superindex->nEntriesInUse; j++) {
 
 	 // read from file
-	 chunk_start = en = vj_malloc (AVI->video_superindex->aIndex[j].dwSize+hdrl_len);
+	 const size_t chunk_bytes = (size_t) AVI->video_superindex->aIndex[j].dwSize + (size_t) hdrl_len;
+	 chunk_start = en = vj_malloc (chunk_bytes);
+	 if (chunk_start == NULL)
+	    continue;
 
 	 if (lseek(AVI->fdes, AVI->video_superindex->aIndex[j].qwOffset, SEEK_SET) == (off_t)-1) {
 	    veejay_msg(VEEJAY_MSG_ERROR, "[avilib] (%s) cannot seek to 0x%llx", __FILE__, 
@@ -2882,7 +2931,7 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	    continue;
 	 }
 
-	 if (avi_read(AVI->fdes, en, AVI->video_superindex->aIndex[j].dwSize+hdrl_len) <= 0) {
+	 if (avi_read(AVI->fdes, en, chunk_bytes) != (ssize_t) chunk_bytes) {
 	    veejay_msg(VEEJAY_MSG_ERROR, "[avilib] (%s) cannot read from offset 0x%llx %ld bytes; broken (incomplete) file?", 
 		  __FILE__, (unsigned long long)AVI->video_superindex->aIndex[j].qwOffset,
 		  (unsigned long)AVI->video_superindex->aIndex[j].dwSize+hdrl_len);
@@ -2891,6 +2940,9 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	 }
 
 	 nrEntries = str2ulong(en + 12);
+	 /* 8 bytes per entry, the count comes from the file */
+	 if ((uint64_t) nrEntries * 8 > (uint64_t) AVI->video_superindex->aIndex[j].dwSize)
+	    nrEntries = AVI->video_superindex->aIndex[j].dwSize / 8;
 #ifdef DEBUG_ODML
 	 //printf("[%d:0] Video nrEntries %ld\n", j, nrEntries);
 #endif
@@ -2899,10 +2951,14 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	 // skip header
 	 en += hdrl_len;
 	 nvi += nrEntries;
-	 AVI->video_index = (video_index_entry *) realloc (AVI->video_index, nvi * sizeof (video_index_entry));
-	 if (!AVI->video_index) {
+	 {
+	    video_index_entry *vi = (video_index_entry *) realloc (AVI->video_index, nvi * sizeof (video_index_entry));
+	    if (!vi && nvi > 0) {
 		 veejay_msg(VEEJAY_MSG_ERROR, "[avilib] out of mem (size = %ld)", nvi * sizeof (video_index_entry));
-		 exit(1);
+		 free(chunk_start);
+		 ERR_EXIT(AVI_ERR_NO_MEM)
+	    }
+	    AVI->video_index = vi;
 	 }
 
 	 while (k < nvi) {
@@ -2955,7 +3011,10 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	 for (j=0; j<AVI->track[audtr].audio_superindex->nEntriesInUse; j++) {
 
 	    // read from file
-	    chunk_start = en = vj_malloc (AVI->track[audtr].audio_superindex->aIndex[j].dwSize+hdrl_len);
+	    const size_t chunk_bytes = (size_t) AVI->track[audtr].audio_superindex->aIndex[j].dwSize + (size_t) hdrl_len;
+	    chunk_start = en = vj_malloc (chunk_bytes);
+	    if (chunk_start == NULL)
+	       continue;
 
 	    if (lseek(AVI->fdes, AVI->track[audtr].audio_superindex->aIndex[j].qwOffset, SEEK_SET) == (off_t)-1) {
 	       veejay_msg(VEEJAY_MSG_ERROR, "[avilib] (%s) cannot seek to 0x%llx", __FILE__, (unsigned long long)AVI->track[audtr].audio_superindex->aIndex[j].qwOffset);
@@ -2963,7 +3022,7 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	       continue;
 	    }
 
-	    if (avi_read(AVI->fdes, en, AVI->track[audtr].audio_superindex->aIndex[j].dwSize+hdrl_len) <= 0) {
+	    if (avi_read(AVI->fdes, en, chunk_bytes) != (ssize_t) chunk_bytes) {
 	       veejay_msg(VEEJAY_MSG_ERROR, "[avilib] (%s) cannot read from offset 0x%llx; broken (incomplete) file?", 
 		     __FILE__,(unsigned long long) AVI->track[audtr].audio_superindex->aIndex[j].qwOffset);
 	       free(chunk_start);
@@ -2971,7 +3030,9 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	    }
 
 	    nrEntries = str2ulong(en + 12);
-	    //if (nrEntries > 50) nrEntries = 2; // XXX
+	    /* 8 bytes per entry, the count comes from the file */
+	    if ((uint64_t) nrEntries * 8 > (uint64_t) AVI->track[audtr].audio_superindex->aIndex[j].dwSize)
+	       nrEntries = AVI->track[audtr].audio_superindex->aIndex[j].dwSize / 8;
 #ifdef DEBUG_ODML
 	    //printf("[%d:%d] Audio nrEntries %ld\n", j, audtr, nrEntries);
 #endif
@@ -2980,7 +3041,14 @@ int avi_parse_input_file(avi_t *AVI, int getIndex)
 	    // skip header
 	    en += hdrl_len;
 	    nai[audtr] += nrEntries;
-	    AVI->track[audtr].audio_index = (audio_index_entry *) realloc (AVI->track[audtr].audio_index, nai[audtr] * sizeof (audio_index_entry));
+	    {
+	       audio_index_entry *ai = (audio_index_entry *) realloc (AVI->track[audtr].audio_index, nai[audtr] * sizeof (audio_index_entry));
+	       if (!ai && nai[audtr] > 0) {
+		  free(chunk_start);
+		  ERR_EXIT(AVI_ERR_NO_MEM)
+	       }
+	       AVI->track[audtr].audio_index = ai;
+	    }
 
 	    while (k < nai[audtr]) {
 
@@ -3055,15 +3123,16 @@ multiple_riff:
 
 	 j=0;
 
-	 if (aud_chunks - nai[j] -1 <= 0) {
+	 if (AVI->track[j].audio_index && aud_chunks - nai[j] -1 <= 0) {
+	     audio_index_entry *ai;
 	     aud_chunks += AVI->total_frames;
-	     AVI->track[j].audio_index = (audio_index_entry *) 
+	     ai = (audio_index_entry *) 
 		 realloc( AVI->track[j].audio_index, (aud_chunks+1)*sizeof(audio_index_entry));
-	     if (!AVI->track[j].audio_index) {
+	     if (!ai) {
 		 veejay_msg(VEEJAY_MSG_ERROR, "[avilib] Internal error in avilib -- no mem");
-		 AVI_errno = AVI_ERR_NO_MEM;
-		 return -1;
+		 ERR_EXIT(AVI_ERR_NO_MEM)
 	     }
+	     AVI->track[j].audio_index = ai;
 	 }
 
          /* Check if we got a tag ##db, ##dc or ##wb */
@@ -3092,12 +3161,14 @@ multiple_riff:
 		 (data[2]=='w' || data[2]=='W') &&
 	     (data[3]=='b' || data[3]=='B') ) {
 
-
-		AVI->track[j].audio_index[nai[j]].pos = lseek(AVI->fdes,0,SEEK_CUR);
-		AVI->track[j].audio_index[nai[j]].len = n;
-		AVI->track[j].audio_index[nai[j]].tot = tot[j];
-		tot[j] += AVI->track[j].audio_index[nai[j]].len;
-		nai[j]++;
+		/* only indexed when the file declares an audio track */
+		if (AVI->anum > 0 && AVI->track[j].audio_index) {
+			AVI->track[j].audio_index[nai[j]].pos = lseek(AVI->fdes,0,SEEK_CUR);
+			AVI->track[j].audio_index[nai[j]].len = n;
+			AVI->track[j].audio_index[nai[j]].tot = tot[j];
+			tot[j] += AVI->track[j].audio_index[nai[j]].len;
+			nai[j]++;
+		}
 
 		lseek(AVI->fdes,PAD_EVEN(n),SEEK_CUR);
 	 }

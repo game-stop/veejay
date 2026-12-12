@@ -703,6 +703,9 @@ static volatile int ab_output_latency_ms = -1;
 static volatile int ab_heard_latency_ms = -1;
 static volatile int ab_monitor_latency_ms = VJ_AUDIO_BEAT_MONITOR_LATENCY_DEFAULT_MS;
 static volatile int ab_auto_dirty = 1;
+/* set by the event thread, consumed by the auto-fx apply pass so the
+   target table is only cleared by its owner */
+static volatile int ab_auto_reset_pending = 0;
 static volatile int ab_auto_video_fps_q16 = (25 << 16);
 static volatile int ab_band_low_q15 = 0;
 static volatile int ab_band_mid_q15 = 0;
@@ -3049,6 +3052,9 @@ int vj_audio_beat_copy_record_audio(vj_audio_beat_shared_t *s,
     }
 
     read_pos = s->record_write_pos - s->record_bytes_available;
+    while(read_pos < 0)
+        read_pos += s->record_ring_size;
+
     if(src_rate == dst_sample_rate &&
        src_channels == dst_channels &&
        src_frame_bytes == dst_frame_bytes)
@@ -3077,8 +3083,6 @@ int vj_audio_beat_copy_record_audio(vj_audio_beat_shared_t *s,
         ab_record_unlock(s);
         return out_frames;
     }
-    while(read_pos < 0)
-        read_pos += s->record_ring_size;
 
     for(int i = 0; i < out_frames; i++) {
         int src_i = (int)(((long long)i * (long long)src_rate) /
@@ -15727,7 +15731,8 @@ void vj_audio_beat_set_auto_amount(vj_audio_beat_shared_t *s, int amount)
 void vj_audio_beat_auto_reset(vj_audio_beat_shared_t *s)
 {
     (void)s;
-    ab_auto_clear_runtime_state(1);
+    ab_store_i(&ab_auto_reset_pending, 1);
+    ab_store_i(&ab_auto_dirty, 1);
 }
 
 void vj_audio_beat_auto_mark_dirty(vj_audio_beat_shared_t *s)
@@ -15780,6 +15785,12 @@ int vj_audio_beat_auto_apply_chain_ex(
 
     if(!s || !ctx || !get_fx_id || !get_arg || !set_arg || chain_len <= 0)
         return 0;
+
+    if(ab_load_i(&ab_auto_reset_pending))
+    {
+        ab_store_i(&ab_auto_reset_pending, 0);
+        ab_auto_clear_runtime_state(1);
+    }
 
     now = ab_now_ms();
 
@@ -15902,6 +15913,14 @@ int vj_audio_beat_auto_apply_chain_ex(
 
                 t->last_value = t->base_value;
                 ab_auto_target_forget_runtime(t);
+                need_dirty_store = 1;
+                continue;
+            }
+
+            /* the chain slot holds another entry now: entry_ptr is stale,
+               leave it alone until the map is rebuilt */
+            if(get_entry && entry_now != t->entry_ptr)
+            {
                 need_dirty_store = 1;
                 continue;
             }

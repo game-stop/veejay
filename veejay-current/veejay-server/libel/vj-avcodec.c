@@ -632,8 +632,10 @@ void		vj_avcodec_close_encoder( vj_encoder *av )
 			free(av->out_frame);
 		if(av->in_frame)
 			free(av->in_frame);
-		if(av->y4m)
+		if(av->y4m) {
+			vj_yuv_stream_stop_write( (vj_yuv*) av->y4m );
 			vj_yuv4mpeg_free( (vj_yuv*) av->y4m );
+		}
 
 #ifdef HAVE_NVJPEG
 		if(av->nvjpeg) {

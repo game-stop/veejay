@@ -45,7 +45,9 @@
 #include <libplugger/frei0r-loader.h>
 #include <veejaycore/avcommon.h>
 
-#define _VJ_MAX_PARAMS 32
+/* must not exceed SAMPLE_MAX_PARAMETERS (libsample/sampleadm.h): callers pass
+   argument arrays of that size (sample / stream effect entries) */
+#define _VJ_MAX_PARAMS 16
 
 static int read_plugin_configuration = 0;
 static int frei0r_signature_ = VEVO_PLUG_FR;
@@ -330,6 +332,9 @@ void	frei0r_plug_param_f( void *port, int num_args, int *args )
 			continue;
 		}
 
+		if( vj_seq_no + frei0r_to_vj_np( hint ) > num_args )
+			break;
+
 		int seq_no = 0;
 		vevo_property_get( param, "seqno", 0, &seq_no );
 		
@@ -377,6 +382,9 @@ int frei0r_get_params_f( void *port, int *args )
 	if( err != VEVO_NO_ERROR || q == NULL )
 		return 0;
 
+	if( np > _VJ_MAX_PARAMS )
+		np = _VJ_MAX_PARAMS;
+
 	int vj_seq_no = 0;
 	while( vj_seq_no < np ) {
 		int hint = 0;
@@ -385,6 +393,9 @@ int frei0r_get_params_f( void *port, int *args )
 			vj_seq_no++;
 			continue;
 		}
+
+		if( vj_seq_no + frei0r_to_vj_np( hint ) > np )
+			break;
 
 		int seq_no = 0;
 		vevo_property_get( param, "seqno", 0, &seq_no );
@@ -433,6 +444,9 @@ int	frei0r_get_param_count( void *port)
 	err = vevo_property_get(parent, "num_params",0,&np);
 	if( err != VEVO_NO_ERROR || np == 0 )
 		return 0;
+
+	if( np > _VJ_MAX_PARAMS )
+		np = _VJ_MAX_PARAMS;
 
 	return np;
 }

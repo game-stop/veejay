@@ -69,6 +69,7 @@ typedef struct {
 	int n_retrieved;
 	void *pool;
 	int broken; /* a message was cut off; the link is dropped at the next update */
+	char *orphan_msg; /* K/X buffer still being parsed when the link was closed */
 } vj_link;
 
 typedef struct
@@ -903,6 +904,32 @@ int _vj_server_del_client(vj_server * vje, int link_id)
 	}
 	Link[link_id]->handle = -1;
 	Link[link_id]->promote = 0;
+
+	/* K/X payloads are heap buffers: release those not handed out yet.
+	   The last one handed out may still be parsed by the caller that
+	   closes this link, so it is kept until the next queue reset. */
+	{
+		int i;
+		const int retrieved = Link[link_id]->n_retrieved;
+		for( i = retrieved; i < Link[link_id]->n_queued; i ++ ) {
+			vj_message *m = Link[link_id]->m_queue[i];
+			if( m->allocated && m->msg )
+				free( m->msg );
+			m->msg = NULL;
+			m->allocated = 0;
+		}
+		if( retrieved > 0 && retrieved <= Link[link_id]->n_queued ) {
+			vj_message *m = Link[link_id]->m_queue[retrieved - 1];
+			if( m->allocated && m->msg ) {
+				if( Link[link_id]->orphan_msg )
+					free( Link[link_id]->orphan_msg );
+				Link[link_id]->orphan_msg = m->msg;
+			}
+			m->msg = NULL;
+			m->allocated = 0;
+		}
+	}
+
 	Link[link_id]->n_queued = 0;
 	Link[link_id]->n_retrieved = 0;
 
@@ -993,6 +1020,11 @@ static void	_vj_server_empty_queue(vj_server *vje, int link_id)
     for( i = 0; i < n; i ++ ) {
         if( Link[link_id]->m_queue[i]->allocated && Link[link_id]->m_queue[i]->msg )
             free( Link[link_id]->m_queue[i]->msg );
+    }
+
+    if( Link[link_id]->orphan_msg ) {
+        free( Link[link_id]->orphan_msg );
+        Link[link_id]->orphan_msg = NULL;
     }
 
 	veejay_memset( Link[link_id]->lin_queue, 0, sizeof(vj_message) * VJ_MAX_PENDING_MSG );
@@ -1139,24 +1171,33 @@ static int vj_server_socket_consume(vj_server *vje, int sock_fd, int link_id, ch
 
 /* a stalled client may hold the render thread for at most this long between two chunks */
 #define VJ_SERVER_RECV_IDLE_MS 250
+/* a whole message must arrive within this base time plus 1 ms per
+   VJ_SERVER_RECV_MIN_RATE bytes, so a client trickling bytes cannot hold
+   the render thread indefinitely */
+#define VJ_SERVER_RECV_BASE_MS 2000
+#define VJ_SERVER_RECV_MIN_RATE 4096
 /* upper bound for the payload of a K (keyframe) or X (long string) message */
 #define VJ_SERVER_MAX_LONG_MSG (64 * 1024 * 1024)
 
 /*
  * Read exactly len bytes of a message whose first byte has arrived.  The
  * socket is read without blocking; when no data arrives within
- * VJ_SERVER_RECV_IDLE_MS the client is considered broken.
+ * VJ_SERVER_RECV_IDLE_MS, or the whole message does not arrive before its
+ * deadline, the client is considered broken.
  * Returns len, or -1 on error, disconnect or timeout.
  */
 static int vj_server_recv_exact(vj_server *vje, int sock_fd, int link_id, char *buffer, int len)
 {
     int got = 0;
+    long long deadline;
 
     if( len <= 0 )
         return -1;
 
     if( vje->use_mcast )
         return vj_server_socket_consume( vje, sock_fd, link_id, buffer, len, 0 );
+
+    deadline = vj_server_now_ms() + VJ_SERVER_RECV_BASE_MS + (long long) len / VJ_SERVER_RECV_MIN_RATE;
 
     while( got < len ) {
         ssize_t n = recv( sock_fd, buffer + got, (size_t)(len - got), MSG_DONTWAIT );
@@ -1175,13 +1216,21 @@ static int vj_server_recv_exact(vj_server *vje, int sock_fd, int link_id, char *
             return -1;
         }
 
+        long long left = deadline - vj_server_now_ms();
+        if( left <= 0 ) {
+            veejay_msg(VEEJAY_MSG_ERROR,
+                       "VIMS message from link %d too slow (%d of %d bytes)",
+                       link_id, got, len );
+            return -1;
+        }
+
         struct pollfd pfd;
         pfd.fd = sock_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
         int r;
         do {
-            r = poll( &pfd, 1, VJ_SERVER_RECV_IDLE_MS );
+            r = poll( &pfd, 1, left < VJ_SERVER_RECV_IDLE_MS ? (int) left : VJ_SERVER_RECV_IDLE_MS );
         } while( r < 0 && errno == EINTR );
 
         if( r == 0 ) {
@@ -1227,7 +1276,7 @@ static int vj_server_update_get_msg_kf(vj_server *vje, int sock_fd, int link_id,
     if( buf_size <= 0 )
         return -1;
 
-    char *buf = (char*) vj_calloc( sizeof(char) * (size_t) buf_size );
+    char *buf = (char*) vj_calloc( sizeof(char) * ((size_t) buf_size + 1u) );
     if(!buf) {
         veejay_msg(VEEJAY_MSG_ERROR, "Out of memory error");
         return -1;
@@ -1452,6 +1501,8 @@ void vj_server_shutdown(vj_server *vje)
 			if( Link[i]->m_queue[j]->allocated && Link[i]->m_queue[j]->msg )
 				free( Link[i]->m_queue[j]->msg );
 		}
+		if( Link[i]->orphan_msg )
+			free( Link[i]->orphan_msg );
 
 		if( Link[i]->in_use) 
 			close(Link[i]->handle);

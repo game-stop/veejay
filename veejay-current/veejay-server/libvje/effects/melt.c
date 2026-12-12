@@ -220,6 +220,8 @@ void melt_apply(void *ptr, VJFrame *A, int *args)
     const int32_t energy_base = (speed_q8 * intensity) >> 8;
     const int32_t w_minus1 = (int32_t)width - 1;
     const int32_t h_minus1 = (int32_t)height - 1;
+    const int32_t vx_max = (int32_t)(width << FP_SHIFT);
+    const int32_t vy_max = (int32_t)(height << FP_SHIFT);
 
     {
         const int first_frame = t->first_frame;
@@ -268,8 +270,11 @@ void melt_apply(void *ptr, VJFrame *A, int *args)
                 vy_i += (int32_t)(((int64_t)sin_lut_q14[a_idx & LUT_MASK] * (int64_t)ce_factor) >> TRIG_SHIFT);
                 vy_i += gravity;
 
-                vx[i] = (vx_i * damping) >> 10;
-                vy[i] = (vy_i * damping) >> 10;
+                vx_i = vx_i < -vx_max ? -vx_max : (vx_i > vx_max ? vx_max : vx_i);
+                vy_i = vy_i < -vy_max ? -vy_max : (vy_i > vy_max ? vy_max : vy_i);
+
+                vx[i] = (int32_t)(((int64_t)vx_i * (int64_t)damping) >> 10);
+                vy[i] = (int32_t)(((int64_t)vy_i * (int64_t)damping) >> 10);
             }
         }
 
