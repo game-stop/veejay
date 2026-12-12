@@ -9,7 +9,7 @@ Homepage: http://www.veejayhq.net
 Package: veejay-puredata
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}, puredata
-Recommends: veejay (>= 1.6.0)
+Recommends: veejay (>= 1.6.2)
 Replaces: veejay-sayvims
 Breaks: veejay-sayvims
 Provides: veejay-sayvims

@@ -1,7 +1,7 @@
 # Contributor: Niels Elburg <nwelburg@gmail.com>
 pkgname=veejay-core
 pkgrel=1
-pkgver=1.6.0
+pkgver=1.6.2
 _veejay_arch_target=generic
 _source_name=veejaycore
 pkgdesc="Core runtime library shared by the Veejay video tools"

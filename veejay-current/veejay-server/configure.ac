@@ -1,6 +1,6 @@
 dnl Process this file with autoconf to produce a configure script.
 dnl AC_INIT
-AC_INIT([veejay],[1.6.0],[http://www.veejayhq.net])
+AC_INIT([veejay],[1.6.2],[http://www.veejayhq.net])
 AC_PREREQ([2.69])
 
 USER_CFLAGS="$CFLAGS"
@@ -1584,16 +1584,16 @@ if test x$have_unwind = xtrue ; then
 fi
 
 have_veejaycore=false
-PKG_CHECK_MODULES( VEEJAYCORE, [veejaycore >= 1.6.0 ],
+PKG_CHECK_MODULES( VEEJAYCORE, [veejaycore >= 1.6.2 ],
                   [ AC_SUBST(VEEJAYCORE_CFLAGS)
                     AC_SUBST(VEEJAYCORE_LIBS)
                     have_veejaycore=true
-                    AC_DEFINE(HAVE_VEEJAYCORE,1,[Veejay 1.6.0 installed])
+                    AC_DEFINE(HAVE_VEEJAYCORE,1,[Veejay 1.6.2 installed])
                     ],
                     [have_veejaycore=false])
 
 if test x$have_veejaycore != xtrue ; then
-    AC_MSG_ERROR([Cannot find libveejaycore 1.6.0 or later])
+    AC_MSG_ERROR([Cannot find libveejaycore 1.6.2 or later])
 fi
 
 dnl **********************************************************************

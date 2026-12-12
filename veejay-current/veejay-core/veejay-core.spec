@@ -1,5 +1,5 @@
 Name:           veejay-core
-Version:        1.6.0
+Version:        1.6.2
 Release:        1%{?dist}
 Summary:        Core runtime library shared by the Veejay video tools
 
@@ -62,5 +62,8 @@ find %{buildroot} \( -name '*.la' -o -name '*.a' \) -delete
 %{_libdir}/pkgconfig/veejaycore.pc
 
 %changelog
+* Sat Dec 12 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.2-1
+- New upstream release 1.6.2
+
 * Mon Aug 31 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.0-1
 - Initial RPM packaging

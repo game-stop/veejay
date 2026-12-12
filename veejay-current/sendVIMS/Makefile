@@ -2,7 +2,7 @@ all: pd_linux
 
 include Makefile.defs
 
-VERSION = 1.6.0
+VERSION = 1.6.2
 
 PACKAGE ?= veejay-puredata
 DEB_SOURCE_PACKAGE ?= veejay-puredata

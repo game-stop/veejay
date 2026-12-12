@@ -1,6 +1,6 @@
 dnl Process this file with autoconf to produce a configure script.
 dnl AC_INIT
-AC_INIT([veejay-eidolon],[1.6.0],[])
+AC_INIT([veejay-eidolon],[1.6.2],[])
 AC_PREREQ([2.69])
 AC_CONFIG_SRCDIR([src/eidolon_life.c])
 
@@ -169,7 +169,7 @@ if test "$ac_cv_lib_dl_dlopen" = "yes"; then
  have_dl_dlopen=true
 fi
 
-PKG_CHECK_MODULES( VEEJAYCORE, [veejaycore >= 1.6.0],
+PKG_CHECK_MODULES( VEEJAYCORE, [veejaycore >= 1.6.2],
 		[	
 		AC_SUBST(VEEJAYCORE_CFLAGS)
 		AC_SUBST(VEEJAYCORE_LIBS)

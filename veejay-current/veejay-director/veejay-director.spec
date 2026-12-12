@@ -1,5 +1,5 @@
 Name:           veejay-director
-Version:        1.6.0
+Version:        1.6.2
 Release:        1%{?dist}
 Summary:        Graphical remote-control and mesh director for Veejay
 
@@ -16,7 +16,7 @@ BuildRequires:  autoconf
 BuildRequires:  automake
 BuildRequires:  libtool
 BuildRequires:  pkgconfig
-BuildRequires:  veejay-core-devel >= 1.6.0
+BuildRequires:  veejay-core-devel >= 1.6.2
 BuildRequires:  gtk3-devel
 BuildRequires:  libX11-devel
 BuildRequires:  pkgconfig(libavcodec)
@@ -26,8 +26,8 @@ BuildRequires:  pkgconfig(libswscale)
 BuildRequires:  pkgconfig(libswresample)
 BuildRequires:  SDL2-devel
 
-Requires:       veejay-core%{?_isa} >= 1.6.0
-Recommends:     veejay >= 1.6.0
+Requires:       veejay-core%{?_isa} >= 1.6.2
+Recommends:     veejay >= 1.6.2
 
 %description
 veejay-director is a GTK+3 client used to steer one or more running
@@ -67,5 +67,8 @@ find %{buildroot} -name '*.la' -delete
 %{_datadir}/applications/org.veejay.Director.desktop
 
 %changelog
+* Sat Dec 12 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.2-1
+- New upstream release 1.6.2
+
 * Mon Aug 31 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.0-1
 - Initial RPM packaging

@@ -1,7 +1,7 @@
 # Contributor: Niels Elburg <nwelburg@gmail.com>
 pkgname=veejay-puredata
 pkgrel=1
-pkgver=1.6.0
+pkgver=1.6.2
 pkgdesc="Pure Data external for controlling Veejay via VIMS"
 arch=('x86_64' 'armv7h' 'aarch64' 'powerpc' 'powerpc64' 'powerpc64le')
 url="http://www.veejayhq.net"

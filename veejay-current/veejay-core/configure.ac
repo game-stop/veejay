@@ -1,6 +1,6 @@
 dnl Process this file with autoconf to produce a configure script.
 dnl AC_INIT
-AC_INIT([veejaycore],[1.6.0],[http://www.veejayhq.net])
+AC_INIT([veejaycore],[1.6.2],[http://www.veejayhq.net])
 AC_PREREQ([2.69])
 
 USER_CFLAGS="$CFLAGS"

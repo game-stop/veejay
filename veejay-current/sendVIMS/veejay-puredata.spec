@@ -1,5 +1,5 @@
 Name:           veejay-puredata
-Version:        1.6.0
+Version:        1.6.2
 Release:        1%{?dist}
 Summary:        Pure Data external for controlling Veejay via VIMS
 
@@ -14,7 +14,7 @@ BuildRequires:  perl
 BuildRequires:  puredata-devel
 
 Requires:       puredata
-Recommends:     veejay >= 1.6.0
+Recommends:     veejay >= 1.6.2
 Provides:       veejay-sayvims = %{version}-%{release}
 Obsoletes:      veejay-sayvims < %{version}-%{release}
 
@@ -41,5 +41,8 @@ that trigger Veejay events.
 %{_datadir}/pd/doc/5.reference/help-sendVIMS.pd
 
 %changelog
+* Sat Dec 12 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.2-1
+- New upstream release 1.6.2
+
 * Mon Aug 31 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.0-1
 - Initial RPM packaging as veejay-puredata

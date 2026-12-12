@@ -1,7 +1,7 @@
 # Contributor: Niels Elburg <nwelburg@gmail.com>
 pkgname=veejay-director
 pkgrel=1
-pkgver=1.6.0
+pkgver=1.6.2
 _veejay_arch_target=generic
 _source_name=reloaded
 pkgdesc="Graphical remote-control and mesh director for Veejay"

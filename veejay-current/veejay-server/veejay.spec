@@ -1,5 +1,5 @@
 Name:           veejay
-Version:        1.6.0
+Version:        1.6.2
 Release:        1%{?dist}
 Summary:        Visual instrument and realtime video sampler
 
@@ -16,7 +16,7 @@ BuildRequires:  autoconf
 BuildRequires:  automake
 BuildRequires:  libtool
 BuildRequires:  pkgconfig
-BuildRequires:  veejay-core-devel >= 1.6.0
+BuildRequires:  veejay-core-devel >= 1.6.2
 BuildRequires:  glib2-devel
 BuildRequires:  pkgconfig(libavcodec)
 BuildRequires:  pkgconfig(libavformat)
@@ -38,7 +38,7 @@ BuildRequires:  libdv-devel
 BuildRequires:  liblo-devel
 BuildRequires:  jack-audio-connection-kit-devel
 
-Requires:       veejay-core%{?_isa} >= 1.6.0
+Requires:       veejay-core%{?_isa} >= 1.6.2
 
 # CUDA is supplied by NVIDIA rather than Fedora. Explicit -nvjpeg release
 # builds link against these libraries, but they cannot be resolved from the
@@ -65,7 +65,7 @@ and opt-in via --with-ndi=DIR at build time.
 %package devel
 Summary:        Development files for veejay
 Requires:       %{name}%{?_isa} = %{version}-%{release}
-Requires:       veejay-core-devel%{?_isa} >= 1.6.0
+Requires:       veejay-core-devel%{?_isa} >= 1.6.2
 
 %description devel
 Link-time library and pkg-config metadata for utilities built against
@@ -100,6 +100,9 @@ install -D -m 0644 config.h "%{_topdir}/VEEJAY-CONFIG/config.h"
 %{_libdir}/pkgconfig/veejay.pc
 
 %changelog
+* Sat Dec 12 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.2-1
+- New upstream release 1.6.2
+
 * Mon Aug 31 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.0-1
 - Refresh spec for the FFmpeg 6, GTK-free, SDL2-based build and the
   new veejay-core split

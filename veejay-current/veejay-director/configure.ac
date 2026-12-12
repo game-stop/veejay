@@ -1,6 +1,6 @@
 dnl Process this file with autoconf to produce a configure script.
 dnl AC_INIT
-AC_INIT([reloaded],[1.6.0],[nwelburg@gmail.com])
+AC_INIT([reloaded],[1.6.2],[nwelburg@gmail.com])
 AC_PREREQ([2.71])
 
 dnl Keep release optimization explicit so build options alone control debug flags.
@@ -247,7 +247,7 @@ AC_SUBST([NDI_LIBS])
 
 dnl Check for Veejay Core
 have_veejaycore=false
-PKG_CHECK_MODULES( VEEJAYCORE, [veejaycore >= 1.6.0 ],
+PKG_CHECK_MODULES( VEEJAYCORE, [veejaycore >= 1.6.2 ],
 	[	
 		AC_SUBST(VEEJAYCORE_CFLAGS)
 		AC_SUBST(VEEJAYCORE_LIBS)

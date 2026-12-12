@@ -1,5 +1,5 @@
 Name:           veejay-utils
-Version:        1.6.0
+Version:        1.6.2
 Release:        1%{?dist}
 Summary:        Additional command line utilities for veejay
 
@@ -15,16 +15,16 @@ BuildRequires:  autoconf
 BuildRequires:  automake
 BuildRequires:  libtool
 BuildRequires:  pkgconfig
-BuildRequires:  veejay-core-devel >= 1.6.0
-BuildRequires:  veejay-devel >= 1.6.0
+BuildRequires:  veejay-core-devel >= 1.6.2
+BuildRequires:  veejay-devel >= 1.6.2
 BuildRequires:  pkgconfig(libavcodec)
 BuildRequires:  pkgconfig(libavformat)
 BuildRequires:  pkgconfig(libavutil)
 BuildRequires:  pkgconfig(libswscale)
 BuildRequires:  pkgconfig(libswresample)
 
-Requires:       veejay-core%{?_isa} >= 1.6.0
-Requires:       veejay%{?_isa} >= 1.6.0
+Requires:       veejay-core%{?_isa} >= 1.6.2
+Requires:       veejay%{?_isa} >= 1.6.2
 Provides:       sayVIMS = %{version}-%{release}
 
 %description
@@ -51,5 +51,8 @@ find %{buildroot} -name '*.la' -delete
 %{_mandir}/man1/sayVIMS.1*
 
 %changelog
+* Sat Dec 12 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.2-1
+- New upstream release 1.6.2
+
 * Mon Aug 31 2026 Niels Elburg <nwelburg@gmail.com> - 1.6.0-1
 - Initial RPM packaging

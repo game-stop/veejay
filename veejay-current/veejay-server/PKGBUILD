@@ -2,7 +2,7 @@
 # Modified for ArchLinux by Niels <nwelburg@gmail.com>
 pkgname=veejay
 pkgrel=1
-pkgver=1.6.0
+pkgver=1.6.2
 _veejay_arch_target=generic
 _veejay_nvjpeg=no
 _source_name=veejay

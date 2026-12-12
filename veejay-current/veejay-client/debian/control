@@ -3,7 +3,7 @@ Section: video
 Priority: optional
 Maintainer: Niels Elburg <nwelburg@gmail.com>
 Build-Depends: debhelper-compat (= 13), pkg-config, autoconf, automake, libtool,
- veejay-core (>= 1.6.0), libgtk-3-dev, libx11-dev, libavutil-dev,
+ veejay-core (>= 1.6.2), libgtk-3-dev, libx11-dev, libavutil-dev,
  libsdl2-dev, libasound2-dev
 Standards-Version: 4.6.2
 Homepage: http://www.veejayhq.net
@@ -11,8 +11,8 @@ Vcs-Git: git://github.com/game-stop/veejay.git
 
 Package: veejay-client
 Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}, veejay-core (>= 1.6.0)
-Recommends: veejay (>= 1.6.0)
+Depends: ${shlibs:Depends}, ${misc:Depends}, veejay-core (>= 1.6.2)
+Recommends: veejay (>= 1.6.2)
 Description:  Reloaded, a graphical interface for veejay.
  This program requires a running veejay.
  Features:
