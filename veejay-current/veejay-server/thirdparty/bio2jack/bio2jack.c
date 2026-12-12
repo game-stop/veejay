@@ -1508,6 +1508,9 @@ static int JACK_callback(jack_nframes_t nframes, void *arg)
 
   atomic_add_fetch_ulong(&drv->rt_seq, 1);
 
+  /* hardware clock: counts every cycle from activation on */
+  atomic_add_fetch_ulong(&drv->last_hw_frame_count, (unsigned long)nframes);
+
   if (!atomic_load_int(&drv->rt_enabled))
   {
     JACK_callback_silence(drv, nframes);
@@ -1516,7 +1519,6 @@ static int JACK_callback(jack_nframes_t nframes, void *arg)
   {
     atomic_store_int(&drv->cb_active, TRUE);
 
-    atomic_add_fetch_ulong(&drv->last_hw_frame_count, (unsigned long)nframes);
     JACK_update_played_position(drv);
 
     JACK_callback_capture(drv, nframes);
