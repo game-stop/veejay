@@ -24,6 +24,10 @@
 #define FXT_BAR_HEIGHT   26
 #define FXT_BAR_MARGIN    7
 #define FXT_HANDLE_GRAB   6
+/* status that left the engine before a change arrived still carries the old
+ * value; a control keeps what the user set for this long */
+#define FXT_HOLD_USEC     500000
+#define FXT_PROPS         16
 
 /* colours shared with the animation curve playheads */
 #define FXT_FX_R 0.000
@@ -70,6 +74,7 @@ struct _GvrFxTransport {
     GvrFxTransportState st;
     gboolean valid;
     gboolean updating;
+    gint64 hold_until[FXT_PROPS];
 
     gint drag;
     gint drag_frame;
@@ -111,6 +116,8 @@ static void fxt_emit(GvrFxTransport *fxt, gint prop, gint value)
 {
     if(fxt->updating || !fxt->valid)
         return;
+    if(prop >= 0 && prop < FXT_PROPS)
+        fxt->hold_until[prop] = g_get_monotonic_time() + FXT_HOLD_USEC;
     g_signal_emit(fxt, fxt_signals[SIGNAL_PROPERTY_CHANGED], 0, prop, value);
 }
 
@@ -342,7 +349,9 @@ static void fxt_direction_clicked(GtkButton *button, gpointer data)
 {
     GvrFxTransport *fxt = GVR_FX_TRANSPORT(data);
     (void) button;
-    fxt_emit(fxt, GVR_FX_TRANSPORT_PROP_DIRECTION, fxt->st.direction < 0 ? 1 : -1);
+    fxt->st.direction = (fxt->st.direction < 0 ? 1 : -1);
+    fxt_emit(fxt, GVR_FX_TRANSPORT_PROP_DIRECTION, fxt->st.direction);
+    gtk_button_set_label(GTK_BUTTON(fxt->dir_button), fxt->st.direction < 0 ? "\342\227\200" : "\342\226\266");
 }
 
 static void fxt_reset_clicked(GtkButton *button, gpointer data)
@@ -381,16 +390,40 @@ static GtkWidget *fxt_spin_group(GvrFxTransport *fxt, const char *label, const c
     return box;
 }
 
-static void fxt_sync_spin(GtkWidget *spin, gint value)
+static gboolean fxt_held(const GvrFxTransport *fxt, gint prop)
 {
-    if(gtk_widget_has_focus(spin))
+    return prop >= 0 && prop < FXT_PROPS && g_get_monotonic_time() < fxt->hold_until[prop];
+}
+
+/* typed text not yet committed with Enter or by leaving the field */
+static gboolean fxt_spin_editing(GtkWidget *spin)
+{
+    const gchar *text;
+    gchar *end = NULL;
+    gint64 typed;
+
+    if(!gtk_widget_has_focus(spin))
+        return FALSE;
+    text = gtk_entry_get_text(GTK_ENTRY(spin));
+    typed = g_ascii_strtoll(text, &end, 10);
+    return end == text || *end != '\0' ||
+           typed != gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spin));
+}
+
+static void fxt_sync_spin(GvrFxTransport *fxt, GtkWidget *spin, gint value)
+{
+    const gint prop = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(spin), "fxt-prop"));
+
+    if(fxt_held(fxt, prop) || fxt_spin_editing(spin))
         return;
     if(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spin)) != value)
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), (gdouble) value);
 }
 
-static void fxt_sync_combo(GtkWidget *combo, gint value)
+static void fxt_sync_combo(GvrFxTransport *fxt, GtkWidget *combo, gint prop, gint value)
 {
+    if(fxt_held(fxt, prop))
+        return;
     if(gtk_combo_box_get_active(GTK_COMBO_BOX(combo)) != value)
         gtk_combo_box_set_active(GTK_COMBO_BOX(combo), value);
 }
@@ -417,37 +450,42 @@ static void fxt_sync_visibility(GvrFxTransport *fxt)
 void gvr_fx_transport_set_state(GtkWidget *widget, const GvrFxTransportState *state)
 {
     GvrFxTransport *fxt;
-    gint loop_in, loop_out;
+    GvrFxTransportState old;
 
     g_return_if_fail(GVR_IS_FX_TRANSPORT(widget));
     fxt = GVR_FX_TRANSPORT(widget);
 
-    loop_in = fxt->st.loop_in;
-    loop_out = fxt->st.loop_out;
-
+    old = fxt->st;
     fxt->st = *state;
+
+    /* a value the user just set outlives status that predates it */
+    if(fxt_held(fxt, GVR_FX_TRANSPORT_PROP_MODE))
+        fxt->st.mode = old.mode;
+    if(fxt_held(fxt, GVR_FX_TRANSPORT_PROP_DIRECTION))
+        fxt->st.direction = old.direction;
     if(fxt->st.range_end < fxt->st.range_start)
         fxt->st.range_end = fxt->st.range_start;
 
     /* a loop edge being dragged keeps its local value */
     if(fxt->drag == FXT_DRAG_LOOP_IN || fxt->drag == FXT_DRAG_LOOP_OUT) {
-        fxt->st.loop_in = loop_in;
-        fxt->st.loop_out = loop_out;
+        fxt->st.loop_in = old.loop_in;
+        fxt->st.loop_out = old.loop_out;
     }
 
     fxt->valid = TRUE;
     fxt->updating = TRUE;
 
-    fxt_sync_combo(fxt->mode_combo, CLAMP(state->mode, 0, GVR_FX_TRANSPORT_MODES - 1));
-    fxt_sync_combo(fxt->loop_combo, CLAMP(state->looptype, 0, 2));
-    gtk_button_set_label(GTK_BUTTON(fxt->dir_button), state->direction < 0 ? "\342\227\200" : "\342\226\266");
-    fxt_sync_spin(fxt->speed_spin, state->speed);
-    fxt_sync_spin(fxt->repeat_spin, state->repeat);
-    fxt_sync_spin(fxt->step_spin, state->step);
-    fxt_sync_spin(fxt->nudge_spin, state->nudge);
-    fxt_sync_spin(fxt->stiffness_spin, state->stiffness);
-    fxt_sync_spin(fxt->damping_spin, state->damping);
-    fxt_sync_spin(fxt->lag_spin, state->lag);
+    fxt_sync_combo(fxt, fxt->mode_combo, GVR_FX_TRANSPORT_PROP_MODE,
+                   CLAMP(state->mode, 0, GVR_FX_TRANSPORT_MODES - 1));
+    fxt_sync_combo(fxt, fxt->loop_combo, GVR_FX_TRANSPORT_PROP_LOOPTYPE, CLAMP(state->looptype, 0, 2));
+    gtk_button_set_label(GTK_BUTTON(fxt->dir_button), fxt->st.direction < 0 ? "\342\227\200" : "\342\226\266");
+    fxt_sync_spin(fxt, fxt->speed_spin, state->speed);
+    fxt_sync_spin(fxt, fxt->repeat_spin, state->repeat);
+    fxt_sync_spin(fxt, fxt->step_spin, state->step);
+    fxt_sync_spin(fxt, fxt->nudge_spin, state->nudge);
+    fxt_sync_spin(fxt, fxt->stiffness_spin, state->stiffness);
+    fxt_sync_spin(fxt, fxt->damping_spin, state->damping);
+    fxt_sync_spin(fxt, fxt->lag_spin, state->lag);
     fxt_sync_visibility(fxt);
 
     fxt->updating = FALSE;
