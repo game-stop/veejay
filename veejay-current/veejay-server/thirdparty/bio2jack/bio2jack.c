@@ -93,6 +93,35 @@
 #define JACK_RECONNECT_MAX_DELAY_NS     8000000000L
 #define JACK_RECONNECT_MAX_ATTEMPTS     6
 #define JACK_MAX_RETIRED_RINGBUFFERS     32
+
+/*
+ * Threading model
+ *
+ *  - JACK process thread (JACK_callback): lock free. Never locks, allocates,
+ *    frees or logs. Loads each ringbuffer pointer once per cycle, and only
+ *    touches rings / ports while rt_enabled is set. rt_seq is odd while the
+ *    callback is running, so retired ringbuffers can be freed once the cycle
+ *    that may still reference them has finished.
+ *
+ *  - JACK notification thread (JACK_bufsize, JACK_srate, JACK_xrun_callback,
+ *    JACK_shutdown): only stores flags / values. Ring resizes, resampler
+ *    rebuilds and the close of a dead client are deferred to a client thread.
+ *
+ *  - Client threads (JACK_Write, JACK_Read, open/close/flush/reset): the
+ *    lifetime of client, resamplers, resample buffers and ringbuffers is
+ *    serialised on drv->mutex. Write/Read only block on it when no lifecycle
+ *    operation (open/close/reconnect) is in progress.
+ *
+ *  - Observers (byte counts, positions, latency, clock): hold handle_mutex
+ *    briefly while dereferencing client / ringbuffer pointers. Pointers are
+ *    only swapped or detached while handle_mutex is held.
+ */
+typedef struct jack_retired_ringbuffer_s
+{
+  jack_ringbuffer_t *rb;
+  unsigned long rt_seq;
+} jack_retired_ringbuffer_t;
+
 typedef struct jack_driver_s
 {
   int allocated;
@@ -100,6 +129,18 @@ typedef struct jack_driver_s
   int clientCtr;
   int in_use;
   int cb_active;
+
+  volatile int rt_enabled;
+  volatile unsigned long rt_seq;
+  volatile int lifecycle_busy;
+  volatile int shutdown_pending;
+
+  volatile int resize_pending;
+  volatile int srate_pending;
+  volatile long pending_jack_sample_rate;
+
+  volatile unsigned int play_flush_req;
+  volatile unsigned int play_flush_ack;
 
   volatile int input_passthrough;
 
@@ -143,15 +184,16 @@ typedef struct jack_driver_s
   jack_ringbuffer_t *volatile pRecPtr;
   size_t volatile pRecPtr_size;
 
-  jack_ringbuffer_t *retired_ringbuffers[JACK_MAX_RETIRED_RINGBUFFERS];
+  jack_retired_ringbuffer_t retired_ringbuffers[JACK_MAX_RETIRED_RINGBUFFERS];
   unsigned int retired_ringbuffer_count;
+  int retired_full_warned;
 
   volatile unsigned long client_bytes;
   volatile unsigned long written_client_bytes;
   volatile unsigned long played_client_bytes;
   volatile long position_byte_offset;
 
-  long jack_buffer_size;
+  volatile long jack_buffer_size;
   volatile jack_nframes_t last_callback_frame;
 
   struct timespec previousTime;
@@ -171,6 +213,7 @@ typedef struct jack_driver_s
 
   float leftover_frames;
   pthread_mutex_t mutex;
+  pthread_mutex_t handle_mutex;
 
   struct SwrContext *swr_ctx;
   struct SwrContext *swr_in_ctx;
@@ -184,6 +227,8 @@ typedef struct jack_driver_s
 } jack_driver_t;
 
 static char *client_name = NULL;
+/* client_name may be replaced while a reconnect builds a client name */
+static pthread_mutex_t client_name_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static int init_done = 0;
 
@@ -215,6 +260,8 @@ static unsigned long JACK_RescaleJackFramesToClientFramesFloor(jack_driver_t *dr
 static unsigned long JACK_RescaleJackFramesToClientFramesRound(jack_driver_t *drv, unsigned long jack_frames);
 static long JACK_get_required_free_frames(jack_driver_t *drv, int client_frames);
 static void JACK_CleanupDriver(jack_driver_t *drv);
+static int JACK_BuildOutputResampler(jack_driver_t *drv);
+static int JACK_BuildInputResampler(jack_driver_t *drv);
 
 static int JACK_PortIsOwnClient(jack_driver_t *drv, const char *port_name)
 {
@@ -414,18 +461,71 @@ JACK_CalcRingbufferBytes(jack_driver_t *drv,
   return (size_t)required_frames * jack_frame_bytes;
 }
 
+/* RT side: load a ringbuffer pointer once, ordered after the rt_seq update */
+static inline jack_ringbuffer_t *JACK_LoadRing(jack_ringbuffer_t *volatile *p)
+{
+  return (jack_ringbuffer_t *)__atomic_load_n(p, __ATOMIC_SEQ_CST);
+}
+
+/*
+ * Retired ringbuffers may still be referenced by a process cycle that loaded
+ * the pointer before it was swapped. Each entry records rt_seq at retire time;
+ * rt_seq is odd while the process callback runs. Once rt_seq has moved on,
+ * that cycle has finished and the buffer can be freed.
+ * Called with drv->mutex held.
+ */
+static void JACK_ReclaimRetiredRingbuffers(jack_driver_t *drv, int force)
+{
+  unsigned int i, n = 0;
+  const unsigned long seq = atomic_load_ulong(&drv->rt_seq);
+
+  for (i = 0; i < drv->retired_ringbuffer_count; i++)
+  {
+    jack_retired_ringbuffer_t *r = &drv->retired_ringbuffers[i];
+
+    if (force || r->rt_seq != seq)
+    {
+      jack_ringbuffer_free(r->rb);
+      r->rb = NULL;
+      continue;
+    }
+
+    drv->retired_ringbuffers[n++] = *r;
+  }
+
+  for (i = n; i < drv->retired_ringbuffer_count; i++)
+    drv->retired_ringbuffers[i].rb = NULL;
+
+  drv->retired_ringbuffer_count = n;
+}
+
+/* Called with drv->mutex held, after rb was swapped out of the driver */
 static void JACK_RetireRingbuffer(jack_driver_t *drv, jack_ringbuffer_t *rb)
 {
   if (!drv || !rb)
     return;
 
-  if (drv->retired_ringbuffer_count < JACK_MAX_RETIRED_RINGBUFFERS)
+  /* order the preceding pointer swap before reading rt_seq */
+  atomic_synchronize();
+
+  const unsigned long seq = atomic_load_ulong(&drv->rt_seq);
+
+  if (!drv->client || (seq & 1UL) == 0)
   {
-    drv->retired_ringbuffers[drv->retired_ringbuffer_count++] = rb;
+    /* no process cycle in flight: nobody can hold the old pointer */
+    jack_ringbuffer_free(rb);
     return;
   }
+
+  JACK_ReclaimRetiredRingbuffers(drv, 0);
+
+  /* JACK_ResizeSingleRingbuffer guarantees a free slot */
+  drv->retired_ringbuffers[drv->retired_ringbuffer_count].rb = rb;
+  drv->retired_ringbuffers[drv->retired_ringbuffer_count].rt_seq = seq;
+  drv->retired_ringbuffer_count++;
 }
 
+/* Called with drv->mutex held, from a non-RT client thread */
 static void
 JACK_ResizeSingleRingbuffer(jack_driver_t *drv,
                             jack_ringbuffer_t *volatile *target,
@@ -442,14 +542,34 @@ JACK_ResizeSingleRingbuffer(jack_driver_t *drv,
   if (current && *target_size >= new_size_bytes)
     return;
 
+  if (current)
+  {
+    JACK_ReclaimRetiredRingbuffers(drv, 0);
+
+    if (drv->retired_ringbuffer_count >= JACK_MAX_RETIRED_RINGBUFFERS)
+    {
+      /* keep using the current ring rather than leaking the old one */
+      if (!drv->retired_full_warned)
+      {
+        drv->retired_full_warned = TRUE;
+        WARN("Jack %s ringbuffer resize postponed: %u retired ringbuffers still in use by the process thread",
+             label, drv->retired_ringbuffer_count);
+      }
+      atomic_store_int(&drv->resize_pending, TRUE);
+      return;
+    }
+  }
+
   jack_ringbuffer_t *rb = jack_ringbuffer_create(new_size_bytes);
   if (!rb)
     return;
 
   jack_ringbuffer_mlock(rb);
 
+  pthread_mutex_lock(&drv->handle_mutex);
   jack_ringbuffer_t *old = (jack_ringbuffer_t *)atomic_exchange_ptr((uintptr_t *)target, (uintptr_t)rb);
   *target_size = new_size_bytes;
+  pthread_mutex_unlock(&drv->handle_mutex);
 
   if (old)
     JACK_RetireRingbuffer(drv, old);
@@ -598,8 +718,10 @@ static void JACK_RecordOpenFailure(jack_driver_t *drv, int retval)
   if (!drv)
     return;
 
+  pthread_mutex_lock(&drv->handle_mutex);
   drv->client = NULL;
-  drv->jackd_died = TRUE;
+  pthread_mutex_unlock(&drv->handle_mutex);
+  atomic_store_int(&drv->jackd_died, TRUE);
 
   drv->reconnect_attempts++;
 
@@ -636,21 +758,122 @@ static inline jack_driver_t *JACK_GetDriverRaw(int deviceID)
   return &outDev[deviceID];
 }
 
-static inline jack_driver_t *JACK_GetDriverReconnect(int deviceID)
+/*
+ * Lock drv->mutex for an I/O path (JACK_Write, JACK_Read, buffer resets).
+ * Waits behind another I/O path, but gives up when an open/close/reconnect
+ * holds the lock, so the caller treats it as back-pressure / no data.
+ */
+static int JACK_LockIO(jack_driver_t *drv)
 {
-  jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
+  if (pthread_mutex_trylock(&drv->mutex) == 0)
+    return 1;
 
-  if (!drv)
-    return NULL;
+  if (atomic_load_int(&drv->lifecycle_busy))
+    return 0;
 
-  if (drv->allocated && drv->jackd_died && drv->client == 0)
+  pthread_mutex_lock(&drv->mutex);
+  return 1;
+}
+
+/*
+ * Close the JACK client and release everything the process thread could use.
+ * Called with drv->mutex held, never from a JACK callback. Port names are
+ * kept so a reconnect can reuse them.
+ */
+static void JACK_TeardownLocked(jack_driver_t *drv)
+{
+  jack_client_t *client;
+
+  atomic_store_int(&drv->rt_enabled, FALSE);
+
+  pthread_mutex_lock(&drv->handle_mutex);
+  client = drv->client;
+  __atomic_store_n(&drv->client, NULL, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&drv->handle_mutex);
+
+  if (client)
   {
-    int retval = JACK_OpenDevice(drv);
-    if (retval == ERR_SUCCESS)
-      veejay_msg(VEEJAY_MSG_INFO, "[AUDIO] Reconnected to JACK");
+    /* after this returns the process callback no longer runs */
+    int errorCode = jack_client_close(client);
+    if (errorCode)
+      ERR("jack_client_close() failed returning an error code of %d", errorCode);
   }
 
-  return drv;
+  JACK_CleanupDriver(drv);
+}
+
+/*
+ * Apply what JACK's notification thread requested (sample rate change,
+ * buffer size change) and free retired ringbuffers. Called with drv->mutex
+ * held from a client thread.
+ */
+static void JACK_ApplyPendingLocked(jack_driver_t *drv)
+{
+  int resize = atomic_exchange_int(&drv->resize_pending, FALSE);
+
+  if (atomic_exchange_int(&drv->srate_pending, FALSE))
+  {
+    const long rate = atomic_load_long(&drv->pending_jack_sample_rate);
+
+    if (rate > 0 && rate != drv->jack_sample_rate)
+    {
+      veejay_msg(VEEJAY_MSG_WARNING,
+                 "[AUDIO] Jack sample rate changed from %ld to %ld Hz, rebuilding resamplers",
+                 drv->jack_sample_rate, rate);
+
+      drv->jack_sample_rate = rate;
+      JACK_RecalculateRatios(drv);
+
+      if (drv->num_output_channels > 0 && JACK_BuildOutputResampler(drv) != 0)
+        ERR("Failed to rebuild output resampler for %ld Hz", rate);
+
+      if (drv->num_input_channels > 0 && JACK_BuildInputResampler(drv) != 0)
+        ERR("Failed to rebuild input resampler for %ld Hz", rate);
+
+      resize = TRUE;
+    }
+  }
+
+  if (resize)
+    JACK_ResizeRingBuffers(drv, drv->SPVF);
+
+  if (drv->retired_ringbuffer_count > 0)
+    JACK_ReclaimRetiredRingbuffers(drv, 0);
+}
+
+/*
+ * Called with drv->mutex held at the start of JACK_Write / JACK_Read.
+ * Performs the deferred close of a client that JACK shut down, retries the
+ * connection according to the backoff policy and applies pending requests.
+ * Returns 1 when the device is usable.
+ */
+static int JACK_ServiceLocked(jack_driver_t *drv)
+{
+  if (!drv->allocated)
+    return 0;
+
+  if (atomic_load_int(&drv->jackd_died))
+  {
+    atomic_store_int(&drv->lifecycle_busy, TRUE);
+
+    if (atomic_exchange_int(&drv->shutdown_pending, FALSE))
+      veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Jack has shutdown. Audio reconnect will use the JACK backoff policy.");
+
+    if (drv->client)
+      JACK_TeardownLocked(drv);
+
+    if (JACK_OpenDevice(drv) == ERR_SUCCESS)
+      veejay_msg(VEEJAY_MSG_INFO, "[AUDIO] Reconnected to JACK");
+
+    atomic_store_int(&drv->lifecycle_busy, FALSE);
+
+    if (atomic_load_int(&drv->jackd_died) || !drv->client)
+      return 0;
+  }
+
+  JACK_ApplyPendingLocked(drv);
+
+  return 1;
 }
 
 #define SAMPLE_MAX_16BIT 32767.0f
@@ -712,12 +935,18 @@ sample_silence_float(sample_t *dst, unsigned long nsamples)
   }
 }
 
+/*
+ * JACK notification thread. Two independent consumers:
+ *   xrun_pending - consumed by the writer (JACK_Write) to flush playback
+ *   xrun_flag    - consumed by the application (JACK_XRUNHandled)
+ */
 static int
 JACK_xrun_callback(void *arg)
 {
   jack_driver_t *drv = (jack_driver_t *)arg;
 
   atomic_store_int(&drv->xrun_pending, 1);
+  atomic_store_int(&drv->xrun_flag, 1);
 
   atomic_store_uint(&drv->last_callback_frame, 0);
 
@@ -727,32 +956,45 @@ JACK_xrun_callback(void *arg)
 #define STARVATION_PERIOD_THRESHOLD 1.5f
 static int JACK_isStarving(jack_driver_t *drv)
 {
+  int starving = 0;
 
-  if (drv->pPlayPtr == NULL || drv->bytes_per_jack_output_frame == 0 || drv->jack_buffer_size == 0)
-  {
+  if (!drv)
     return 0;
+
+  pthread_mutex_lock(&drv->handle_mutex);
+
+  jack_ringbuffer_t *play = (jack_ringbuffer_t *)drv->pPlayPtr;
+  const unsigned long requiredFrames = (unsigned long)atomic_load_long(&drv->jack_buffer_size);
+
+  if (play != NULL && drv->bytes_per_jack_output_frame != 0 && requiredFrames != 0)
+  {
+    size_t inputBytesAvailable = jack_ringbuffer_read_space(play);
+
+    unsigned long inputFramesAvailable;
+    inputFramesAvailable = inputBytesAvailable / drv->bytes_per_jack_output_frame;
+
+    const unsigned long starvationThresholdFrames =
+        (unsigned long)((float)requiredFrames * STARVATION_PERIOD_THRESHOLD);
+
+    starving = (inputFramesAvailable < starvationThresholdFrames) ? 1 : 0;
   }
-  size_t inputBytesAvailable = jack_ringbuffer_read_space(drv->pPlayPtr);
 
-  unsigned long inputFramesAvailable;
-  inputFramesAvailable = inputBytesAvailable / drv->bytes_per_jack_output_frame;
+  pthread_mutex_unlock(&drv->handle_mutex);
 
-  unsigned long requiredFrames = drv->jack_buffer_size;
-
-  const unsigned long starvationThresholdFrames =
-      (unsigned long)((float)requiredFrames * STARVATION_PERIOD_THRESHOLD);
-
-  return (inputFramesAvailable < starvationThresholdFrames) ? 1 : 0;
+  return starving;
 }
 
+/*
+ * JACK notification thread: only record the new period size; the ringbuffers
+ * are resized by the next JACK_Write / JACK_Read (JACK_ApplyPendingLocked).
+ */
 static int
 JACK_bufsize(nframes_t nframes, void *arg)
 {
   jack_driver_t *drv = (jack_driver_t *)arg;
 
-  drv->jack_buffer_size = nframes;
-
-  JACK_ResizeRingBuffers(drv, drv->SPVF);
+  atomic_store_long(&drv->jack_buffer_size, (long)nframes);
+  atomic_store_int(&drv->resize_pending, TRUE);
 
   return 0;
 }
@@ -770,23 +1012,51 @@ static void JACK_ResetSwrContext(struct SwrContext *ctx)
   }
 }
 
+/*
+ * The process thread owns the read side of the playback ring, so a flush is
+ * requested here and performed by JACK_callback_playback. JACK_Write holds
+ * back new data until the request is acknowledged.
+ * Called with drv->mutex held.
+ */
+static void JACK_FlushPlaybackLocked(jack_driver_t *drv)
+{
+  JACK_ResetSwrContext(drv->swr_ctx);
+  drv->leftover_frames = 0;
+  atomic_add_fetch_uint(&drv->play_flush_req, 1);
+}
+
+/*
+ * Client threads holding drv->mutex are the only consumers of the capture
+ * ring, so it is drained directly by advancing the read pointer.
+ * Called with drv->mutex held.
+ */
+static void JACK_FlushCaptureLocked(jack_driver_t *drv)
+{
+  jack_ringbuffer_t *rec = (jack_ringbuffer_t *)drv->pRecPtr;
+
+  if (rec)
+  {
+    const size_t avail = jack_ringbuffer_read_space(rec);
+    if (avail > 0)
+      jack_ringbuffer_read_advance(rec, avail);
+  }
+
+  JACK_ResetSwrContext(drv->swr_in_ctx);
+  atomic_exchange_ulong(&drv->captured_client_bytes, 0);
+}
+
 static void JACK_flush(jack_driver_t *drv)
 {
-  if (!drv)
+  if (!drv || !JACK_LockIO(drv))
     return;
 
-  JACK_ResetSwrContext(drv->swr_ctx);
-  JACK_ResetSwrContext(drv->swr_in_ctx);
+  if (drv->allocated)
+  {
+    JACK_FlushPlaybackLocked(drv);
+    JACK_FlushCaptureLocked(drv);
+  }
 
-  if (drv->pPlayPtr)
-    jack_ringbuffer_reset(drv->pPlayPtr);
-
-  if (drv->pRecPtr)
-    jack_ringbuffer_reset(drv->pRecPtr);
-
-  drv->leftover_frames = 0;
-  atomic_exchange_ulong(&drv->captured_client_bytes, 0);
-
+  pthread_mutex_unlock(&drv->mutex);
 }
 
 static void JACK_silence_outputs(float **jack_out, int chs, jack_nframes_t nframes)
@@ -911,13 +1181,19 @@ static void JACK_drain_playback_ring(jack_driver_t *drv, jack_ringbuffer_t *play
 
 static void JACK_update_played_position(jack_driver_t *drv)
 {
-  if (!drv || !drv->client || drv->num_output_channels == 0 ||
+  if (!drv)
+    return;
+
+  /* load once: a teardown may clear drv->client while this cycle runs */
+  jack_client_t *client = __atomic_load_n(&drv->client, __ATOMIC_ACQUIRE);
+
+  if (!client || drv->num_output_channels == 0 ||
       drv->bytes_per_output_frame == 0 ||
       drv->jack_sample_rate <= 0 ||
       drv->client_sample_rate <= 0)
     return;
 
-  jack_nframes_t current = jack_last_frame_time(drv->client);
+  jack_nframes_t current = jack_last_frame_time(client);
   jack_nframes_t previous =
       atomic_exchange_uint(&drv->last_callback_frame, current);
 
@@ -938,7 +1214,19 @@ static void JACK_update_played_position(jack_driver_t *drv)
 static void
 JACK_callback_playback(jack_driver_t *drv, jack_nframes_t nframes)
 {
-  if (!drv || drv->num_output_channels == 0)
+  if (!drv)
+    return;
+
+  jack_ringbuffer_t *play = JACK_LoadRing(&drv->pPlayPtr);
+
+  const unsigned int flush_req = atomic_load_uint(&drv->play_flush_req);
+  if (flush_req != atomic_load_uint(&drv->play_flush_ack))
+  {
+    JACK_drain_playback_ring(drv, play);
+    atomic_store_uint(&drv->play_flush_ack, flush_req);
+  }
+
+  if (drv->num_output_channels == 0)
     return;
 
   if (drv->num_output_channels > MAX_OUTPUT_PORTS)
@@ -960,8 +1248,6 @@ JACK_callback_playback(jack_driver_t *drv, jack_nframes_t nframes)
     if (!jack_out[ch])
       return;
   }
-
-  jack_ringbuffer_t *play = (jack_ringbuffer_t *)drv->pPlayPtr;
 
   if (atomic_load_int(&drv->input_passthrough))
   {
@@ -1114,7 +1400,7 @@ JACK_callback_capture(jack_driver_t *drv, jack_nframes_t nframes)
   if (frame_bytes == 0)
     return;
 
-  jack_ringbuffer_t *rec = (jack_ringbuffer_t *)drv->pRecPtr;
+  jack_ringbuffer_t *rec = JACK_LoadRing(&drv->pRecPtr);
   if (!rec)
     return;
 
@@ -1187,6 +1473,32 @@ JACK_callback_capture(jack_driver_t *drv, jack_nframes_t nframes)
   jack_ringbuffer_write_advance(rec, frames_done * frame_bytes);
 }
 
+static void
+JACK_callback_silence(jack_driver_t *drv, jack_nframes_t nframes)
+{
+  unsigned long chs = drv->num_output_channels;
+
+  if (chs > MAX_OUTPUT_PORTS)
+    chs = MAX_OUTPUT_PORTS;
+
+  for (unsigned long ch = 0; ch < chs; ch++)
+  {
+    jack_port_t *port = drv->output_port[ch];
+    float *out;
+
+    if (!port)
+      continue;
+
+    out = (float *)jack_port_get_buffer(port, nframes);
+    if (out)
+      memset(out, 0, (size_t)nframes * sizeof(float));
+  }
+}
+
+/*
+ * JACK process thread: no locks, no allocation, no logging.
+ * rt_seq is odd for the duration of the cycle (see JACK_RetireRingbuffer).
+ */
 static int JACK_callback(jack_nframes_t nframes, void *arg)
 {
   jack_driver_t *drv = (jack_driver_t *)arg;
@@ -1194,33 +1506,48 @@ static int JACK_callback(jack_nframes_t nframes, void *arg)
   if (!drv)
     return 0;
 
-  atomic_store_int(&drv->cb_active, TRUE);
+  atomic_add_fetch_ulong(&drv->rt_seq, 1);
 
-  if (atomic_exchange_int(&drv->xrun_pending, 0))
-    atomic_store_int(&drv->xrun_flag, 1);
+  if (!atomic_load_int(&drv->rt_enabled))
+  {
+    JACK_callback_silence(drv, nframes);
+  }
+  else
+  {
+    atomic_store_int(&drv->cb_active, TRUE);
 
-  atomic_add_fetch_ulong(&drv->last_hw_frame_count, (unsigned long)nframes);
-  JACK_update_played_position(drv);
+    atomic_add_fetch_ulong(&drv->last_hw_frame_count, (unsigned long)nframes);
+    JACK_update_played_position(drv);
 
-  JACK_callback_capture(drv, nframes);
-  JACK_callback_playback(drv, nframes);
+    JACK_callback_capture(drv, nframes);
+    JACK_callback_playback(drv, nframes);
+  }
+
+  atomic_add_fetch_ulong(&drv->rt_seq, 1);
 
   return 0;
 }
 
+/*
+ * JACK notification thread: record the new rate. The resamplers, ratios and
+ * ringbuffers are rebuilt by the next JACK_Write / JACK_Read.
+ */
 int JACK_srate(nframes_t nframes, void *arg)
 {
   jack_driver_t *drv = (jack_driver_t *)arg;
 
-  drv->jack_sample_rate = (long)nframes;
-
-  JACK_RecalculateRatios(drv);
-
-  JACK_ResizeRingBuffers(drv, drv->SPVF);
+  atomic_store_long(&drv->pending_jack_sample_rate, (long)nframes);
+  atomic_store_int(&drv->srate_pending, TRUE);
 
   return 0;
 }
 
+/*
+ * Called by JACK when the server goes away. Must behave like an async signal
+ * handler and may not call jack_client_close(): only mark the driver dead.
+ * The client is closed and its resources freed by the next JACK_Write /
+ * JACK_Read (JACK_ServiceLocked) or by JACK_Close.
+ */
 void JACK_shutdown(void *arg)
 {
   jack_driver_t *drv = (jack_driver_t *)arg;
@@ -1228,18 +1555,198 @@ void JACK_shutdown(void *arg)
   if (!drv)
     return;
 
-  drv->client = 0;
+  atomic_store_int(&drv->rt_enabled, FALSE);
+  atomic_store_int(&drv->cb_active, FALSE);
+  atomic_store_int(&drv->state, CLOSED);
+  atomic_store_int(&drv->shutdown_pending, TRUE);
+  atomic_store_int(&drv->jackd_died, TRUE);
+}
 
-#if JACK_CLOSE_HACK
-  JACK_CloseDevice(drv, TRUE);
+#define JACK_RESAMPLE_MAX_CLIENT_FRAMES 8192
+#define JACK_RESAMPLE_BUF_ALIGNMENT     32
+
+static enum AVSampleFormat JACK_ClientSampleFormat(jack_driver_t *drv)
+{
+  return (drv->bits_per_channel == 16) ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_U8;
+}
+
+/*
+ * (Re)build the client -> JACK resampler and its output buffer for the
+ * current jack_sample_rate. Never called while the resampler is in use:
+ * either the client is not active yet or drv->mutex is held.
+ */
+static int JACK_BuildOutputResampler(jack_driver_t *drv)
+{
+  const enum AVSampleFormat client_fmt = JACK_ClientSampleFormat(drv);
+
+  if (drv->swr_ctx)
+    swr_free(&drv->swr_ctx);
+
+  if (drv->resample_buf)
+  {
+    free(drv->resample_buf);
+    drv->resample_buf = NULL;
+  }
+  drv->resample_buf_frames = 0;
+
+  if (drv->jack_sample_rate <= 0 || drv->client_sample_rate <= 0)
+    return -1;
+
+#if LIBAVUTIL_VERSION_MAJOR >= 57
+  AVChannelLayout out_layout;
+  AVChannelLayout in_layout;
+
+  av_channel_layout_default(&out_layout, drv->num_output_channels);
+  av_channel_layout_default(&in_layout, drv->num_output_channels);
+
+  drv->swr_ctx = NULL;
+
+  swr_alloc_set_opts2(
+      &drv->swr_ctx,
+      &out_layout,
+      AV_SAMPLE_FMT_FLT,
+      drv->jack_sample_rate,
+      &in_layout,
+      client_fmt,
+      drv->client_sample_rate,
+      0,
+      NULL);
+
+  av_channel_layout_uninit(&out_layout);
+  av_channel_layout_uninit(&in_layout);
 #else
-  JACK_CloseDevice(drv);
+  drv->swr_ctx = swr_alloc_set_opts(
+      NULL,
+      av_get_default_channel_layout(drv->num_output_channels),
+      AV_SAMPLE_FMT_FLT,
+      drv->jack_sample_rate,
+      av_get_default_channel_layout(drv->num_output_channels),
+      client_fmt,
+      drv->client_sample_rate,
+      0,
+      NULL);
 #endif
 
-  drv->jackd_died = TRUE;
-  drv->client = 0;
+  if (!drv->swr_ctx || swr_init(drv->swr_ctx) < 0)
+  {
+    veejay_msg(VEEJAY_MSG_ERROR,
+               "[AUDIO] Failed to initialize output resampler context");
+    if (drv->swr_ctx)
+      swr_free(&drv->swr_ctx);
+    return -1;
+  }
 
-  veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Jack has shutdown. Audio reconnect will use the JACK backoff policy.");
+  const long max_out_frames =
+      (long)ceil(
+          (double)JACK_RESAMPLE_MAX_CLIENT_FRAMES *
+          (double)drv->jack_sample_rate /
+          (double)drv->client_sample_rate) +
+      32;
+
+  size_t size =
+      max_out_frames *
+      drv->num_output_channels *
+      sizeof(float);
+
+  int err = posix_memalign((void **)&drv->resample_buf, JACK_RESAMPLE_BUF_ALIGNMENT, size);
+  if (err != 0 || !drv->resample_buf)
+  {
+    drv->resample_buf = NULL;
+    veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Failed to allocate output resample buffer");
+    return -1;
+  }
+
+  drv->resample_buf_frames = max_out_frames;
+
+  return 0;
+}
+
+/* (Re)build the JACK -> client resampler and its input buffer, see above */
+static int JACK_BuildInputResampler(jack_driver_t *drv)
+{
+  const enum AVSampleFormat client_fmt = JACK_ClientSampleFormat(drv);
+
+  if (drv->swr_in_ctx)
+    swr_free(&drv->swr_in_ctx);
+
+  if (drv->input_resample_buf)
+  {
+    free(drv->input_resample_buf);
+    drv->input_resample_buf = NULL;
+  }
+  drv->input_resample_buf_frames = 0;
+
+  if (drv->jack_sample_rate <= 0 || drv->client_sample_rate <= 0)
+    return -1;
+
+#if LIBAVUTIL_VERSION_MAJOR >= 57
+  AVChannelLayout out_layout;
+  AVChannelLayout in_layout;
+
+  av_channel_layout_default(&out_layout, drv->num_input_channels);
+  av_channel_layout_default(&in_layout, drv->num_input_channels);
+
+  drv->swr_in_ctx = NULL;
+
+  swr_alloc_set_opts2(
+      &drv->swr_in_ctx,
+      &out_layout,
+      client_fmt,
+      drv->client_sample_rate,
+      &in_layout,
+      AV_SAMPLE_FMT_FLT,
+      drv->jack_sample_rate,
+      0,
+      NULL);
+
+  av_channel_layout_uninit(&out_layout);
+  av_channel_layout_uninit(&in_layout);
+#else
+  drv->swr_in_ctx = swr_alloc_set_opts(
+      NULL,
+      av_get_default_channel_layout(drv->num_input_channels),
+      client_fmt,
+      drv->client_sample_rate,
+      av_get_default_channel_layout(drv->num_input_channels),
+      AV_SAMPLE_FMT_FLT,
+      drv->jack_sample_rate,
+      0,
+      NULL);
+#endif
+
+  if (!drv->swr_in_ctx || swr_init(drv->swr_in_ctx) < 0)
+  {
+    veejay_msg(VEEJAY_MSG_ERROR,
+               "[AUDIO] Failed to initialize input resampler context");
+    if (drv->swr_in_ctx)
+      swr_free(&drv->swr_in_ctx);
+    return -1;
+  }
+
+  const long max_in_jack_frames =
+      (long)ceil(
+          (double)JACK_RESAMPLE_MAX_CLIENT_FRAMES *
+          (double)drv->jack_sample_rate /
+          (double)drv->client_sample_rate) +
+      atomic_load_long(&drv->jack_buffer_size) +
+      64;
+
+  size_t size =
+      max_in_jack_frames *
+      drv->num_input_channels *
+      sizeof(float);
+
+  int err = posix_memalign((void **)&drv->input_resample_buf, JACK_RESAMPLE_BUF_ALIGNMENT, size);
+  if (err != 0 || !drv->input_resample_buf)
+  {
+    drv->input_resample_buf = NULL;
+    veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Failed to allocate input resample buffer");
+    return -1;
+  }
+
+  drv->input_resample_buf_frames = max_in_jack_frames;
+
+  return 0;
 }
 
 static void
@@ -1270,6 +1777,8 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
 
   jack_set_error_function(JACK_Error);
 
+  pthread_mutex_lock(&client_name_mutex);
+
   int name_len = snprintf(NULL, 0, "%s_%d_%d%02d", client_name, getpid(),
                           drv->deviceID, drv->clientCtr + 1);
 
@@ -1277,6 +1786,7 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
 
   if (our_client_name == NULL)
   {
+    pthread_mutex_unlock(&client_name_mutex);
     ERR("Failed to allocate memory for client name.");
     return ERR_OPENING_JACK;
   }
@@ -1284,11 +1794,14 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
   snprintf(our_client_name, name_len + 1, "%s_%d_%d%02d", client_name, getpid(),
            drv->deviceID, drv->clientCtr++);
 
-  jack_status_t status;
+  pthread_mutex_unlock(&client_name_mutex);
+
+  jack_client_t *client;
 #ifndef HAVE_JACK2
-  if ((drv->client = jack_client_new(our_client_name)) == 0)
+  if ((client = jack_client_new(our_client_name)) == 0)
 #else
-  if ((drv->client = jack_client_open(our_client_name, JackNullOption | JackNoStartServer, &status)) == 0)
+  jack_status_t status;
+  if ((client = jack_client_open(our_client_name, JackNullOption | JackNoStartServer, &status)) == 0)
 #endif
   {
 
@@ -1297,6 +1810,21 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
   }
 
   free(our_client_name);
+
+  /* a new client: forget the death of the previous one before JACK_shutdown
+     can be registered for this one */
+  atomic_store_int(&drv->rt_enabled, FALSE);
+  atomic_store_int(&drv->shutdown_pending, FALSE);
+  atomic_store_int(&drv->jackd_died, FALSE);
+  atomic_store_int(&drv->resize_pending, FALSE);
+  atomic_store_int(&drv->srate_pending, FALSE);
+  atomic_store_int(&drv->xrun_pending, 0);
+  atomic_store_uint(&drv->play_flush_req, 0);
+  atomic_store_uint(&drv->play_flush_ack, 0);
+
+  pthread_mutex_lock(&drv->handle_mutex);
+  drv->client = client;
+  pthread_mutex_unlock(&drv->handle_mutex);
 
   jack_set_process_callback(drv->client, JACK_callback, drv);
 
@@ -1309,153 +1837,18 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
   jack_on_shutdown(drv->client, JACK_shutdown, drv);
 
   drv->jack_sample_rate = jack_get_sample_rate(drv->client);
-  drv->jack_buffer_size = jack_get_buffer_size(drv->client);
+  atomic_store_long(&drv->jack_buffer_size, (long)jack_get_buffer_size(drv->client));
 
   if (drv->client_sample_rate <= 0)
     drv->client_sample_rate = drv->jack_sample_rate;
 
   JACK_RecalculateRatios(drv);
 
-  const enum AVSampleFormat client_fmt =
-      (drv->bits_per_channel == 16)
-          ? AV_SAMPLE_FMT_S16
-          : AV_SAMPLE_FMT_U8;
+  if (drv->num_output_channels > 0 && JACK_BuildOutputResampler(drv) != 0)
+    return -1;
 
-  const long max_client_frames = 8192;
-  const size_t alignment = 32;
-
-  if (drv->num_output_channels > 0)
-  {
-#if LIBAVUTIL_VERSION_MAJOR >= 57
-    AVChannelLayout out_layout;
-    AVChannelLayout in_layout;
-
-    av_channel_layout_default(&out_layout, drv->num_output_channels);
-    av_channel_layout_default(&in_layout, drv->num_output_channels);
-
-    drv->swr_ctx = NULL;
-
-    swr_alloc_set_opts2(
-        &drv->swr_ctx,
-        &out_layout,
-        AV_SAMPLE_FMT_FLT,
-        drv->jack_sample_rate,
-        &in_layout,
-        client_fmt,
-        drv->client_sample_rate,
-        0,
-        NULL);
-
-    av_channel_layout_uninit(&out_layout);
-    av_channel_layout_uninit(&in_layout);
-#else
-    drv->swr_ctx = swr_alloc_set_opts(
-        NULL,
-        av_get_default_channel_layout(drv->num_output_channels),
-        AV_SAMPLE_FMT_FLT,
-        drv->jack_sample_rate,
-        av_get_default_channel_layout(drv->num_output_channels),
-        client_fmt,
-        drv->client_sample_rate,
-        0,
-        NULL);
-#endif
-
-    if (!drv->swr_ctx || swr_init(drv->swr_ctx) < 0)
-    {
-      veejay_msg(VEEJAY_MSG_ERROR,
-                 "[AUDIO] Failed to initialize output resampler context");
-      return -1;
-    }
-
-    const long max_out_frames =
-        (long)ceil(
-            (double)max_client_frames *
-            (double)drv->jack_sample_rate /
-            (double)drv->client_sample_rate) +
-        32;
-
-    drv->resample_buf_frames = max_out_frames;
-
-    size_t size =
-        drv->resample_buf_frames *
-        drv->num_output_channels *
-        sizeof(float);
-
-    int err = posix_memalign((void **)&drv->resample_buf, alignment, size);
-    if (err != 0 || !drv->resample_buf)
-    {
-      veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Failed to allocate output resample buffer");
-      return -1;
-    }
-  }
-
-  if (drv->num_input_channels > 0)
-  {
-#if LIBAVUTIL_VERSION_MAJOR >= 57
-    AVChannelLayout out_layout;
-    AVChannelLayout in_layout;
-
-    av_channel_layout_default(&out_layout, drv->num_input_channels);
-    av_channel_layout_default(&in_layout, drv->num_input_channels);
-
-    drv->swr_in_ctx = NULL;
-
-    swr_alloc_set_opts2(
-        &drv->swr_in_ctx,
-        &out_layout,
-        client_fmt,
-        drv->client_sample_rate,
-        &in_layout,
-        AV_SAMPLE_FMT_FLT,
-        drv->jack_sample_rate,
-        0,
-        NULL);
-
-    av_channel_layout_uninit(&out_layout);
-    av_channel_layout_uninit(&in_layout);
-#else
-    drv->swr_in_ctx = swr_alloc_set_opts(
-        NULL,
-        av_get_default_channel_layout(drv->num_input_channels),
-        client_fmt,
-        drv->client_sample_rate,
-        av_get_default_channel_layout(drv->num_input_channels),
-        AV_SAMPLE_FMT_FLT,
-        drv->jack_sample_rate,
-        0,
-        NULL);
-#endif
-
-    if (!drv->swr_in_ctx || swr_init(drv->swr_in_ctx) < 0)
-    {
-      veejay_msg(VEEJAY_MSG_ERROR,
-                 "[AUDIO] Failed to initialize input resampler context");
-      return -1;
-    }
-
-    const long max_in_jack_frames =
-        (long)ceil(
-            (double)max_client_frames *
-            (double)drv->jack_sample_rate /
-            (double)drv->client_sample_rate) +
-        drv->jack_buffer_size +
-        64;
-
-    drv->input_resample_buf_frames = max_in_jack_frames;
-
-    size_t size =
-        drv->input_resample_buf_frames *
-        drv->num_input_channels *
-        sizeof(float);
-
-    int err = posix_memalign((void **)&drv->input_resample_buf, alignment, size);
-    if (err != 0 || !drv->input_resample_buf)
-    {
-      veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Failed to allocate input resample buffer");
-      return -1;
-    }
-  }
+  if (drv->num_input_channels > 0 && JACK_BuildInputResampler(drv) != 0)
+    return -1;
 
   for (i = 0; i < drv->num_output_channels; i++)
   {
@@ -1491,17 +1884,16 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
 
   if (failed)
   {
-#if JACK_CLOSE_HACK
-    JACK_CloseDevice(drv, TRUE);
-#else
-    JACK_CloseDevice(drv);
-#endif
+    JACK_TeardownLocked(drv);
     return ERR_OPENING_JACK;
   }
 
 #if JACK_CLOSE_HACK
   drv->in_use = TRUE;
 #endif
+
+  /* the ringbuffers exist before the process callback can run */
+  JACK_ResizeRingBuffers(drv, drv->SPVF);
 
   if (jack_activate(drv->client))
   {
@@ -1529,7 +1921,9 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
 
     if (active_port != NULL)
     {
-      drv->output_port[i] = active_port;
+      /* the process callback may already read output_port[] */
+      if (active_port != drv->output_port[i])
+        drv->output_port[i] = active_port;
     }
     else
     {
@@ -1747,16 +2141,12 @@ JACK_OpenDeviceRaw(jack_driver_t *drv)
 
   if (failed)
   {
-#if JACK_CLOSE_HACK
-    JACK_CloseDevice(drv, TRUE);
-#else
-    JACK_CloseDevice(drv);
-#endif
+    JACK_TeardownLocked(drv);
     return ERR_OPENING_JACK;
   }
 
-  drv->jackd_died = FALSE;
-  drv->state = PAUSED;
+  atomic_store_int(&drv->state, PAUSED);
+  atomic_store_int(&drv->rt_enabled, TRUE);
 
   return ERR_SUCCESS;
 }
@@ -1776,13 +2166,7 @@ JACK_OpenDevice(jack_driver_t *drv)
   }
 
   if (drv && drv->client)
-  {
-#if JACK_CLOSE_HACK
-    JACK_CloseDevice(drv, TRUE);
-#else
-    JACK_CloseDevice(drv);
-#endif
-  }
+    JACK_TeardownLocked(drv);
 
   JACK_RecordOpenFailure(drv, retval);
   return retval;
@@ -1798,17 +2182,13 @@ JACK_CloseDevice(jack_driver_t *drv)
 {
   unsigned int i;
 
+  /* called with drv->mutex held, never from a JACK callback */
 #if JACK_CLOSE_HACK
   if (close_client)
   {
 #endif
-    if (drv->client)
-    {
-      int errorCode = jack_client_close(drv->client);
-      if (errorCode)
-        ERR("jack_client_close() failed returning an error code of %d", errorCode);
-    }
-    drv->client = 0;
+    JACK_TeardownLocked(drv);
+
     if (drv->jack_port_name_count > 0 && drv->jack_port_name != NULL)
     {
       for (i = 0; i < drv->jack_port_name_count; i++)
@@ -1816,7 +2196,7 @@ JACK_CloseDevice(jack_driver_t *drv)
       free(drv->jack_port_name);
       drv->jack_port_name = NULL;
     }
-    JACK_CleanupDriver(drv);
+    drv->jack_port_name_count = 0;
 
 #if JACK_CLOSE_HACK
   }
@@ -1856,36 +2236,15 @@ int JACK_Open(int *deviceID, unsigned int bits_per_channel, unsigned long *rate,
                      NULL, 0, JackPortIsPhysical, SPVF);
 }
 
-int JACK_OpenEx(int *deviceID, unsigned int bits_per_channel,
-                unsigned long *rate,
-                unsigned int input_channels, unsigned int output_channels,
-                const char **jack_port_name,
-                unsigned int jack_port_name_count, unsigned long jack_port_flags, double SPVF)
+/* called with device_mutex and drv->mutex held */
+static int JACK_OpenExLocked(jack_driver_t *drv, int *deviceID, unsigned int bits_per_channel,
+                             unsigned long *rate,
+                             unsigned int input_channels, unsigned int output_channels,
+                             const char **jack_port_name,
+                             unsigned int jack_port_name_count, unsigned long jack_port_flags, double SPVF)
 {
-  jack_driver_t *drv = 0;
   unsigned int i;
   int retval;
-
-  if (input_channels < 1 && output_channels < 1)
-  {
-    ERR("no input OR output channels, nothing to do");
-    return ERR_OPENING_JACK;
-  }
-
-  for (i = 0; i < MAX_OUTDEVICES; i++)
-  {
-    if (!outDev[i].allocated)
-    {
-      drv = &outDev[i];
-      break;
-    }
-  }
-
-  if (!drv)
-  {
-    ERR("no more devices available");
-    return ERR_OPENING_JACK;
-  }
 
   atomic_exchange_int(&drv->state, STOPPED);
   atomic_exchange_uint(&drv->last_callback_frame, 0);
@@ -1951,24 +2310,96 @@ int JACK_OpenEx(int *deviceID, unsigned int bits_per_channel,
 
   retval = JACK_OpenDevice(drv);
   if (retval != ERR_SUCCESS)
+  {
+    /* the client was torn down by JACK_OpenDevice; drop the port names */
+    if (drv->jack_port_name)
+    {
+      for (i = 0; i < drv->jack_port_name_count; i++)
+        free(drv->jack_port_name[i]);
+      free(drv->jack_port_name);
+      drv->jack_port_name = NULL;
+    }
+    drv->jack_port_name_count = 0;
     return retval;
+  }
 
   JACK_RecalculateRatios(drv);
   JACK_ResizeRingBuffers(drv, SPVF);
 
   jack_nframes_t buffer_size = jack_get_buffer_size(drv->client);
-  drv->jack_buffer_size = buffer_size;
+  atomic_store_long(&drv->jack_buffer_size, (long)buffer_size);
   drv->allocated = TRUE;
   *deviceID = drv->deviceID;
 
   return ERR_SUCCESS;
 }
 
+int JACK_OpenEx(int *deviceID, unsigned int bits_per_channel,
+                unsigned long *rate,
+                unsigned int input_channels, unsigned int output_channels,
+                const char **jack_port_name,
+                unsigned int jack_port_name_count, unsigned long jack_port_flags, double SPVF)
+{
+  jack_driver_t *drv = 0;
+  unsigned int i;
+  int retval;
+
+  if (input_channels < 1 && output_channels < 1)
+  {
+    ERR("no input OR output channels, nothing to do");
+    return ERR_OPENING_JACK;
+  }
+
+  pthread_mutex_lock(&device_mutex);
+
+  for (i = 0; i < MAX_OUTDEVICES; i++)
+  {
+    if (!outDev[i].allocated)
+    {
+      drv = &outDev[i];
+      break;
+    }
+  }
+
+  if (!drv)
+  {
+    pthread_mutex_unlock(&device_mutex);
+    ERR("no more devices available");
+    return ERR_OPENING_JACK;
+  }
+
+  pthread_mutex_lock(&drv->mutex);
+  atomic_store_int(&drv->lifecycle_busy, TRUE);
+
+  retval = JACK_OpenExLocked(drv, deviceID, bits_per_channel, rate,
+                             input_channels, output_channels,
+                             jack_port_name, jack_port_name_count,
+                             jack_port_flags, SPVF);
+
+  atomic_store_int(&drv->lifecycle_busy, FALSE);
+  pthread_mutex_unlock(&drv->mutex);
+  pthread_mutex_unlock(&device_mutex);
+
+  return retval;
+}
+
 int JACK_Close(int deviceID)
 {
   jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
-  if (!drv || !drv->allocated)
+  if (!drv)
     return -1;
+
+  pthread_mutex_lock(&device_mutex);
+
+  if (!drv->allocated)
+  {
+    pthread_mutex_unlock(&device_mutex);
+    return -1;
+  }
+
+  /* I/O paths that are already waiting for the lock give up */
+  atomic_store_int(&drv->lifecycle_busy, TRUE);
+  pthread_mutex_lock(&drv->mutex);
 
   atomic_exchange_int(&drv->state, CLOSED);
 
@@ -1980,26 +2411,14 @@ int JACK_Close(int deviceID)
 
   JACK_ResetReconnectPolicy(drv);
 
-  if (drv->pPlayPtr)
-  {
-    jack_ringbuffer_free(drv->pPlayPtr);
-    drv->pPlayPtr = NULL;
-  }
+  atomic_store_int(&drv->shutdown_pending, FALSE);
+  atomic_store_int(&drv->jackd_died, FALSE);
 
-  if (drv->jack_port_name)
-  {
-    for (int i = 0; i < drv->jack_port_name_count; i++)
-    {
-      if (drv->jack_port_name[i])
-        free(drv->jack_port_name[i]);
-    }
-    free(drv->jack_port_name);
-    drv->jack_port_name = NULL;
-  }
-
-  pthread_mutex_lock(&device_mutex);
   drv->allocated = FALSE;
   atomic_exchange_int(&drv->in_use, FALSE);
+
+  atomic_store_int(&drv->lifecycle_busy, FALSE);
+  pthread_mutex_unlock(&drv->mutex);
   pthread_mutex_unlock(&device_mutex);
 
   return 0;
@@ -2011,10 +2430,10 @@ void JACK_Flush(int deviceID)
   JACK_flush(drv);
 }
 
-static long JACK_RingbufferWriteFrames( jack_driver_t *drv, const float *src, long frames)
+static long JACK_RingbufferWriteFrames(jack_driver_t *drv, jack_ringbuffer_t *play, const float *src, long frames)
 {
   jack_ringbuffer_data_t vec[2];
-  jack_ringbuffer_get_write_vector(drv->pPlayPtr, vec);
+  jack_ringbuffer_get_write_vector(play, vec);
 
   long frames_written = 0;
   const int chs = (int)drv->num_output_channels;
@@ -2037,7 +2456,7 @@ static long JACK_RingbufferWriteFrames( jack_driver_t *drv, const float *src, lo
   }
 
   jack_ringbuffer_write_advance(
-      drv->pPlayPtr,
+      play,
       (size_t)frames_written * frame_bytes);
 
   return frames_written;
@@ -2053,14 +2472,16 @@ static void JACK_add_accepted_output_bytes(jack_driver_t *drv,
   atomic_add_fetch_ulong(&drv->written_client_bytes, bytes);
 }
 
-long JACK_Write(int deviceID, unsigned char *data, unsigned long bytes)
+/* called with drv->mutex held */
+static long JACK_WriteLocked(jack_driver_t *drv, unsigned char *data, unsigned long bytes)
 {
-  jack_driver_t *drv = JACK_GetDriverReconnect(deviceID);
-
-  if (!drv || !data || bytes == 0)
+  if (!JACK_ServiceLocked(drv))
     return 0;
 
-  if (drv->num_output_channels == 0 || !drv->pPlayPtr || !drv->swr_ctx)
+  /* only this thread (holding drv->mutex) swaps pPlayPtr: load it once */
+  jack_ringbuffer_t *play = (jack_ringbuffer_t *)drv->pPlayPtr;
+
+  if (drv->num_output_channels == 0 || !play || !drv->swr_ctx || !drv->resample_buf)
     return 0;
 
   const int output_channels = (int)drv->num_output_channels;
@@ -2085,7 +2506,11 @@ long JACK_Write(int deviceID, unsigned char *data, unsigned long bytes)
   }
 
   if (atomic_exchange_int(&drv->xrun_pending, 0))
-    JACK_flush(drv);
+    JACK_FlushPlaybackLocked(drv);
+
+  /* wait until the process thread has drained the playback ring */
+  if (atomic_load_uint(&drv->play_flush_ack) != atomic_load_uint(&drv->play_flush_req))
+    return 0;
 
   long out_required = JACK_get_required_free_frames(drv, (int)in_frames);
   int out_frames_needed = (int)out_required;
@@ -2107,7 +2532,7 @@ long JACK_Write(int deviceID, unsigned char *data, unsigned long bytes)
     return 0;
   }
 
-  const size_t rb_write_space = jack_ringbuffer_write_space(drv->pPlayPtr);
+  const size_t rb_write_space = jack_ringbuffer_write_space(play);
   const long rb_frames_capacity = rb_write_space / jack_frame_bytes;
 
   if (rb_frames_capacity < out_frames_needed)
@@ -2126,7 +2551,7 @@ long JACK_Write(int deviceID, unsigned char *data, unsigned long bytes)
   if (out_frames <= 0)
     return 0;
 
-  long jack_frames_written = JACK_RingbufferWriteFrames(drv, out_ptr, out_frames);
+  long jack_frames_written = JACK_RingbufferWriteFrames(drv, play, out_ptr, out_frames);
 
   if (jack_frames_written != out_frames)
     return 0;
@@ -2138,10 +2563,29 @@ long JACK_Write(int deviceID, unsigned char *data, unsigned long bytes)
   return in_frames;
 }
 
-static long
-JACK_RingbufferReadFramesToFloat(jack_driver_t *drv, float *dst, long frames)
+long JACK_Write(int deviceID, unsigned char *data, unsigned long bytes)
 {
-  if (!drv || !drv->pRecPtr || !dst || frames <= 0)
+  jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
+  long ret;
+
+  if (!drv || !data || bytes == 0)
+    return 0;
+
+  /* busy with open/close/reconnect: back-pressure */
+  if (!JACK_LockIO(drv))
+    return 0;
+
+  ret = JACK_WriteLocked(drv, data, bytes);
+
+  pthread_mutex_unlock(&drv->mutex);
+
+  return ret;
+}
+
+static long
+JACK_RingbufferReadFramesToFloat(jack_driver_t *drv, jack_ringbuffer_t *rec, float *dst, long frames)
+{
+  if (!drv || !rec || !dst || frames <= 0)
     return 0;
 
   const int chs = drv->num_input_channels;
@@ -2151,7 +2595,7 @@ JACK_RingbufferReadFramesToFloat(jack_driver_t *drv, float *dst, long frames)
     return 0;
 
   jack_ringbuffer_data_t vec[2];
-  jack_ringbuffer_get_read_vector(drv->pRecPtr, vec);
+  jack_ringbuffer_get_read_vector(rec, vec);
 
   long frames_read = 0;
 
@@ -2172,19 +2616,21 @@ JACK_RingbufferReadFramesToFloat(jack_driver_t *drv, float *dst, long frames)
     frames_read += to_copy;
   }
 
-  jack_ringbuffer_read_advance(drv->pRecPtr, frames_read * frame_bytes);
+  jack_ringbuffer_read_advance(rec, frames_read * frame_bytes);
 
   return frames_read;
 }
 
-long JACK_Read(int deviceID, unsigned char *data, unsigned long bytes)
+/* called with drv->mutex held */
+static long JACK_ReadLocked(jack_driver_t *drv, unsigned char *data, unsigned long bytes)
 {
-  jack_driver_t *drv = JACK_GetDriverReconnect(deviceID);
-
-  if (!drv || !data || bytes == 0)
+  if (!JACK_ServiceLocked(drv))
     return 0;
 
-  if (drv->num_input_channels == 0 || !drv->pRecPtr || !drv->swr_in_ctx || !drv->input_resample_buf)
+  /* only threads holding drv->mutex swap pRecPtr: load it once */
+  jack_ringbuffer_t *rec = (jack_ringbuffer_t *)drv->pRecPtr;
+
+  if (drv->num_input_channels == 0 || !rec || !drv->swr_in_ctx || !drv->input_resample_buf)
     return 0;
 
   if (drv->bytes_per_jack_input_frame == 0)
@@ -2208,7 +2654,7 @@ long JACK_Read(int deviceID, unsigned char *data, unsigned long bytes)
 
   while (client_frames_done < target_client_frames)
   {
-    const size_t available_bytes = jack_ringbuffer_read_space(drv->pRecPtr);
+    const size_t available_bytes = jack_ringbuffer_read_space(rec);
     const long available_jack_frames = (long)(available_bytes / jack_frame_bytes);
 
     if (available_jack_frames <= 0)
@@ -2233,6 +2679,7 @@ long JACK_Read(int deviceID, unsigned char *data, unsigned long bytes)
     long read_jack_frames =
         JACK_RingbufferReadFramesToFloat(
             drv,
+            rec,
             drv->input_resample_buf,
             chunk_jack_frames);
 
@@ -2272,6 +2719,25 @@ long JACK_Read(int deviceID, unsigned char *data, unsigned long bytes)
     atomic_add_fetch_ulong(&drv->captured_client_bytes, bytes_done);
 
   return (long)bytes_done;
+}
+
+long JACK_Read(int deviceID, unsigned char *data, unsigned long bytes)
+{
+  jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
+  long ret;
+
+  if (!drv || !data || bytes == 0)
+    return 0;
+
+  /* busy with open/close/reconnect: no data */
+  if (!JACK_LockIO(drv))
+    return 0;
+
+  ret = JACK_ReadLocked(drv, data, bytes);
+
+  pthread_mutex_unlock(&drv->mutex);
+
+  return ret;
 }
 
 static int
@@ -2362,14 +2828,7 @@ int JACK_SetState(int deviceID, int state)
     atomic_exchange_ulong(&drv->client_bytes, 0);
     atomic_exchange_long(&drv->position_byte_offset, 0);
 
-    if (drv->pPlayPtr)
-      jack_ringbuffer_reset(drv->pPlayPtr);
-
-    if (drv->pRecPtr)
-      jack_ringbuffer_reset(drv->pRecPtr);
-
-    JACK_ResetSwrContext(drv->swr_ctx);
-    JACK_ResetSwrContext(drv->swr_in_ctx);
+    JACK_flush(drv);
 
     atomic_exchange_ulong(&drv->captured_client_bytes, 0);
 
@@ -2477,10 +2936,14 @@ JACK_GetInputBytesStored(int deviceID)
 {
   jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
 
-  if (!drv || !drv->pRecPtr || drv->bytes_per_jack_input_frame == 0)
+  if (!drv || drv->bytes_per_jack_input_frame == 0)
     return 0;
 
-  size_t bytes_in_rb = jack_ringbuffer_read_space(drv->pRecPtr);
+  pthread_mutex_lock(&drv->handle_mutex);
+  jack_ringbuffer_t *rec = (jack_ringbuffer_t *)drv->pRecPtr;
+  size_t bytes_in_rb = rec ? jack_ringbuffer_read_space(rec) : 0;
+  pthread_mutex_unlock(&drv->handle_mutex);
+
   unsigned long jack_frames =
       (unsigned long)(bytes_in_rb / drv->bytes_per_jack_input_frame);
 
@@ -2501,19 +2964,25 @@ JACK_GetInputOverruns(int deviceID)
   return atomic_load_long(&drv->input_overrun_count);
 }
 
+/*
+ * The rates are loaded once: a teardown on another thread may zero
+ * jack_sample_rate between the check and the division.
+ */
 static unsigned long
 JACK_RescaleJackFramesToClientFramesFloor(jack_driver_t *drv, unsigned long jack_frames)
 {
   if (!drv || jack_frames == 0)
     return 0;
 
-  if (drv->jack_sample_rate <= 0 || drv->client_sample_rate <= 0 ||
-      drv->jack_sample_rate == drv->client_sample_rate)
+  const long jack_rate = drv->jack_sample_rate;
+  const long client_rate = drv->client_sample_rate;
+
+  if (jack_rate <= 0 || client_rate <= 0 || jack_rate == client_rate)
     return jack_frames;
 
   return (unsigned long)(((uint64_t)jack_frames *
-                          (uint64_t)drv->client_sample_rate) /
-                         (uint64_t)drv->jack_sample_rate);
+                          (uint64_t)client_rate) /
+                         (uint64_t)jack_rate);
 }
 
 static unsigned long
@@ -2522,14 +2991,16 @@ JACK_RescaleJackFramesToClientFramesRound(jack_driver_t *drv, unsigned long jack
   if (!drv || jack_frames == 0)
     return 0;
 
-  if (drv->jack_sample_rate <= 0 || drv->client_sample_rate <= 0 ||
-      drv->jack_sample_rate == drv->client_sample_rate)
+  const long jack_rate = drv->jack_sample_rate;
+  const long client_rate = drv->client_sample_rate;
+
+  if (jack_rate <= 0 || client_rate <= 0 || jack_rate == client_rate)
     return jack_frames;
 
   return (unsigned long)((((uint64_t)jack_frames *
-                           (uint64_t)drv->client_sample_rate) +
-                          ((uint64_t)drv->jack_sample_rate / 2ULL)) /
-                         (uint64_t)drv->jack_sample_rate);
+                           (uint64_t)client_rate) +
+                          ((uint64_t)jack_rate / 2ULL)) /
+                         (uint64_t)jack_rate);
 }
 
 static unsigned long
@@ -2543,10 +3014,46 @@ JACK_JackFramesToClientBytesFloor(jack_driver_t *drv,
   return client_frames * client_frame_size;
 }
 
+/* read space of the playback ring, safe against a concurrent swap/free */
+static size_t JACK_PlayReadSpace(jack_driver_t *drv, int *valid)
+{
+  size_t n = 0;
+
+  pthread_mutex_lock(&drv->handle_mutex);
+  jack_ringbuffer_t *play = (jack_ringbuffer_t *)drv->pPlayPtr;
+  if (play)
+    n = jack_ringbuffer_read_space(play);
+  pthread_mutex_unlock(&drv->handle_mutex);
+
+  if (valid)
+    *valid = (play != NULL);
+
+  return n;
+}
+
+/* write space of the playback ring, safe against a concurrent swap/free */
+static size_t JACK_PlayWriteSpace(jack_driver_t *drv, int *valid)
+{
+  size_t n = 0;
+
+  pthread_mutex_lock(&drv->handle_mutex);
+  jack_ringbuffer_t *play = (jack_ringbuffer_t *)drv->pPlayPtr;
+  if (play)
+    n = jack_ringbuffer_write_space(play);
+  pthread_mutex_unlock(&drv->handle_mutex);
+
+  if (valid)
+    *valid = (play != NULL);
+
+  return n;
+}
+
 static long
 JACK_GetBytesStoredFromDriver(jack_driver_t *drv)
 {
-  if (!drv || drv->pPlayPtr == 0)
+  int valid = 0;
+
+  if (!drv)
     return 0;
 
   unsigned long jack_frame_size = drv->bytes_per_jack_output_frame;
@@ -2555,10 +3062,15 @@ JACK_GetBytesStoredFromDriver(jack_driver_t *drv)
   if (jack_frame_size == 0 || client_frame_size == 0)
     return 0;
 
+  const size_t read_space = JACK_PlayReadSpace(drv, &valid);
+  if (!valid)
+    return 0;
+
+  const long period = atomic_load_long(&drv->jack_buffer_size);
   unsigned long jack_frames =
-      (unsigned long)(jack_ringbuffer_read_space(drv->pPlayPtr) / jack_frame_size);
+      (unsigned long)(read_space / jack_frame_size);
   unsigned long reserve_jack_frames =
-      (drv->jack_buffer_size > 0) ? (unsigned long)drv->jack_buffer_size : 0UL;
+      (period > 0) ? (unsigned long)period : 0UL;
 
   if (jack_frames <= reserve_jack_frames)
     return 0;
@@ -2582,7 +3094,9 @@ JACK_GetBytesStored(int deviceID)
 static unsigned long
 JACK_GetBytesFreeSpaceFromDriver(jack_driver_t *drv)
 {
-  if (!drv || drv->pPlayPtr == 0)
+  int valid = 0;
+
+  if (!drv)
     return 0;
 
   unsigned long jack_frame_size = drv->bytes_per_jack_output_frame;
@@ -2591,10 +3105,15 @@ JACK_GetBytesFreeSpaceFromDriver(jack_driver_t *drv)
   if (jack_frame_size == 0 || client_frame_size == 0)
     return 0;
 
+  const size_t write_space = JACK_PlayWriteSpace(drv, &valid);
+  if (!valid)
+    return 0;
+
+  const long period = atomic_load_long(&drv->jack_buffer_size);
   unsigned long free_jack_frames =
-      (unsigned long)(jack_ringbuffer_write_space(drv->pPlayPtr) / jack_frame_size);
+      (unsigned long)(write_space / jack_frame_size);
   unsigned long reserve_jack_frames =
-      (drv->jack_buffer_size > 0) ? (unsigned long)drv->jack_buffer_size : 0UL;
+      (period > 0) ? (unsigned long)period : 0UL;
 
   if (free_jack_frames <= reserve_jack_frames)
     return 0;
@@ -2647,9 +3166,16 @@ JACK_GetPositionFromDriver(jack_driver_t *drv, int position, int type)
   {
     return_val = atomic_load_ulong(&drv->played_client_bytes);
 
-    if (drv->client && drv->jack_sample_rate > 0 && output_bytes_per_sec > 0)
+    jack_nframes_t current_jack_frame = 0;
+    const long jack_rate = drv->jack_sample_rate;
+
+    pthread_mutex_lock(&drv->handle_mutex);
+    if (drv->client && !atomic_load_int(&drv->jackd_died))
+      current_jack_frame = jack_frame_time(drv->client);
+    pthread_mutex_unlock(&drv->handle_mutex);
+
+    if (current_jack_frame != 0 && jack_rate > 0 && output_bytes_per_sec > 0)
     {
-      jack_nframes_t current_jack_frame = jack_frame_time(drv->client);
       jack_nframes_t last_cb_frame = atomic_load_uint(&drv->last_callback_frame);
 
       if (last_cb_frame != 0 && current_jack_frame > last_cb_frame)
@@ -2660,7 +3186,7 @@ JACK_GetPositionFromDriver(jack_driver_t *drv, int position, int type)
             (frames_since_cb *
              (uint64_t)drv->client_sample_rate *
              (uint64_t)drv->bytes_per_output_frame) /
-            (uint64_t)drv->jack_sample_rate;
+            (uint64_t)jack_rate;
 
         return_val += (long)bytes_since;
       }
@@ -2687,24 +3213,40 @@ static long JACK_get_underruns(jack_driver_t *drv)
 
 static double JACK_get_total_latency(jack_driver_t *drv)
 {
-  if (!drv || !drv->client || !drv->pPlayPtr || !drv->output_port[0] ||
-      drv->bytes_per_jack_output_frame == 0 || drv->jack_sample_rate <= 0)
+  double latency = 0.0;
+
+  if (!drv || drv->bytes_per_jack_output_frame == 0)
     return 0.0;
 
-  jack_latency_range_t range;
-  jack_port_get_latency_range(drv->output_port[0], JackPlaybackLatency, &range);
+  pthread_mutex_lock(&drv->handle_mutex);
 
-  const double inv_jack_rate = 1.0 / (double)drv->jack_sample_rate;
-  const size_t bytes_buffered = jack_ringbuffer_read_space(drv->pPlayPtr);
-  const double ringbuffer_frames =
-      (double)bytes_buffered / (double)drv->bytes_per_jack_output_frame;
-  const jack_nframes_t frames_since_cycle =
-      jack_frames_since_cycle_start(drv->client);
+  jack_ringbuffer_t *play = (jack_ringbuffer_t *)drv->pPlayPtr;
+  const long jack_rate = drv->jack_sample_rate;
 
-  return ((double)range.max +
-          ringbuffer_frames +
-          (double)frames_since_cycle) *
-         inv_jack_rate;
+  /* ports are only stable while the device is fully open (rt_enabled) */
+  if (drv->client && play && jack_rate > 0 &&
+      atomic_load_int(&drv->rt_enabled) && drv->output_port[0] &&
+      !atomic_load_int(&drv->jackd_died))
+  {
+    jack_latency_range_t range;
+    jack_port_get_latency_range(drv->output_port[0], JackPlaybackLatency, &range);
+
+    const double inv_jack_rate = 1.0 / (double)jack_rate;
+    const size_t bytes_buffered = jack_ringbuffer_read_space(play);
+    const double ringbuffer_frames =
+        (double)bytes_buffered / (double)drv->bytes_per_jack_output_frame;
+    const jack_nframes_t frames_since_cycle =
+        jack_frames_since_cycle_start(drv->client);
+
+    latency = ((double)range.max +
+               ringbuffer_frames +
+               (double)frames_since_cycle) *
+              inv_jack_rate;
+  }
+
+  pthread_mutex_unlock(&drv->handle_mutex);
+
+  return latency;
 }
 
 static unsigned long JACK_get_played_frames_from_driver(jack_driver_t *drv)
@@ -2735,8 +3277,9 @@ double
 JACK_GetClockTime(int deviceID)
 {
   jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
+  jack_time_t usecs = 0;
 
-  if (!drv || !drv->client || drv->jack_sample_rate <= 0)
+  if (!drv || drv->jack_sample_rate <= 0)
     return 0.0;
 
   /*
@@ -2749,15 +3292,18 @@ JACK_GetClockTime(int deviceID)
    * so callers get a continuous clock in seconds without involving the client
    * sample rate (and therefore without per-period resampling/rounding error).
    */
+  pthread_mutex_lock(&drv->handle_mutex);
+  if (drv->client && !atomic_load_int(&drv->jackd_died))
   {
     const jack_nframes_t frame = jack_frame_time(drv->client);
-    const jack_time_t usecs = jack_frames_to_time(drv->client, frame);
-
-    if (usecs == 0)
-      return 0.0;
-
-    return (double)usecs / 1000000.0;
+    usecs = jack_frames_to_time(drv->client, frame);
   }
+  pthread_mutex_unlock(&drv->handle_mutex);
+
+  if (usecs == 0)
+    return 0.0;
+
+  return (double)usecs / 1000000.0;
 }
 
 long JACK_GetUnderruns(int deviceID)
@@ -2797,15 +3343,18 @@ static long JACK_rescale_client_to_jack_frames_ceil(jack_driver_t *drv,
   if (!drv || client_frames <= 0)
     return 0;
 
-  if (drv->client_sample_rate <= 0 || drv->jack_sample_rate <= 0)
+  const long jack_rate = drv->jack_sample_rate;
+  const long client_rate = drv->client_sample_rate;
+
+  if (client_rate <= 0 || jack_rate <= 0)
     return client_frames;
 
-  if (drv->client_sample_rate == drv->jack_sample_rate)
+  if (client_rate == jack_rate)
     return client_frames;
 
-  return (long)((((uint64_t)client_frames * (uint64_t)drv->jack_sample_rate) +
-                 (uint64_t)drv->client_sample_rate - 1ULL) /
-                (uint64_t)drv->client_sample_rate);
+  return (long)((((uint64_t)client_frames * (uint64_t)jack_rate) +
+                 (uint64_t)client_rate - 1ULL) /
+                (uint64_t)client_rate);
 }
 
 static long JACK_get_required_free_frames(jack_driver_t *drv, int client_frames)
@@ -2829,15 +3378,21 @@ static long JACK_get_required_free_frames(jack_driver_t *drv, int client_frames)
 
 int JACK_get_ringbuffer_free_frames(jack_driver_t *drv)
 {
-  if (!drv || drv->pPlayPtr == NULL)
+  int valid = 0;
+
+  if (!drv)
     return 0;
 
   unsigned long jack_frame_size = drv->bytes_per_jack_output_frame;
   if (jack_frame_size == 0)
     return 0;
 
+  const size_t write_space = JACK_PlayWriteSpace(drv, &valid);
+  if (!valid)
+    return 0;
+
   unsigned long jack_frames =
-      (unsigned long)(jack_ringbuffer_write_space(drv->pPlayPtr) / jack_frame_size);
+      (unsigned long)(write_space / jack_frame_size);
   unsigned long client_frames =
       JACK_RescaleJackFramesToClientFramesFloor(drv, jack_frames);
 
@@ -2848,7 +3403,9 @@ int JACK_get_ringbuffer_free_frames(jack_driver_t *drv)
 
 long JACK_get_ringbuffer_used(jack_driver_t *drv)
 {
-  if (!drv || drv->pPlayPtr == NULL)
+  int valid = 0;
+
+  if (!drv)
     return 0;
 
   unsigned long jack_frame_size = drv->bytes_per_jack_output_frame;
@@ -2856,8 +3413,12 @@ long JACK_get_ringbuffer_used(jack_driver_t *drv)
   if (jack_frame_size == 0)
     return 0;
 
+  const size_t read_space = JACK_PlayReadSpace(drv, &valid);
+  if (!valid)
+    return 0;
+
   unsigned long jack_frames =
-      (unsigned long)(jack_ringbuffer_read_space(drv->pPlayPtr) / jack_frame_size);
+      (unsigned long)(read_space / jack_frame_size);
   unsigned long client_frames =
       JACK_RescaleJackFramesToClientFramesFloor(drv, jack_frames);
 
@@ -2868,11 +3429,19 @@ long JACK_get_ringbuffer_used(jack_driver_t *drv)
 
 int JACK_get_ringbuffer_size(jack_driver_t *drv)
 {
-  if (!drv || drv->pPlayPtr == NULL || drv->bytes_per_jack_output_frame == 0)
+  if (!drv || drv->bytes_per_jack_output_frame == 0)
+    return 0;
+
+  pthread_mutex_lock(&drv->handle_mutex);
+  jack_ringbuffer_t *play = (jack_ringbuffer_t *)drv->pPlayPtr;
+  const size_t rb_size = play ? play->size : 0;
+  pthread_mutex_unlock(&drv->handle_mutex);
+
+  if (rb_size == 0)
     return 0;
 
   unsigned long jack_frames =
-      (unsigned long)(drv->pPlayPtr->size / drv->bytes_per_jack_output_frame);
+      (unsigned long)(rb_size / drv->bytes_per_jack_output_frame);
   unsigned long client_frames =
       JACK_RescaleJackFramesToClientFramesFloor(drv, jack_frames);
 
@@ -2922,22 +3491,26 @@ void JACK_ResetBuffer(int deviceID)
 {
   jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
 
-  if (drv && drv->pPlayPtr)
-    jack_ringbuffer_reset(drv->pPlayPtr);
+  if (!drv || !JACK_LockIO(drv))
+    return;
+
+  if (drv->allocated)
+    JACK_FlushPlaybackLocked(drv);
+
+  pthread_mutex_unlock(&drv->mutex);
 }
 
 void JACK_ResetInputBuffer(int deviceID)
 {
   jack_driver_t *drv = JACK_GetDriverRaw(deviceID);
 
-  if (drv && drv->pRecPtr)
-    jack_ringbuffer_reset(drv->pRecPtr);
+  if (!drv || !JACK_LockIO(drv))
+    return;
 
-  if (drv)
-  {
-    JACK_ResetSwrContext(drv->swr_in_ctx);
-    atomic_exchange_ulong(&drv->captured_client_bytes, 0);
-  }
+  if (drv->allocated)
+    JACK_FlushCaptureLocked(drv);
+
+  pthread_mutex_unlock(&drv->mutex);
 }
 
 long JACK_GetSampleRate(int deviceID)
@@ -2972,7 +3545,7 @@ long JACK_GetPeriodSize(int deviceID)
   if (!drv)
     return 0;
 
-  return drv->jack_buffer_size;
+  return atomic_load_long(&drv->jack_buffer_size);
 }
 
 int JACK_GetClientToJackFrames(int deviceID, int client_frames)
@@ -3007,6 +3580,12 @@ long JACK_GetRingBufferUsed(int deviceID)
   return return_val;
 }
 
+/*
+ * Release everything the process thread may use. Only called when no JACK
+ * client is active for drv (after jack_client_close or before the first
+ * open), with drv->mutex held or during JACK_Init.
+ * jackd_died is left alone: the reconnect logic depends on it.
+ */
 static void JACK_CleanupDriver(jack_driver_t *drv)
 {
   if (!drv)
@@ -3016,8 +3595,37 @@ static void JACK_CleanupDriver(jack_driver_t *drv)
   atomic_exchange_int(&drv->in_use, FALSE);
   atomic_exchange_int(&drv->cb_active, FALSE);
   atomic_exchange_int(&drv->input_passthrough, FALSE);
+  atomic_store_int(&drv->rt_enabled, FALSE);
+
+  /* detach the client and rings from observers before freeing them */
+  pthread_mutex_lock(&drv->handle_mutex);
 
   drv->client = NULL;
+
+  jack_ringbuffer_t *old_play_ptr =
+      (jack_ringbuffer_t *)atomic_exchange_ptr((uintptr_t *)&drv->pPlayPtr, (uintptr_t)NULL);
+  drv->pPlayPtr_size = 0;
+
+  jack_ringbuffer_t *old_rec_ptr =
+      (jack_ringbuffer_t *)atomic_exchange_ptr((uintptr_t *)&drv->pRecPtr, (uintptr_t)NULL);
+  drv->pRecPtr_size = 0;
+
+  pthread_mutex_unlock(&drv->handle_mutex);
+
+  if (old_play_ptr)
+    jack_ringbuffer_free(old_play_ptr);
+
+  if (old_rec_ptr)
+    jack_ringbuffer_free(old_rec_ptr);
+
+  JACK_ReclaimRetiredRingbuffers(drv, 1);
+  drv->retired_full_warned = FALSE;
+
+  atomic_store_int(&drv->resize_pending, FALSE);
+  atomic_store_int(&drv->srate_pending, FALSE);
+  atomic_store_int(&drv->xrun_pending, 0);
+  atomic_store_uint(&drv->play_flush_req, 0);
+  atomic_store_uint(&drv->play_flush_ack, 0);
 
   if (drv->swr_ctx)
   {
@@ -3045,33 +3653,8 @@ static void JACK_CleanupDriver(jack_driver_t *drv)
   }
   drv->input_resample_buf_frames = 0;
 
-  jack_ringbuffer_t *old_play_ptr =
-      (jack_ringbuffer_t *)atomic_exchange_ptr((uintptr_t *)&drv->pPlayPtr, (uintptr_t)NULL);
-
-  if (old_play_ptr)
-    jack_ringbuffer_free(old_play_ptr);
-
-  drv->pPlayPtr_size = 0;
-
-  jack_ringbuffer_t *old_rec_ptr =
-      (jack_ringbuffer_t *)atomic_exchange_ptr((uintptr_t *)&drv->pRecPtr, (uintptr_t)NULL);
-
-  if (old_rec_ptr)
-    jack_ringbuffer_free(old_rec_ptr);
-
-  drv->pRecPtr_size = 0;
-
-  for (unsigned int i = 0; i < drv->retired_ringbuffer_count; i++)
-  {
-    if (drv->retired_ringbuffers[i])
-      jack_ringbuffer_free(drv->retired_ringbuffers[i]);
-    drv->retired_ringbuffers[i] = NULL;
-  }
-  drv->retired_ringbuffer_count = 0;
-
   drv->jack_sample_rate = 0;
-  drv->jack_buffer_size = 0;
-  drv->jackd_died = FALSE;
+  atomic_store_long(&drv->jack_buffer_size, 0);
 
   drv->output_sample_rate_ratio = 1.0;
   drv->input_sample_rate_ratio = 1.0;
@@ -3112,6 +3695,10 @@ void JACK_Init(void)
     {
       ERR("Failed to initialize device mutex for device %d", x);
     }
+    if (pthread_mutex_init(&drv->handle_mutex, NULL) != 0)
+    {
+      ERR("Failed to initialize device handle mutex for device %d", x);
+    }
 
     drv->deviceID = x;
     drv->volumeEffectType = LINEAR;
@@ -3127,18 +3714,17 @@ void JACK_Init(void)
     JACK_ResetFromDriver(drv);
   }
 
+  pthread_mutex_lock(&client_name_mutex);
   client_name = NULL;
+  pthread_mutex_unlock(&client_name_mutex);
   JACK_SetClientName((char*)"bio2jack");
 
 }
 
 void JACK_SetClientName(char *name)
 {
-  if (client_name)
-  {
-    free(client_name);
-    client_name = NULL;
-  }
+  char *new_name = NULL;
+  char *old_name;
 
   if (name && strlen(name) > 0)
   {
@@ -3147,26 +3733,38 @@ void JACK_SetClientName(char *name)
 
     int alloc_size = (name_len >= max_jack_size) ? max_jack_size : (name_len + 1);
 
-    client_name = (char *)vj_calloc(alloc_size * sizeof(char));
+    new_name = (char *)vj_calloc(alloc_size * sizeof(char));
 
-    if (client_name)
+    if (new_name)
     {
-      snprintf(client_name, alloc_size, "%s", name);
+      snprintf(new_name, alloc_size, "%s", name);
     }
     else
     {
       veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO] Unable to allocate %d bytes for JACK client_name", alloc_size);
     }
   }
+
+  pthread_mutex_lock(&client_name_mutex);
+  old_name = client_name;
+  client_name = new_name;
+  pthread_mutex_unlock(&client_name_mutex);
+
+  if (old_name)
+    free(old_name);
 }
 
 void JACK_FreeClientName(void)
 {
-  if (client_name)
-  {
-    free(client_name);
-    client_name = NULL;
-  }
+  char *old_name;
+
+  pthread_mutex_lock(&client_name_mutex);
+  old_name = client_name;
+  client_name = NULL;
+  pthread_mutex_unlock(&client_name_mutex);
+
+  if (old_name)
+    free(old_name);
 }
 
 long JACK_OutputStatus(int deviceID, long *sec, long *nsec)

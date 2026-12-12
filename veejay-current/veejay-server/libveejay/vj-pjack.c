@@ -25,6 +25,7 @@
 #include <bio2jack/bio2jack.h>
 #include <libel/vj-el.h>
 #include <veejaycore/vj-msg.h>
+#include <veejaycore/atomic.h>
 #include "vj-jack.h"
 
 #include <time.h>
@@ -96,10 +97,46 @@ static void vj_jack_capture_open_record_failure_locked(long now_ms)
                delay_ms);
 }
 
-static int driver = -1;
-static int driver_open = 0;
-static int driver_input_channels = 0;
-static int driver_output_channels = 0;
+/*
+ * The device is opened / closed by the playback setup and by the audio-sync
+ * and beat threads, while the producer and readers use it concurrently.
+ * Open/close/initialize are serialised on vj_jack_lifecycle_mutex. The play,
+ * read and query paths never take it: they read the state below atomically
+ * and bio2jack itself rejects calls on a device that was closed meanwhile.
+ * driver_open is published last on open and cleared first on close.
+ */
+static pthread_mutex_t vj_jack_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static volatile int driver = -1;
+static volatile int driver_open = 0;
+static volatile int driver_input_channels = 0;
+static volatile int driver_output_channels = 0;
+
+/* device id when open, -1 otherwise */
+static inline int _vj_jack_dev(void)
+{
+    if(!atomic_load_int(&driver_open))
+        return -1;
+    return atomic_load_int(&driver);
+}
+
+/* device id when open with input ports, -1 otherwise */
+static inline int _vj_jack_in_dev(void)
+{
+    int dev = _vj_jack_dev();
+    if(dev < 0 || atomic_load_int(&driver_input_channels) <= 0)
+        return -1;
+    return dev;
+}
+
+/* device id when open with output ports, -1 otherwise */
+static inline int _vj_jack_out_dev(void)
+{
+    int dev = _vj_jack_dev();
+    if(dev < 0 || atomic_load_int(&driver_output_channels) <= 0)
+        return -1;
+    return dev;
+}
 
 extern void veejay_msg(int type, const char format[], ...);
 
@@ -112,17 +149,18 @@ static int _vj_jack_bits_per_channel(int bytes_per_frame, int audio_channels)
 
 static void _vj_jack_clear_open_state(void)
 {
-    driver = -1;
-    driver_open = 0;
-    driver_input_channels = 0;
-    driver_output_channels = 0;
+    atomic_store_int(&driver_open, 0);
+    atomic_store_int(&driver, -1);
+    atomic_store_int(&driver_input_channels, 0);
+    atomic_store_int(&driver_output_channels, 0);
 }
 
-static void _vj_jack_set_open_state(int input_channels, int output_channels)
+static void _vj_jack_set_open_state(int dev, int input_channels, int output_channels)
 {
-    driver_open = 1;
-    driver_input_channels = input_channels;
-    driver_output_channels = output_channels;
+    atomic_store_int(&driver, dev);
+    atomic_store_int(&driver_input_channels, input_channels);
+    atomic_store_int(&driver_output_channels, output_channels);
+    atomic_store_int(&driver_open, 1);
 }
 
 static void _vj_jack_report_open_error(int err,
@@ -188,13 +226,20 @@ void vj_jack_capture_open_reset(void)
 
 int vj_jack_initialize(void)
 {
+    pthread_mutex_lock(&vj_jack_lifecycle_mutex);
     JACK_Init();
-    JACK_SetClientName("veejay");
-    _vj_jack_clear_open_state();
+    /* never forget (and leak) a device another thread has open */
+    if(!atomic_load_int(&driver_open))
+    {
+        JACK_SetClientName("veejay");
+        _vj_jack_clear_open_state();
+    }
+    pthread_mutex_unlock(&vj_jack_lifecycle_mutex);
     return 0;
 }
-static int _vj_jack_start_ex(int *dri,
-                             int bytes_per_frame,
+
+/* called with vj_jack_lifecycle_mutex held */
+static int _vj_jack_start_ex(int bytes_per_frame,
                              long audio_rate,
                              int audio_channels,
                              int input_channels,
@@ -205,6 +250,7 @@ static int _vj_jack_start_ex(int *dri,
 {
     int bpc = _vj_jack_bits_per_channel(bytes_per_frame, audio_channels);
     unsigned long rate = (unsigned long)audio_rate;
+    int dev = -1;
     int err;
 
     if(bpc <= 0)
@@ -212,7 +258,7 @@ static int _vj_jack_start_ex(int *dri,
 
     JACK_SetPortConnectionMode(connect_mode);
 
-    err = JACK_OpenEx(dri, bpc, &rate,
+    err = JACK_OpenEx(&dev, bpc, &rate,
                       (unsigned int)input_channels,
                       (unsigned int)output_channels,
                       NULL,
@@ -220,57 +266,58 @@ static int _vj_jack_start_ex(int *dri,
                       jack_port_flags,
                       SPVF);
 
-    if(err == ERR_RATE_MISMATCH)
-    {
-        JACK_Close(*dri);
-        rate = (unsigned long)audio_rate;
-
-        JACK_SetPortConnectionMode(connect_mode);
-
-        err = JACK_OpenEx(dri, bpc, &rate,
-                          (unsigned int)input_channels,
-                          (unsigned int)output_channels,
-                          NULL,
-                          0,
-                          jack_port_flags,
-                          SPVF);
-    }
-
     if(err != ERR_SUCCESS)
     {
+        /* JACK_OpenEx releases everything it allocated on failure */
         _vj_jack_report_open_error(err, audio_rate, input_channels, output_channels);
-        JACK_Close(*dri);
         _vj_jack_clear_open_state();
         return 0;
     }
 
-    _vj_jack_set_open_state(input_channels, output_channels);
+    _vj_jack_set_open_state(dev, input_channels, output_channels);
     return 1;
 }
 
-int vj_jack_stop(void)
+/* called with vj_jack_lifecycle_mutex held */
+static int _vj_jack_stop_locked(void)
 {
-    if(!driver_open || driver < 0)
+    int dev = atomic_load_int(&driver);
+
+    if(!atomic_load_int(&driver_open) || dev < 0)
     {
         _vj_jack_clear_open_state();
         return 1;
     }
 
-    JACK_SetInputPassthrough(driver, 0);
+    /* unpublish first; JACK_Close waits for a JACK_Write / JACK_Read in flight */
+    _vj_jack_clear_open_state();
 
-    if(JACK_GetState(driver) == PLAYING)
-        JACK_SetState(driver, STOPPED);
+    JACK_SetInputPassthrough(dev, 0);
 
-    JACK_Reset(driver);
+    if(JACK_GetState(dev) == PLAYING)
+        JACK_SetState(dev, STOPPED);
 
-    if(JACK_Close(driver))
+    JACK_Reset(dev);
+
+    if(JACK_Close(dev))
         veejay_msg(2, "[AUDIO] Error closing jack device");
 
-    _vj_jack_clear_open_state();
     return 1;
 }
 
-static int _vj_jack_start(int *dri, int bytes_per_frame, long audio_rate, int audio_channels, double SPVF)
+int vj_jack_stop(void)
+{
+    int ret;
+
+    pthread_mutex_lock(&vj_jack_lifecycle_mutex);
+    ret = _vj_jack_stop_locked();
+    pthread_mutex_unlock(&vj_jack_lifecycle_mutex);
+
+    return ret;
+}
+
+/* called with vj_jack_lifecycle_mutex held */
+static int _vj_jack_start(int bytes_per_frame, long audio_rate, int audio_channels, double SPVF)
 {
     int input_channels = 2;
 
@@ -278,7 +325,6 @@ static int _vj_jack_start(int *dri, int bytes_per_frame, long audio_rate, int au
         return 0;
 
     return _vj_jack_start_ex(
-        dri,
         bytes_per_frame,
         audio_rate,
         audio_channels,
@@ -297,16 +343,19 @@ int vj_jack_init(editlist *el)
     if (!el)
         return 0;
 
-    if (driver_open)
-        vj_jack_stop();
+    pthread_mutex_lock(&vj_jack_lifecycle_mutex);
+
+    if (atomic_load_int(&driver_open))
+        _vj_jack_stop_locked();
 
     ok = _vj_jack_start(
-        &driver,
         el->audio_bps,
         el->audio_rate,
         el->audio_chans,
         1.0 / (double)el->video_fps
     );
+
+    pthread_mutex_unlock(&vj_jack_lifecycle_mutex);
 
     if (ok)
         vj_jack_capture_open_reset();
@@ -321,11 +370,12 @@ int vj_jack_init_input(editlist *el)
     if (!el)
         return 0;
 
-    if (driver_open)
-        vj_jack_stop();
+    pthread_mutex_lock(&vj_jack_lifecycle_mutex);
+
+    if (atomic_load_int(&driver_open))
+        _vj_jack_stop_locked();
 
     ok = _vj_jack_start_ex(
-        &driver,
         el->audio_bps,
         el->audio_rate,
         el->audio_chans,
@@ -335,6 +385,8 @@ int vj_jack_init_input(editlist *el)
         1.0 / (double)el->video_fps,
         CONNECT_NONE
     );
+
+    pthread_mutex_unlock(&vj_jack_lifecycle_mutex);
 
     if (ok)
         vj_jack_capture_open_reset();
@@ -349,11 +401,12 @@ int vj_jack_init_duplex(editlist *el)
     if (!el)
         return 0;
 
-    if (driver_open)
-        vj_jack_stop();
+    pthread_mutex_lock(&vj_jack_lifecycle_mutex);
+
+    if (atomic_load_int(&driver_open))
+        _vj_jack_stop_locked();
 
     ok = _vj_jack_start_ex(
-        &driver,
         el->audio_bps,
         el->audio_rate,
         el->audio_chans,
@@ -363,6 +416,8 @@ int vj_jack_init_duplex(editlist *el)
         1.0 / (double)el->video_fps,
         CONNECT_OUTPUT
     );
+
+    pthread_mutex_unlock(&vj_jack_lifecycle_mutex);
 
     if (ok)
         vj_jack_capture_open_reset();
@@ -384,8 +439,15 @@ int vj_jack_init_capture(int input_channels,
     if (bits_per_channel != 8 && bits_per_channel != 16)
         bits_per_channel = 16;
 
-    if (driver_open)
-        return driver_input_channels > 0;
+    /* lock order: vj_jack_lifecycle_mutex, then capture_open_mutex */
+    pthread_mutex_lock(&vj_jack_lifecycle_mutex);
+
+    if (atomic_load_int(&driver_open))
+    {
+        ok = atomic_load_int(&driver_input_channels) > 0;
+        pthread_mutex_unlock(&vj_jack_lifecycle_mutex);
+        return ok;
+    }
 
     pthread_mutex_lock(&capture_open_mutex);
 
@@ -394,6 +456,7 @@ int vj_jack_init_capture(int input_channels,
     if (!vj_jack_capture_open_allowed_locked(now_ms))
     {
         pthread_mutex_unlock(&capture_open_mutex);
+        pthread_mutex_unlock(&vj_jack_lifecycle_mutex);
         return 0;
     }
 
@@ -402,7 +465,6 @@ int vj_jack_init_capture(int input_channels,
     bytes_per_frame = input_channels * ((int)bits_per_channel / 8);
 
     ok = _vj_jack_start_ex(
-        &driver,
         bytes_per_frame,
         0,
         input_channels,
@@ -423,6 +485,7 @@ int vj_jack_init_capture(int input_channels,
     capture_open_quiet = 0;
 
     pthread_mutex_unlock(&capture_open_mutex);
+    pthread_mutex_unlock(&vj_jack_lifecycle_mutex);
 
     return ok;
 }
@@ -436,50 +499,57 @@ int vj_jack_update_buffer(uint8_t *buff, int bps, int num_channels, int buf_len)
 
 int vj_jack_get_client_samplerate(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetSampleRate(driver);
+    return JACK_GetSampleRate(dev);
 }
 
 int vj_jack_start(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    JACK_SetState(driver, PLAYING);
+    JACK_SetState(dev, PLAYING);
     return 1;
 }
 
 long vj_jack_underruns(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetUnderruns(driver);
+    return JACK_GetUnderruns(dev);
 }
 
 long vj_jack_input_overruns(void)
 {
-    if(!driver_open || driver_input_channels <= 0)
+    int dev = _vj_jack_in_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetInputOverruns(driver);
+    return JACK_GetInputOverruns(dev);
 }
 
 int vj_jack_xrun_flag(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    return JACK_XRUNHandled(driver);
+    return JACK_XRUNHandled(dev);
 }
 
 void vj_jack_enable(void)
 {
-    if(driver_open)
-        JACK_SetState(driver, PLAYING);
+    int dev = _vj_jack_dev();
+    if(dev >= 0)
+        JACK_SetState(dev, PLAYING);
 }
 
 void vj_jack_disable(void)
 {
-    if(driver_open)
-        JACK_SetState(driver, STOPPED);
+    int dev = _vj_jack_dev();
+    if(dev >= 0)
+        JACK_SetState(dev, STOPPED);
 }
 
 int vj_jack_c_play(void *data, int len, int entry)
@@ -490,36 +560,34 @@ int vj_jack_c_play(void *data, int len, int entry)
     return 0;
 }
 
+/*
+ * Returns the number of client frames accepted. 0 is back-pressure (ring
+ * full, block too large, device busy reconnecting): the caller retries
+ * later, so it is neither logged nor treated as a failure.
+ */
 int vj_jack_play(void *data, int len)
 {
-    int frames;
-    if(!driver_open || driver_output_channels <= 0 || !data || len <= 0)
+    long frames;
+    int dev = _vj_jack_out_dev();
+    if(dev < 0 || !data || len <= 0)
         return 0;
-    frames = JACK_Write(driver, data, (unsigned long)len);
-    if(frames == 0 && JACK_GetState(driver) == PLAYING)
-    {
-        vj_jack_disable();
-        veejay_msg(0, "[AUDIO] Error writing to JACK!");
-    }
-    return frames;
+    frames = JACK_Write(dev, data, (unsigned long)len);
+    if(frames < 0)
+        veejay_msg(0, "[AUDIO] Error writing to JACK (%ld)", frames);
+    return (int)frames;
 }
 
 int vj_jack_play2(void *data, int len)
 {
-    int res;
-    if(!driver_open || driver_output_channels <= 0 || !data || len <= 0)
-        return 0;
-    res = JACK_Write(driver, data, (unsigned long)len);
-    if(res == 0 && JACK_GetState(driver) == PLAYING)
-        vj_jack_disable();
-    return res;
+    return vj_jack_play(data, len);
 }
 
 int vj_jack_read(void *data, int len)
 {
-    if(!driver_open || driver_input_channels <= 0 || !data || len <= 0)
+    int dev = _vj_jack_in_dev();
+    if(dev < 0 || !data || len <= 0)
         return 0;
-    return (int)JACK_Read(driver, data, (unsigned long)len);
+    return (int)JACK_Read(dev, data, (unsigned long)len);
 }
 
 int vj_jack_capture_read(void *data, int len)
@@ -529,50 +597,57 @@ int vj_jack_capture_read(void *data, int len)
 
 int vj_jack_get_rate(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetSampleRateJack(driver);
+    return JACK_GetSampleRateJack(dev);
 }
 
 int vj_jack_set_volume(int volume)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_SetAllVolume(driver, (unsigned int)volume) == 0 ? 1 : 0;
+    return JACK_SetAllVolume(dev, (unsigned int)volume) == 0 ? 1 : 0;
 }
 
 void vj_jack_flush(void)
 {
-    if(driver_open)
-        JACK_Flush(driver);
+    int dev = _vj_jack_dev();
+    if(dev >= 0)
+        JACK_Flush(dev);
 }
 
 int vj_jack_pause(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    JACK_SetState(driver, PAUSED);
+    JACK_SetState(dev, PAUSED);
     return 1;
 }
 
 int vj_jack_resume(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    JACK_SetState(driver, PLAYING);
+    JACK_SetState(dev, PLAYING);
     return 1;
 }
 
 int vj_jack_get_space(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetBytesFreeSpace(driver);
+    return JACK_GetBytesFreeSpace(dev);
 }
 
 long vj_jack_get_status(long int *sec, long int *nsec)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
     {
         if(sec)
             *sec = 0;
@@ -580,199 +655,223 @@ long vj_jack_get_status(long int *sec, long int *nsec)
             *nsec = 0;
         return 0;
     }
-    return JACK_OutputStatus(driver, sec, nsec);
+    return JACK_OutputStatus(dev, sec, nsec);
 }
 
 double vj_jack_get_played_position(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0.0;
-    return (double)JACK_GetPosition(driver, MILLISECONDS, PLAYED) / 1000.0;
+    return (double)JACK_GetPosition(dev, MILLISECONDS, PLAYED) / 1000.0;
 }
 
 unsigned long vj_jack_get_played_frames(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetPlayedFramesFromDriver(driver);
+    return JACK_GetPlayedFramesFromDriver(dev);
 }
 
 double vj_jack_get_clock_time(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0.0;
-    return JACK_GetClockTime(driver);
+    return JACK_GetClockTime(dev);
 }
 
 long vj_jack_get_written_frames(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetPosition(driver, BYTES, FRAMES_WRITTEN_TO_JACK);
+    return JACK_GetPosition(dev, BYTES, FRAMES_WRITTEN_TO_JACK);
 }
 
 void vj_jack_reset(void)
 {
-    if(driver_open && driver_output_channels > 0)
-        JACK_ResetBuffer(driver);
+    int dev = _vj_jack_out_dev();
+    if(dev >= 0)
+        JACK_ResetBuffer(dev);
 }
 
 void vj_jack_reset_input(void)
 {
-    if(driver_open && driver_input_channels > 0)
-        JACK_ResetInputBuffer(driver);
+    int dev = _vj_jack_in_dev();
+    if(dev >= 0)
+        JACK_ResetInputBuffer(dev);
 }
 
 int vj_jack_is_starving(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_BufferIsStarving(driver);
+    return JACK_BufferIsStarving(dev);
 }
 
 int vj_jack_get_period_size(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetPeriodSize(driver);
+    return JACK_GetPeriodSize(dev);
 }
 
 int vj_jack_get_ringbuffer_frames_free(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetRingBufferFreeFrames(driver);
+    return JACK_GetRingBufferFreeFrames(dev);
 }
 
 int vj_jack_get_ringbuffer_size(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetRingBufferSize(driver);
+    return JACK_GetRingBufferSize(dev);
 }
 
 long vj_jack_get_ringbuffer_used(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetRingBufferUsed(driver);
+    return JACK_GetRingBufferUsed(dev);
 }
 
 int vj_jack_client_to_jack_frames(int client_frames)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return client_frames;
-    return JACK_GetClientToJackFrames(driver, client_frames);
+    return JACK_GetClientToJackFrames(dev, client_frames);
 }
 
 long vj_jack_get_required_free_frames(int client_frames)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetRequiredFreeFrames(driver, client_frames);
+    return JACK_GetRequiredFreeFrames(dev, client_frames);
 }
 
 unsigned long vj_jack_get_bytes_per_frame(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetBytesPerOutputFrame(driver);
+    return JACK_GetBytesPerOutputFrame(dev);
 }
 
 unsigned long vj_jack_get_bytes_per_input_frame(void)
 {
-    if(!driver_open || driver_input_channels <= 0)
+    int dev = _vj_jack_in_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetBytesPerInputFrame(driver);
+    return JACK_GetBytesPerInputFrame(dev);
 }
 
 unsigned long vj_jack_get_input_bytes_per_second(void)
 {
-    if(!driver_open || driver_input_channels <= 0)
+    int dev = _vj_jack_in_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetInputBytesPerSecond(driver);
+    return JACK_GetInputBytesPerSecond(dev);
 }
 
 long vj_jack_get_bytes_stored_from_driver(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetBytesStored(driver);
+    return JACK_GetBytesStored(dev);
 }
 
 long vj_jack_get_input_bytes_stored(void)
 {
-    if(!driver_open || driver_input_channels <= 0)
+    int dev = _vj_jack_in_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetInputBytesStored(driver);
+    return JACK_GetInputBytesStored(dev);
 }
 
 int vj_jack_is_stopped(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 1;
-    return JACK_GetState(driver) == STOPPED;
+    return JACK_GetState(dev) == STOPPED;
 }
 
 int vj_jack_is_playing(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetState(driver) == PLAYING;
+    return JACK_GetState(dev) == PLAYING;
 }
 
 int vj_jack_is_callback_active(void)
 {
-    if(!driver_open)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return CLOSED;
-    return JACK_GetCallbackActive(driver);
+    return JACK_GetCallbackActive(dev);
 }
 
 double vj_jack_get_total_latency(void)
 {
-    if(!driver_open || driver_output_channels <= 0)
+    int dev = _vj_jack_out_dev();
+    if(dev < 0)
         return 0.0;
-    return JACK_GetTotalLatency(driver);
+    return JACK_GetTotalLatency(dev);
 }
 
 void vj_jack_set_input_passthrough(int enabled)
 {
-    if(driver_open && driver >= 0) {
+    int dev = _vj_jack_dev();
+    if(dev >= 0) {
         int on = enabled ? 1 : 0;
-        JACK_SetInputPassthrough(driver, on);
+        JACK_SetInputPassthrough(dev, on);
     }
 }
 
 int vj_jack_get_input_passthrough(void)
 {
-    if(!driver_open || driver < 0)
+    int dev = _vj_jack_dev();
+    if(dev < 0)
         return 0;
-    return JACK_GetInputPassthrough(driver);
+    return JACK_GetInputPassthrough(dev);
 }
 
 int vj_jack_is_running(void)
 {
-    return driver_open;
+    return atomic_load_int(&driver_open);
 }
 
 int vj_jack_has_input(void)
 {
-    return driver_open && driver_input_channels > 0;
+    return _vj_jack_in_dev() >= 0;
 }
 
 int vj_jack_has_output(void)
 {
-    return driver_open && driver_output_channels > 0;
+    return _vj_jack_out_dev() >= 0;
 }
 
 int vj_jack_get_input_channels(void)
 {
-    return driver_input_channels;
+    return atomic_load_int(&driver_input_channels);
 }
 
 int vj_jack_get_output_channels(void)
 {
-    return driver_output_channels;
+    return atomic_load_int(&driver_output_channels);
 }
 
 #endif
