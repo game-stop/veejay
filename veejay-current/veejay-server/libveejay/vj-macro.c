@@ -775,7 +775,6 @@ void vj_macro_load( void *ptr, xmlDocPtr doc, xmlNodePtr cur)
 void vj_macro_init(void)
 {
     veejay_memset( vvm_,1, sizeof(vvm_));
-    vvm_[VIMS_MACRO] = 0;
     vvm_[VIMS_TRACK_LIST] = 0;
     vvm_[VIMS_RGB24_IMAGE] = 0;
     vvm_[VIMS_SET_SAMPLE_START] =0;
@@ -828,8 +827,6 @@ void vj_macro_init(void)
     vvm_[VIMS_PREVIEW_BW]=0;
     vvm_[VIMS_FRONTBACK]=0;
     vvm_[VIMS_PROJECTION] = 0;
-	vvm_[VIMS_DEL_MACRO] = 0;
-	vvm_[VIMS_PUT_MACRO] = 0;
 	vvm_[VIMS_QUIT] = 0;
 }
 

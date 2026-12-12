@@ -2611,7 +2611,6 @@ static int vj_pattern_command_allowed(int id)
         VIMS_SEQUENCE_LIST_ALL
     };
     static const int automation_ids[] = {
-        VIMS_MACRO, VIMS_CLEAR_MACRO_BANK, VIMS_MACRO_SELECT,
         VIMS_BUNDLE, VIMS_BUNDLE_ADD, VIMS_BUNDLE_DEL,
         VIMS_BUNDLE_FILE, VIMS_BUNDLE_SAVE, VIMS_BUNDLE_CAPTURE,
         VIMS_BUNDLE_START, VIMS_BUNDLE_END, VIMS_BUNDLE_ATTACH_KEY
