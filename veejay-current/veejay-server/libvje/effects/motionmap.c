@@ -71,7 +71,6 @@ typedef struct {
     int activity_decay;
     int last_act_decay;
     int64_t activity_level;
-    int64_t *activity_partials;
 } motionmap_t;
 
 static inline int clampi(int v, int lo, int hi)
@@ -185,7 +184,6 @@ void motionmap_free(void *ptr)
         return;
 
     free(mm->region);
-    free(mm->activity_partials);
     free(mm);
 }
 
@@ -216,13 +214,6 @@ void *motionmap_malloc(int w, int h)
     mm->current_his_len = HIS_DEFAULT;
     mm->current_decay = HIS_DEFAULT;
     mm->last_act_decay = -1;
-    mm->activity_partials = (int64_t *) vj_calloc(
-        sizeof(int64_t) * (size_t)omp_get_max_threads());
-    if(!mm->activity_partials) {
-        free(mm->region);
-        free(mm);
-        return NULL;
-    }
     mm->is_initialized = 1;
 
     veejay_msg(2, "This is 'Motion Mapping'");
@@ -402,8 +393,10 @@ static int32_t motionmap_calc_diff(motionmap_t *mm,
                                       int len,
                                       int threshold)
 {
-    const int tid = omp_get_thread_num();
     int64_t level = 0;
+
+#pragma omp single
+    mm->activity_level = 0;
 
 #pragma omp for schedule(static)
     for(int i = 0; i < len; i++) {
@@ -427,15 +420,9 @@ static int32_t motionmap_calc_diff(motionmap_t *mm,
         level += out;
     }
 
-    mm->activity_partials[tid] = level;
-#pragma omp single
-    {
-        int64_t total = 0;
-        const int worker_count = omp_get_num_threads();
-        for(int i = 0; i < worker_count; i++)
-            total += mm->activity_partials[i];
-        mm->activity_level = total;
-    }
+#pragma omp atomic
+    mm->activity_level += level;
+#pragma omp barrier
 
     return (int32_t)(mm->activity_level >> 8);
 }

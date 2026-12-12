@@ -3929,89 +3929,89 @@ static void genv_changed( int num, int value, const char *selected )
 
 void	on_slider_p0_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 0, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 0, fx_slider_param_value(w) );
 }
 void	on_slider_p1_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 1, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 1, fx_slider_param_value(w) );
 }
 void	on_slider_p2_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 2, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 2, fx_slider_param_value(w) );
 }
 
 void	on_slider_p3_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 3, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 3, fx_slider_param_value(w) );
 }
 void	on_slider_p4_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 4, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 4, fx_slider_param_value(w) );
 }
 
 void	on_slider_p5_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-		SLIDER_CHANGED( 5, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 5, fx_slider_param_value(w) );
 }
 void	on_slider_p6_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 6, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 6, fx_slider_param_value(w) );
 }
 
 void	on_slider_p7_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 7, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 7, fx_slider_param_value(w) );
 }
 
 void	on_slider_p8_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 8, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 8, fx_slider_param_value(w) );
 }
 
 void	on_slider_p9_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 9, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 9, fx_slider_param_value(w) );
 }
 
 void	on_slider_p10_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 10, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 10, fx_slider_param_value(w) );
 }
 void	on_slider_p11_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 11, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 11, fx_slider_param_value(w) );
 }
 void	on_slider_p12_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 12, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 12, fx_slider_param_value(w) );
 }
 void	on_slider_p13_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 13, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 13, fx_slider_param_value(w) );
 }
 void	on_slider_p14_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 14, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 14, fx_slider_param_value(w) );
 }
 void	on_slider_p15_value_changed(GtkWidget *w, gpointer user_data)
 {
-  GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-	SLIDER_CHANGED( 15, (gint)gtk_adjustment_get_value (a) );
+    (void) user_data;
+    SLIDER_CHANGED( 15, fx_slider_param_value(w) );
 }
 
 void    on_inc_p0_clicked(GtkWidget *w, gpointer user_data)
@@ -7171,6 +7171,31 @@ static inline int clamp_int_to_range(int v, int lo, int hi)
     return v;
 }
 
+static int curve_log_active(void)
+{
+    return (curve_log_button_ &&
+            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(curve_log_button_))) ? 1 : 0;
+}
+
+/* keyframe curve type on the wire: base type, plus 10 for log interpolation */
+static int curve_selected_wire_type(void);
+
+void on_curve_log_toggled(GtkWidget *widget, gpointer user_data)
+{
+    (void) user_data;
+
+    if (!info || !info->curve)
+        return;
+
+    gtk3_curve_set_log_scale(info->curve,
+                             gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)));
+
+    if (info->status_lock || info->parameter_lock || !info->selected_slot)
+        return;
+
+    curve_editor_mark_local_dirty();
+}
+
 static Gtk3CurveType curve_selected_type(void)
 {
     if (is_button_toggled("curve_typefreehand"))
@@ -7188,6 +7213,14 @@ static Gtk3CurveType curve_selected_type(void)
     }
 
     return GTK3_CURVE_TYPE_LINEAR;
+}
+
+static int curve_selected_wire_type(void)
+{
+    const Gtk3CurveType type = curve_selected_type();
+    if (type == GTK3_CURVE_TYPE_FREE)
+        return (int) type;
+    return (int) type + (curve_log_active() ? 10 : 0);
 }
 
 void on_curve_clear_parameter_clicked(GtkWidget *widget, gpointer user_data)
@@ -7303,7 +7336,6 @@ void on_curve_buttonstore_clicked(GtkWidget *widget, gpointer user_data)
     const size_t payload_size = payload_base + ((size_t)length * 4u);
     const size_t bufsize = 9u + payload_size;
 
-    Gtk3CurveType type = curve_selected_type();
     int status = 1;
     int min = 0;
     int max = 0;
@@ -7334,7 +7366,7 @@ void on_curve_buttonstore_clicked(GtkWidget *widget, gpointer user_data)
                            param,
                            start,
                            end,
-                           (int)type,
+                           curve_selected_wire_type(),
                            shape,
                            status);
 
@@ -7783,7 +7815,7 @@ void curve_toggleentry_activate(int selected_chain_entry, int active)
     if (selected_chain_entry < 0)
         return;
 
-    int curve_type = (int) curve_selected_type();
+    int curve_type = curve_selected_wire_type();
 
     multi_vims(VIMS_SAMPLE_KF_STATUS,
                "%d %d %d",
@@ -9593,22 +9625,22 @@ void on_seqactive_toggled(GtkWidget *w, gpointer data)
 }
 void	on_hqbutton_clicked( GtkWidget *w, gpointer data )
 {
-	multitrack_set_quality( info->mt, 0 );
+	vj_gui_set_preview_quality( 0 );
     vj_msg(VEEJAY_MSG_INFO, "Live view quality set to best");
 }
 void	on_lqbutton_clicked( GtkWidget *w, gpointer data )
 {
-	multitrack_set_quality( info->mt, 1 );
+	vj_gui_set_preview_quality( 1 );
     vj_msg(VEEJAY_MSG_INFO, "Live view quality set to half resolution");
 }
 void	on_bq_button_clicked( GtkWidget *w, gpointer data )
 {
-	multitrack_set_quality( info->mt, 2 );
+	vj_gui_set_preview_quality( 2 );
     vj_msg(VEEJAY_MSG_INFO, "Live view quality set to a quarter resolution");
 }
 void	on_uq_button_clicked( GtkWidget *w, gpointer data )
 {
-	multitrack_set_quality( info->mt, 3 );
+	vj_gui_set_preview_quality( 3 );
     vj_msg(VEEJAY_MSG_INFO,"Live view quality set to an eighth resolution");
 }
 

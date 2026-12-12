@@ -49,6 +49,8 @@ typedef struct {
 
     int slide_env_q8;
     int slide_phase;
+    int take_a;
+    int take_b;
     uint8_t lift_lut[33][256];
 } videowall_t;
 
@@ -540,9 +542,41 @@ void videowall_apply(void *ptr, VJFrame *frameA, VJFrame *frameB, int *args)
     const int lock_update = args[P_LOCK_UPDATE] ? 1 : 0;
     const int slide_drive = args[P_SLIDE_DRIVE];
 
+#pragma omp single
+    {
     vw->slide_env_q8 = smooth_q8(vw->slide_env_q8, slide_drive << 8);
     vw->slide_env_q8 = clampi(vw->slide_env_q8, 0, 1000 << 8);
 
+    const int slide_q = (vw->slide_env_q8 + 128) >> 8;
+    const int slide_step = 2 + ((slide_q * 46 + 500) / 1000);
+
+    vw->slide_phase = (vw->slide_phase + slide_step) & 4095;
+
+    if(!lock_update) {
+        vw->offset_table_x[slot] = x_disp;
+        vw->offset_table_y[slot] = y_disp;
+    }
+
+    int next = vw->frame_counter;
+
+    vw->take_a = next;
+    next++;
+    if(next == vw->num_photos)
+        next = 0;
+
+    vw->take_b = next;
+    next++;
+    if(next == vw->num_photos)
+        next = 0;
+
+    vw->frame_counter = next;
+    }
+
+    take_photo(vw, frameA, vw->take_a);
+    take_photo(vw, frameB, vw->take_b);
+
+#pragma omp single
+    {
     const int slide_q = (vw->slide_env_q8 + 128) >> 8;
     const int slide_span = vw->box_w + vw->box_h;
     int max_slide_px = (slide_span * slide_q + 500) / 1000;
@@ -552,9 +586,6 @@ void videowall_apply(void *ptr, VJFrame *frameA, VJFrame *frameB, int *args)
         max_slide_px = max_safe_slide;
 
     const int amp = max_slide_px;
-    const int slide_step = 2 + ((slide_q * 46 + 500) / 1000);
-
-    vw->slide_phase = (vw->slide_phase + slide_step) & 4095;
 
     const int phase = vw->slide_phase;
     const int phase3 = (phase * 3) & 4095;
@@ -564,25 +595,7 @@ void videowall_apply(void *ptr, VJFrame *frameA, VJFrame *frameB, int *args)
     const int stagger_y = scale_wave(amp, triwave12(phase3 + 1024), 4096);
     const int luma_lift = (slide_q * 32 + 500) / 1000;
 
-    if(!lock_update) {
-        vw->offset_table_x[slot] = x_disp;
-        vw->offset_table_y[slot] = y_disp;
-    }
-
-    int next = vw->frame_counter;
-
-    take_photo(vw, frameA, next);
-    next++;
-    if(next == vw->num_photos)
-        next = 0;
-
-    take_photo(vw, frameB, next);
-    next++;
-    if(next == vw->num_photos)
-        next = 0;
-
-    vw->frame_counter = next;
-
     for(int i = 0; i < vw->num_photos; i++)
         put_photo(vw, frameA, i, global_x, global_y, stagger_x, stagger_y, luma_lift);
+    }
 }

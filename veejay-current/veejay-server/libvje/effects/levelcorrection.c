@@ -29,6 +29,7 @@
 #define P_SHRINK_MAX 3
 
 typedef struct {
+    int unused;
 } level_t;
 
 static inline int clampi(int v, int lo, int hi)

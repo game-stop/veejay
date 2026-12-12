@@ -483,6 +483,9 @@ void flare_apply(void *ptr, VJFrame *frame, int *args)
                 f->hasGlow = 1;
         }
 
+        /* critical has no implied barrier: wait for every thread's bounds */
+#pragma omp barrier
+
 #pragma omp single
         {
             if(f->hasGlow) {

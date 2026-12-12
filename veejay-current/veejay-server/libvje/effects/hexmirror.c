@@ -201,7 +201,8 @@ static inline void hex_process_pixel(int swap,
 
     const int lut_idx = (int)(stheta * LUT_DIVISOR) & LUT_MASK;
     const int sx = (int)(r * cos_lut[lut_idx] + 0.5f);
-    const int sy = (int)(r * sin_lut[lut_idx] + 0.5f);
+    const int sy_raw = (int)(r * sin_lut[lut_idx] + 0.5f);
+    const int sy = swap ? -sy_raw : sy_raw;
 
     if((unsigned)(sx + hwidth) >= (unsigned)(hwidth << 1) ||
        (unsigned)(sy + hheight) >= (unsigned)(hheight << 1)) {
@@ -211,7 +212,7 @@ static inline void hex_process_pixel(int swap,
         return;
     }
 
-    const int src_idx = swap ? (sx - sy * width) : (sx + sy * width);
+    const int src_idx = sx + sy * width;
 
     *pOutY = srcY[src_idx];
     *pOutU = srcU[src_idx];

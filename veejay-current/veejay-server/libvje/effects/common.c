@@ -1598,7 +1598,15 @@ void veejay_blur(uint8_t *dst, const uint8_t *src, int w, int qradius, int dstSt
 
 void veejay_blur2(uint8_t *dst, uint8_t *src, int w, int radius, int power, int dstStep, int srcStep) {
     uint8_t temp[2][4096];
+    uint8_t *heap = NULL;
     uint8_t *a = temp[0], *b = temp[1];
+    if (radius && w > 4096) {
+        heap = (uint8_t*) malloc( (size_t) w * 2 );
+        if(!heap)
+            return;
+        a = heap;
+        b = heap + w;
+    }
     if (radius) {
         veejay_blur(a, src, w, radius, 1, srcStep);
 
@@ -1624,6 +1632,7 @@ void veejay_blur2(uint8_t *dst, uint8_t *src, int w, int radius, int power, int 
             dst[i * dstStep] = src[i * srcStep];
         }
     }
+    free(heap);
 }
 
 inline void veejay_draw_balloonUV(uint8_t *data, int cx, int cy, int bw, int bh, const int w, const int h, int radius, uint8_t value)
@@ -1778,7 +1787,7 @@ void veejay_distance_transform8(uint8_t *plane, int w, int h, uint32_t *output)
         int y_idx = y * w;
         int y_next_idx = (y + 1) * w;
 
-        for (int x = wid; x > 1; x--) {
+        for (int x = wid - 1; x > 1; x--) {
             uint32_t mask = plane[y_idx + x] ? UINT32_MAX : 0u;
             uint32_t val = DT_MIN5(
                 output[y_next_idx + x - 1] + 1,

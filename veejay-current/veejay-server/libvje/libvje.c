@@ -64,6 +64,7 @@ typedef struct {
     void  (*fx_request_set_private)(void *ptr, void *priv);
     int fx_id;
     void *ptr;
+    void *priv;
 } used_by;
 
 typedef struct {
@@ -363,8 +364,8 @@ static int  vje_quality_ = 0;
 
 static void vje_global_store(int chain_id, int entry, int fx_id, void *ptr);
 static int vje_global_couple(int chain_id, int ref_id, int fx_id, void *ptr);
-static void vje_global_uncouple(int chain_id, int fx_id, void *ptr);
-static void vje_global_clear(int chain_id, int entry);
+static void vje_global_uncouple(void *ptr);
+static void vje_global_clear(void *ptr);
 
 void    vje_set_quality(int quality) {
     switch( quality ) {
@@ -541,9 +542,9 @@ void vje_fx_free( int fx_id, int chain_id, int entry, void *ptr )
         const int is_global = (vj_effect_map[idx] && vj_effect_map[idx]->global);
 
         if(is_global)
-            vje_global_clear( chain_id, entry );
+            vje_global_clear( ptr );
         else
-            vje_global_uncouple( chain_id, fx_id, ptr );
+            vje_global_uncouple( ptr );
 
         if( vj_fx[ idx ].fx_free != NULL )
             vj_fx[ idx ].fx_free( ptr );
@@ -868,10 +869,12 @@ int vje_is_plugin( int fx_id )
 
 int vje_get_num_params( int fx_id ) 
 {
-    if( fx_id < 0 || fx_id > MAX_EFFECTS)
+    if( fx_id < 0 || fx_id >= MAX_EFFECTS)
         return 0;
 
     int idx = vj_fx_map[ fx_id ];
+    if( idx < 0 )
+        return 0;
     return vj_effect_map[ idx ]->num_params;
 }
 
@@ -880,6 +883,8 @@ const char *vje_get_description( int fx_id )
     CHECK_BOUNDS(fx_id)
 
     int idx = vj_fx_map[ fx_id ];
+    if( idx < 0 )
+        return NULL;
     return vj_effect_map[ idx ]->description;
 }
 
@@ -948,6 +953,8 @@ int vje_has_rgbkey( int fx_id )
     CHECK_BOUNDS(fx_id)
     
     int idx = vj_fx_map[ fx_id ];
+    if( idx < 0 )
+        return 0;
     vj_effect *fx = vj_effect_map[ idx ];
     return fx->rgb_conv;
 }
@@ -1210,6 +1217,7 @@ static void vje_global_clear_used_slot(used_by *slot)
 
     slot->fx_id = 0;
     slot->ptr = NULL;
+    slot->priv = NULL;
     slot->fx_request_set_private = NULL;
 }
 
@@ -1224,46 +1232,53 @@ static void vje_global_store(int chain_id, int entry, int fx_id, void *ptr)
     vj_fx_priv_chain[idx]->priv = ptr;
 }
 
-static void vje_global_uncouple(int chain_id, int fx_id, void *ptr)
+/* Instances are matched by pointer over all chains: callers free with a chain_id
+ * that may differ from the one the instance was created with. */
+static void vje_global_uncouple(void *ptr)
 {
-    if(chain_id < 0 || chain_id >= NUM_CHAINS || !vj_fx_priv_chain)
+    if(!vj_fx_priv_chain || !ptr)
         return;
 
-    const int start = chain_id * MAX_ENTRY_PER_CHAIN;
-    const int end = start + MAX_ENTRY_PER_CHAIN;
-
-    for(int i = start; i < end; i++) {
+    for(int i = 0; i < NUM_CHAINS * MAX_ENTRY_PER_CHAIN; i++) {
         vj_fx_priv_map_t *map = vj_fx_priv_chain[i];
 
-        if(!map || map->fx_id == 0)
+        if(!map)
             continue;
 
         for(int j = 0; j < MAX_ENTRY_PER_CHAIN; j++) {
             used_by *slot = &map->used[j];
 
-            if(slot->fx_id == fx_id && slot->ptr == ptr)
-                vje_global_clear_used_slot(slot);
+            if(slot->fx_id > 0 && slot->ptr == ptr) {
+                slot->fx_id = 0;
+                slot->ptr = NULL;
+                slot->priv = NULL;
+                slot->fx_request_set_private = NULL;
+            }
         }
     }
 }
 
-static void vje_global_clear(int chain_id, int entry)
+static void vje_global_clear(void *ptr)
 {
-    const int idx = vje_global_chain_index(chain_id, entry);
-
-    if(idx < 0 || !vj_fx_priv_chain || !vj_fx_priv_chain[idx])
+    if(!vj_fx_priv_chain || !ptr)
         return;
 
-    vj_fx_priv_map_t *map = vj_fx_priv_chain[idx];
+    for(int i = 0; i < NUM_CHAINS * MAX_ENTRY_PER_CHAIN; i++) {
+        vj_fx_priv_map_t *map = vj_fx_priv_chain[i];
 
-    if(map->fx_id == 0)
-        return;
+        if(!map)
+            continue;
 
-    for(int i = 0; i < MAX_ENTRY_PER_CHAIN; i++)
-        vje_global_clear_used_slot(&map->used[i]);
+        for(int j = 0; j < MAX_ENTRY_PER_CHAIN; j++) {
+            if(map->used[j].fx_id > 0 && map->used[j].priv == ptr)
+                vje_global_clear_used_slot(&map->used[j]);
+        }
 
-    map->fx_id = 0;
-    map->priv = NULL;
+        if(map->priv == ptr) {
+            map->fx_id = 0;
+            map->priv = NULL;
+        }
+    }
 }
 
 static int vje_global_couple(int chain_id, int ref_id, int fx_id, void *ptr)
@@ -1291,6 +1306,7 @@ static int vje_global_couple(int chain_id, int ref_id, int fx_id, void *ptr)
             if(slot->fx_id == 0) {
                 slot->fx_id = fx_id;
                 slot->ptr = ptr;
+                slot->priv = map->priv;
                 slot->fx_request_set_private = vj_fx[idx].fx_request_set_private;
                 slot->fx_request_set_private(slot->ptr, map->priv);
                 return 1;

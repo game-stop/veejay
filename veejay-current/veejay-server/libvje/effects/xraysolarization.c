@@ -46,6 +46,7 @@ typedef struct {
     uint8_t *tmp2;
     uint32_t hist[256];
     uint32_t *hist_workers;
+    int hist_slots;
     uint8_t cdf_lut[256];
     float phase;
 } xraysolarization_t;
@@ -162,23 +163,32 @@ static void xr_build_cdf(xraysolarization_t *t, const uint8_t *src_y, int len)
     uint32_t total = (uint32_t) len;
     uint64_t denom;
     int i;
+    const int use_workers = (worker_count <= t->hist_slots);
 
-    for (i = 0; i < 256; i++)
-        worker_hist[i] = 0;
+    if (use_workers) {
+        for (i = 0; i < 256; i++)
+            worker_hist[i] = 0;
 
 #pragma omp for schedule(static)
-    for (i = 0; i < len; i++) {
-        worker_hist[src_y[i]]++;
+        for (i = 0; i < len; i++) {
+            worker_hist[src_y[i]]++;
+        }
     }
 
 #pragma omp single
     {
         for (i = 0; i < 256; i++)
             t->hist[i] = 0;
-        for (int worker = 0; worker < worker_count; worker++) {
-            const uint32_t *hist = t->hist_workers + (size_t) worker * 256;
-            for (i = 0; i < 256; i++)
-                t->hist[i] += hist[i];
+        if (use_workers) {
+            for (int worker = 0; worker < worker_count; worker++) {
+                const uint32_t *hist = t->hist_workers + (size_t) worker * 256;
+                for (i = 0; i < 256; i++)
+                    t->hist[i] += hist[i];
+            }
+        }
+        else {
+            for (i = 0; i < len; i++)
+                t->hist[src_y[i]]++;
         }
         for (i = 0; i < 256; i++) {
             accum += t->hist[i];
@@ -229,6 +239,14 @@ vj_effect *xraysolarization_init(int w, int h)
     ve->defaults = (int *) vj_calloc(sizeof(int) * ve->num_params);
     ve->limits[0] = (int *) vj_calloc(sizeof(int) * ve->num_params);
     ve->limits[1] = (int *) vj_calloc(sizeof(int) * ve->num_params);
+
+    if (!ve->defaults || !ve->limits[0] || !ve->limits[1]) {
+        free(ve->defaults);
+        free(ve->limits[0]);
+        free(ve->limits[1]);
+        free(ve);
+        return NULL;
+    }
 
     ve->description = "X-Ray Solarization";
     ve->sub_format = 1;
@@ -313,7 +331,13 @@ void *xraysolarization_malloc(int w, int h)
     if (w <= 0 || h <= 0 || len == 0)
         return NULL;
 
+    /* one histogram per team member: size for the largest team the engine
+       can start (vje_advise_num_threads), not only the caller's ICV */
     hist_workers_count = omp_get_max_threads();
+    if (hist_workers_count < vje_advise_num_threads((int) len))
+        hist_workers_count = vje_advise_num_threads((int) len);
+    if (hist_workers_count < omp_get_num_procs())
+        hist_workers_count = omp_get_num_procs();
     if (hist_workers_count < 1)
         hist_workers_count = 1;
     hist_bytes = (size_t) hist_workers_count * 256 * sizeof(uint32_t);
@@ -343,6 +367,7 @@ void *xraysolarization_malloc(int w, int h)
     off += len;
     off = (off + sizeof(uint32_t) - 1) & ~(sizeof(uint32_t) - 1);
     t->hist_workers = (uint32_t *) (base + off);
+    t->hist_slots = hist_workers_count;
 
     return (void *) t;
 }
@@ -395,7 +420,15 @@ void xraysolarization_apply(void *ptr, VJFrame *frame, int *args)
         len = t->len;
 
 #pragma omp single
-    veejay_memcpy(src_y, Y, len);
+    {
+        veejay_memcpy(src_y, Y, len);
+
+        t->phase += xr_time_step(shimmer);
+        if (t->phase > 6.28318530718f)
+            t->phase -= 6.28318530718f;
+        else if (t->phase < 0.0f)
+            t->phase += 6.28318530718f;
+    }
 
     xr_build_cdf(t, src_y, len);
 
@@ -413,12 +446,6 @@ void xraysolarization_apply(void *ptr, VJFrame *frame, int *args)
     cdf_gain = (float) cdfmix * 0.01f;
     solar_gain = (float) solar * 0.01f;
     polarity_bias = (float) polarity * 0.010f;
-
-    t->phase += xr_time_step(shimmer);
-    if (t->phase > 6.28318530718f)
-        t->phase -= 6.28318530718f;
-    else if (t->phase < 0.0f)
-        t->phase += 6.28318530718f;
 
     threshold_base = 0.50f + polarity_bias * 0.34f + sinf(t->phase) * solar_gain * 0.17f;
     threshold_base = xr_clampf(threshold_base, 0.06f, 0.94f);

@@ -619,14 +619,14 @@ void	*vj_simple_pool_init( size_t s )
 void	*vj_simple_pool_alloc( void *ptr, size_t s )
 {
 	v_simple_pool_t *pool = (v_simple_pool_t*) ptr;
-	if( s > pool->len || (pool->cur + s) > pool->len ) {
+	if( s > pool->len || pool->cur > pool->len - s ) {
 		return NULL;
 	}
 	uint8_t *addr = (uint8_t*) pool->addr + (pool->cur);
 
 	pool->cur += s;
 
-	return (void*) ( addr + pool->cur );
+	return (void*) addr;
 }
 
 void	vj_simple_pool_reset( void *ptr )

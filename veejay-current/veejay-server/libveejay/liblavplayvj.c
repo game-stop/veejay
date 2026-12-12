@@ -71,6 +71,7 @@
 #include <veejaycore/vj-msg.h>
 #include <veejaycore/vjmem.h>
 #include <veejaycore/atomic.h>
+#include <libveejay/vj-geometry.h>
 #include <libvje/vje.h>
 #include <libsubsample/subsample.h>
 #include <libveejay/vj-misc.h>
@@ -2100,10 +2101,26 @@ void veejay_change_state(veejay_t * info, int new_state)
 	atomic_store_int(&settings->state, new_state);
 }
 
+/*
+ * Recovery files are written next to their final name and renamed into place
+ * once complete.  A crash, a hang killed by the crash watchdog or a full disk
+ * while writing leaves a stray ".part" file, never a truncated recovery file
+ * that a supervisor such as veejay-director would try to restart from.
+ */
+static int veejay_recovery_commit(const char *part, const char *final, int written)
+{
+    if(written && rename(part, final) == 0)
+        return 1;
+    (void) unlink(part);
+    return 0;
+}
+
 int veejay_write_recovery_files(veejay_t *info)
 {
     char recover_samples[PATH_MAX];
     char recover_edl[PATH_MAX];
+    char part_samples[PATH_MAX + 8];
+    char part_edl[PATH_MAX + 8];
     pid_t my_pid;
     int ns;
     int ne;
@@ -2132,14 +2149,19 @@ int veejay_write_recovery_files(veejay_t *info)
                   "%s/recovery/recovery_editlist_p%d.edl",
                   info->homedir, (int)my_pid);
 
-    if(ne >= 0 && ne < (int)sizeof(recover_edl))
-        re = veejay_save_all(info, recover_edl, 0, -1);
+    if(ne >= 0 && ne < (int)sizeof(recover_edl)) {
+        snprintf(part_edl, sizeof(part_edl), "%s.part", recover_edl);
+        re = veejay_recovery_commit(part_edl, recover_edl,
+                                    veejay_save_all(info, part_edl, 0, -1));
+    }
     else
         veejay_msg(VEEJAY_MSG_ERROR, "Recovery Editlist path is too long");
 
     if(ns >= 0 && ns < (int)sizeof(recover_samples)) {
-        rs = sample_writeToFile(recover_samples, info->composite, info->seq, info->font,
-                                info->uc->sample_id, info->uc->playback_mode);
+        snprintf(part_samples, sizeof(part_samples), "%s.part", recover_samples);
+        rs = veejay_recovery_commit(part_samples, recover_samples,
+                                    sample_writeToFile(part_samples, info->composite, info->seq, info->font,
+                                                       info->uc->sample_id, info->uc->playback_mode));
     } else {
         veejay_msg(VEEJAY_MSG_ERROR, "Recovery Samplelist path is too long");
     }
@@ -5357,6 +5379,35 @@ static void veejay_seq_prepare_sample_position(veejay_t *info, int sample_id)
 #endif
 }
 
+/*
+ * Move the playing sample to its relative frame 0: the effective start
+ * (marker in, if set) when playing forward, the effective end when playing
+ * in reverse.  Loop counters, the resume override and frame duplication are
+ * reset as well, so a fixed-length capture such as the sample recorder covers
+ * whole loops beginning with the first frame.
+ */
+long veejay_sample_rewind(veejay_t *info, int sample_id)
+{
+    if(!info || !info->uc ||
+       info->uc->playback_mode != VJ_PLAYBACK_MODE_SAMPLE ||
+       info->uc->sample_id != sample_id ||
+       !sample_exists(sample_id))
+        return -1;
+
+    veejay_seq_prepare_sample_position(info, sample_id);
+    sample_set_framedups(sample_id, 0);
+    veejay_sample_resume_at(info, sample_id);
+
+    {
+        vj_fx_transport_t *fxt = sample_get_fx_transport(sample_id);
+        long long range_start = 0, range_end = 0;
+        if(fxt && sample_fx_transport_range(sample_id, &range_start, &range_end))
+            vj_fx_transport_reset(fxt, range_start, range_end);
+    }
+
+    return sample_get_resume(sample_id);
+}
+
 static int veejay_sequence_bank_valid(int bank)
 {
     return bank >= 0 && bank < VJ_SEQUENCE_BANKS;
@@ -6463,7 +6514,7 @@ static int veejay_pipe_chain_entry_display_arg(veejay_t *info, sample_eff_chain 
 
     if(info && info->settings && entry->kf_status && entry->kf) {
         int kf_value = value;
-        long long n_frame = atomic_load_long_long(&info->settings->current_frame_num);
+        long long n_frame = atomic_load_long_long(&info->settings->fx_frame_num);
 
         if(get_keyframe_value(entry->kf, n_frame, param_nr, &kf_value))
             value = kf_value;
@@ -6778,6 +6829,64 @@ static char *veejay_pipe_append_multitrack_status(veejay_t *info, char *ptr)
     return ptr;
 }
 
+static char *veejay_pipe_append_fx_transport_status(veejay_t *info, char *ptr)
+{
+    vj_fx_transport_t *t = NULL;
+    long long range_start = 0, range_end = 0, lo = 0, hi = 0;
+    int ok = 0;
+
+    if(info && info->uc && info->settings) {
+        const int id = info->uc->sample_id;
+        if(info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE) {
+            t = sample_get_fx_transport(id);
+            ok = (t && sample_fx_transport_range(id, &range_start, &range_end));
+        }
+        else if(info->uc->playback_mode == VJ_PLAYBACK_MODE_TAG) {
+            t = vj_tag_get_fx_transport(id);
+            ok = (t && vj_tag_fx_transport_range(id, &range_start, &range_end));
+        }
+    }
+
+    if(!ok) {
+        for(int i = 0; i < VJ_FX_TRANSPORT_STATUS_TOKENS; i++)
+            ptr = vj_sprintf(ptr, 0);
+        return ptr;
+    }
+
+    vj_fx_transport_bounds(t, range_start, range_end, &lo, &hi);
+
+    ptr = vj_sprintf(ptr, t->mode);
+    ptr = vj_sprintf(ptr, (int) atomic_load_long_long(&info->settings->fx_frame_num));
+    ptr = vj_sprintf(ptr, t->looptype);
+    ptr = vj_sprintf(ptr, t->speed);
+    ptr = vj_sprintf(ptr, t->direction);
+    ptr = vj_sprintf(ptr, t->repeat);
+    ptr = vj_sprintf(ptr, (int) lo);
+    ptr = vj_sprintf(ptr, (int) hi);
+    ptr = vj_sprintf(ptr, t->step);
+    ptr = vj_sprintf(ptr, t->nudge);
+    ptr = vj_sprintf(ptr, t->stiffness);
+    ptr = vj_sprintf(ptr, t->damping);
+    ptr = vj_sprintf(ptr, t->lag);
+    return ptr;
+}
+
+static char *veejay_pipe_append_geometry_status(char *ptr)
+{
+    vj_geometry_result_t g;
+    vj_geometry_get(&g);
+    ptr = vj_sprintf(ptr, g.source);
+    ptr = vj_sprintf(ptr, g.count);
+    ptr = vj_sprintf(ptr, g.cx);
+    ptr = vj_sprintf(ptr, g.cy);
+    ptr = vj_sprintf(ptr, g.spread);
+    ptr = vj_sprintf(ptr, g.hull_area);
+    ptr = vj_sprintf(ptr, g.circularity);
+    ptr = vj_sprintf(ptr, g.elongation);
+    ptr = vj_sprintf(ptr, g.zone);
+    return ptr;
+}
+
 static char *veejay_pipe_append_audio_beat_config_status(veejay_t *info, char *ptr)
 {
 #ifdef HAVE_JACK
@@ -6976,7 +7085,9 @@ static void veejay_pipe_write_status(veejay_t * info)
                  VJ_STREAM_TRICKPLAY_STATUS_TOKENS +
                  VJ_STATUS_SAMPLE_AUDIO_SYNC_TOKENS +
                  VJ_ALPHA_STATUS_TOKENS +
-                 VJ_MULTITRACK_STATUS_TOKENS) *
+                 VJ_MULTITRACK_STATUS_TOKENS +
+                 VJ_FX_TRANSPORT_STATUS_TOKENS +
+                 VJ_GEOMETRY_STATUS_TOKENS) *
         (size_t)VJ_INT_FIELD_MAX;
     const int base_tokens = veejay_pipe_status_token_count(info->status_what);
     static int status_packet_warned = 0;
@@ -7004,6 +7115,8 @@ static void veejay_pipe_write_status(veejay_t * info)
     ptr = veejay_pipe_append_sample_audio_sync_status(info, ptr);
     ptr = veejay_pipe_append_alpha_status(info, ptr);
     ptr = veejay_pipe_append_multitrack_status(info, ptr);
+    ptr = veejay_pipe_append_fx_transport_status(info, ptr);
+    ptr = veejay_pipe_append_geometry_status(ptr);
     ptr = veejay_pipe_pad_status_tokens(info->status_what, ptr, VIMS_STATUS_TOKENS);
 
     *ptr = '\0';

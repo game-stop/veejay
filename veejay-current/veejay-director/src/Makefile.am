@@ -30,6 +30,12 @@ veejay_director_SOURCES = \
     gtkvjlogview.h \
     director-presets.c \
     director-presets.h \
+    director-cue.c \
+    director-cue.h \
+    director-cue-ui.c \
+    director-cue-ui.h \
+    director-status.c \
+    director-status.h \
     org.veejay.Director.desktop
 
 veejay_director_LDFLAGS = \

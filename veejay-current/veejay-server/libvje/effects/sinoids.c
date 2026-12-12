@@ -475,14 +475,11 @@ void sinoids_apply(void *ptr, VJFrame *frame, int *args)
         sinoids_apply_copy_mix(s, frame, mix_q8, chroma_q8);
     }
 
-#pragma omp single
-    {
-        if(interpolate)
-            motionmap_interpolate_frame(s->motionmap, frame, s->N__, s->n__);
+    if(interpolate)
+        motionmap_interpolate_frame(s->motionmap, frame, s->N__, s->n__);
 
-        if(motion)
-            motionmap_store_frame(s->motionmap, frame);
-    }
+    if(motion)
+        motionmap_store_frame(s->motionmap, frame);
 }
 
 

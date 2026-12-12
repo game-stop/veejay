@@ -57,6 +57,7 @@ typedef struct
 	int	 in_slot;
 	long last;
 	uint8_t	*buf;
+	size_t	buf_len;
 } packet_slot_t;
 
 mcast_receiver	*mcast_new_receiver( const char *group_name, int port )
@@ -175,9 +176,19 @@ int	mcast_recv_packet_frame( mcast_receiver *v )
 	if( res != PACKET_PAYLOAD_SIZE ) {
 		veejay_msg(VEEJAY_MSG_ERROR, "Multicast receive error, expected %d bytes got %d bytes",
 				PACKET_PAYLOAD_SIZE, res );
+		return 1; /* drop the short packet, keep receiving */
 	}
 
     packet_header_t *hdr = packet_get_hdr(chunk);
+
+	/* the frame must fit the receive buffer: chunk seq_num lands at CHUNK_SIZE * seq_num */
+	if( hdr->length == 0 || hdr->seq_num >= hdr->length || hdr->data_size > CHUNK_SIZE ||
+	    q->buf == NULL ||
+	    (size_t) hdr->length * CHUNK_SIZE + hdr->data_size > q->buf_len ) {
+		veejay_msg(VEEJAY_MSG_ERROR, "Invalid multicast packet: seq_num %d, length %d, data size %d (buffer %zu bytes)",
+				hdr->seq_num, hdr->length, hdr->data_size, q->buf_len );
+		return 1;
+	}
 
 	//@ choose slot to fill
 	int i;
@@ -222,11 +233,6 @@ int	mcast_recv_packet_frame( mcast_receiver *v )
 	//@ destination slot
 	packet_buffer_t	*pb = q->slot[d_slot];
 	
-	if( hdr->seq_num >= hdr->length ) {
-		veejay_msg(VEEJAY_MSG_ERROR, "Invalid packet: seq_num %d out of range (length=%d)", hdr->seq_num, hdr->length);
-		return -1;
-	}
-
 	uint8_t *dst = q->buf + (CHUNK_SIZE * hdr->seq_num );
     
 	packet_get_data( hdr, chunk, dst );
@@ -246,12 +252,13 @@ int	mcast_recv_packet_frame( mcast_receiver *v )
 	return 1;
 }
 
-uint8_t *mcast_recv_frame( mcast_receiver *v, int *len, int *hdrlen, uint8_t *recvbuf )
+uint8_t *mcast_recv_frame( mcast_receiver *v, int *len, int *hdrlen, uint8_t *recvbuf, size_t recvbuf_len )
 {
 	packet_slot_t *q = (packet_slot_t*) v->next;
 	int i,n;
 
 	q->buf = recvbuf;
+	q->buf_len = recvbuf_len;
 
 	for(i = 0; i < PACKET_SLOTS; i ++ ) 
 	{

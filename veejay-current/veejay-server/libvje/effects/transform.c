@@ -216,46 +216,6 @@ void transform_apply(void *ptr, VJFrame *frame, int *args)
     const int drift_arg = args[P_DRIFT_SPEED];
     const int size_drive_arg = args[P_SIZE_DRIVE];
 
-    const int base_size = transform_clampi(base_size_arg, 1, t->max_size);
-
-    if(t->size_state < 1.0f)
-        t->size_state = (float)base_size;
-
-    const float size_coef = 0.142f;
-    const float phase_coef = 0.170f;
-
-    t->size_drive_state += ((float)size_drive_arg - t->size_drive_state) * size_coef;
-    t->phase_state += ((float)phase_arg - t->phase_state) * phase_coef;
-
-    const float size_lane = transform_clampi((int)(t->size_drive_state + 0.5f), 0, 1000) * 0.001f;
-    const float headroom = (float)(t->max_size - base_size);
-
-    float size_target = (float)base_size;
-    size_target += headroom * size_lane;
-
-    if(size_target < 1.0f)
-        size_target = 1.0f;
-    else if(size_target > (float)t->max_size)
-        size_target = (float)t->max_size;
-
-    t->size_state += (size_target - t->size_state) * size_coef;
-
-    int size = transform_clampi((int)(t->size_state + 0.5f), 1, t->max_size);
-
-    const float drift_step = (float)drift_arg * 0.020f;
-
-    t->drift_phase += drift_step;
-
-    if(t->drift_phase > 1048576.0f)
-        t->drift_phase -= 1048576.0f;
-    else if(t->drift_phase < -1048576.0f)
-        t->drift_phase += 1048576.0f;
-
-    const int manual_phase = (int)((t->phase_state * (float)(size * 2)) * 0.001f + 0.5f);
-    const int drift_phase = (int)t->drift_phase;
-    const int phase_x = manual_phase + drift_phase;
-    const int phase_y = ((manual_phase * 3) >> 1) - ((drift_phase * 5) >> 2);
-
     uint8_t *restrict Y  = frame->data[0];
     uint8_t *restrict Cb = frame->data[1];
     uint8_t *restrict Cr = frame->data[2];
@@ -264,12 +224,55 @@ void transform_apply(void *ptr, VJFrame *frame, int *args)
     uint8_t *restrict srcCb = t->buf[1];
     uint8_t *restrict srcCr = t->buf[2];
 
-    veejay_memcpy(srcY,  Y,  len);
-    veejay_memcpy(srcCb, Cb, len);
-    veejay_memcpy(srcCr, Cr, len);
+#pragma omp single
+    {
+        const int base_size = transform_clampi(base_size_arg, 1, t->max_size);
 
-    transform_build_map(t->xmap, width, size, phase_x);
-    transform_build_map(t->ymap, height, size, phase_y);
+        if(t->size_state < 1.0f)
+            t->size_state = (float)base_size;
+
+        const float size_coef = 0.142f;
+        const float phase_coef = 0.170f;
+
+        t->size_drive_state += ((float)size_drive_arg - t->size_drive_state) * size_coef;
+        t->phase_state += ((float)phase_arg - t->phase_state) * phase_coef;
+
+        const float size_lane = transform_clampi((int)(t->size_drive_state + 0.5f), 0, 1000) * 0.001f;
+        const float headroom = (float)(t->max_size - base_size);
+
+        float size_target = (float)base_size;
+        size_target += headroom * size_lane;
+
+        if(size_target < 1.0f)
+            size_target = 1.0f;
+        else if(size_target > (float)t->max_size)
+            size_target = (float)t->max_size;
+
+        t->size_state += (size_target - t->size_state) * size_coef;
+
+        int size = transform_clampi((int)(t->size_state + 0.5f), 1, t->max_size);
+
+        const float drift_step = (float)drift_arg * 0.020f;
+
+        t->drift_phase += drift_step;
+
+        if(t->drift_phase > 1048576.0f)
+            t->drift_phase -= 1048576.0f;
+        else if(t->drift_phase < -1048576.0f)
+            t->drift_phase += 1048576.0f;
+
+        const int manual_phase = (int)((t->phase_state * (float)(size * 2)) * 0.001f + 0.5f);
+        const int drift_phase = (int)t->drift_phase;
+        const int phase_x = manual_phase + drift_phase;
+        const int phase_y = ((manual_phase * 3) >> 1) - ((drift_phase * 5) >> 2);
+
+        veejay_memcpy(srcY,  Y,  len);
+        veejay_memcpy(srcCb, Cb, len);
+        veejay_memcpy(srcCr, Cr, len);
+
+        transform_build_map(t->xmap, width, size, phase_x);
+        transform_build_map(t->ymap, height, size, phase_y);
+    }
 
 #pragma omp for schedule(static)
     for(int y = 0; y < height; y++) {

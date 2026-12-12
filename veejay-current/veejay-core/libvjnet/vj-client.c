@@ -97,6 +97,9 @@ void		vj_client_free(vj_client *v)
 		v->fd[0] = NULL;
 		v->fd[1] = NULL;
 
+		free(v->space);
+		v->space = NULL;
+
 		free(v);
 		v = NULL;
 	}
@@ -269,10 +272,15 @@ void vj_client_rescale_video( vj_client *v, uint8_t *data[4] ) {
 
 int	vj_client_read_mcast_data( vj_client *v, int max_len )
 {
-	if( v->space == NULL ) {
-		v->space = vj_calloc( sizeof(uint8_t) * max_len );
-		if(v->space == NULL)
+	if( max_len <= 0 )
+		return 0;
+
+	if( v->space == NULL || v->space_len < max_len ) {
+		uint8_t *space = (uint8_t*) realloc( v->space, (size_t) max_len );
+		if(space == NULL)
 			return 0;
+		v->space = space;
+		v->space_len = max_len;
 	}
 
 	if( v->decoder == NULL ) {
@@ -282,7 +290,7 @@ int	vj_client_read_mcast_data( vj_client *v, int max_len )
 
 	int space_len = 0;
 	int hdr_len = 0;
-	uint8_t *space = mcast_recv_frame( v->r, &space_len, &hdr_len, v->space );
+	uint8_t *space = mcast_recv_frame( v->r, &space_len, &hdr_len, v->space, (size_t) v->space_len );
 
 	if( space_len <= 0 ) {
 		veejay_msg(VEEJAY_MSG_DEBUG, "Nothing received from network");

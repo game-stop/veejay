@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <signal.h>
+#include <pthread.h>
 #include <getopt.h>
 #include <sched.h>
 #include <fcntl.h>
@@ -1122,13 +1123,42 @@ static void print_license(void)
 
 static int veejay_fatal_signal_active_ = 0;
 
+/* Upper bound for writing crash state and the backtrace.  After a crash the
+ * heap or a stdio/malloc lock may be left in a state where the recovery writer
+ * blocks forever; a hung process is worse than a dead one because its
+ * supervisor (veejay-director) cannot restart it.  SIGALRM's default action
+ * terminates the process when the bound is exceeded. */
+#define VEEJAY_CRASH_WATCHDOG_SECONDS 10
+
+static void veejay_crash_watchdog_arm(void)
+{
+    struct sigaction sa = {0};
+    sigset_t unblock;
+
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    (void) sigaction(SIGALRM, &sa, NULL);
+
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGALRM);
+    (void) pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
+
+    (void) alarm(VEEJAY_CRASH_WATCHDOG_SECONDS);
+}
+
 static void veejay_backtrace_handler(int n, siginfo_t *si, void *ptr)
 {
     (void) si;
     (void) ptr;
 
-    if(__atomic_exchange_n(&veejay_fatal_signal_active_, 1, __ATOMIC_ACQ_REL))
-        _exit(EX_SOFTWARE);
+    if(__atomic_exchange_n(&veejay_fatal_signal_active_, 1, __ATOMIC_ACQ_REL)) {
+        /* Another thread faulted first and is saving the crash state.  Let it
+         * finish; it ends the process, or the watchdog does. */
+        for(;;)
+            pause();
+    }
+
+    veejay_crash_watchdog_arm();
 
     if(info && info->homedir)
         (void) veejay_write_recovery_files(info);

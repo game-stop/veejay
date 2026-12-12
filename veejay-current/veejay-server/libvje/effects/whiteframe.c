@@ -151,6 +151,8 @@ void whiteframe_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     const int glow_arg = args[P_EDGE_GLOW];
     const int chroma_arg = args[P_CHROMA_EDGE];
 
+#pragma omp single
+    {
     if(!wf->env_ready) {
         wf->threshold_env = (float)threshold_arg;
         wf->softness_env = (float)softness_arg;
@@ -163,6 +165,7 @@ void whiteframe_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
         wf->softness_env = whiteframe_slew(wf->softness_env, (float)softness_arg, 0.245f, 0.088f);
         wf->glow_env = whiteframe_slew(wf->glow_env, (float)glow_arg, 0.325f, 0.115f);
         wf->chroma_env = whiteframe_slew(wf->chroma_env, (float)chroma_arg, 0.285f, 0.105f);
+    }
     }
 
     const int threshold = (int)(wf->threshold_env + 0.5f);

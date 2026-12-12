@@ -62,6 +62,7 @@ libveejay_la_SOURCES = \
     vj-output-mesh.c \
     vj-output-graph.c \
     vj-perf.c \
+    vj-geometry.c \
     liblavplayvj.c
 
 libveejay_la_LDFLAGS = \

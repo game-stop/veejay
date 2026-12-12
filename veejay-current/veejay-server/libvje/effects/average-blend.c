@@ -22,6 +22,7 @@
 #include "average-blend.h"
 
 typedef struct {
+    int unused;
 } avgblend_t;
 
 vj_effect *average_blend_init(int w, int h)

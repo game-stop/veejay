@@ -122,6 +122,9 @@ void randnoise_apply(void *ptr, VJFrame *frame, int *args)
 
     const uint32_t span = (uint32_t)(range + 1);
 
+    /* every thread must sample the seed pixels before any thread writes Y */
+#pragma omp barrier
+
 #pragma omp for schedule(static)
     for(int i = 0; i < len; i++) {
         if(range == 0) {

@@ -167,6 +167,8 @@ void tripplicity_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     const int mix_drive_arg = args[P_MIX_DRIVE];
     const int chroma_drive_arg = args[P_CHROMA_DRIVE];
 
+#pragma omp single
+    {
     if(!t->initialized) {
         t->op_y_env = (float)op_y_arg;
         t->op_cb_env = (float)op_cb_arg;
@@ -184,6 +186,7 @@ void tripplicity_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     t->op_cr_env = tripplicity_slew(t->op_cr_env, (float)op_cr_arg, op_fast * 0.90f);
     t->mix_drive_env = tripplicity_slew(t->mix_drive_env, (float)mix_drive_arg, drive_fast);
     t->chroma_drive_env = tripplicity_slew(t->chroma_drive_env, (float)chroma_drive_arg, drive_fast);
+    }
 
     const int mix_drive = tripplicity_clampi((int)(t->mix_drive_env + 0.5f), 0, 1000);
     const int chroma_drive = tripplicity_clampi((int)(t->chroma_drive_env + 0.5f), 0, 1000);

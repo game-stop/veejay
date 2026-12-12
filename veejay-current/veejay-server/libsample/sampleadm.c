@@ -383,24 +383,36 @@ int sample_get_state(void)
 }
 
 
+/*
+ * Next free sample id, 1..SAMPLE_MAX_SAMPLES-1, or -1 when every id is taken.
+ * Ids freed by deleted samples are reused first.  Samples loaded from a
+ * sample list keep their saved ids, so an id is skipped when it is in use.
+ */
 static int _new_id(void)
 {
-    int id;
-    if (avail_head != avail_tail)
+    while (avail_head != avail_tail)
     {
-        id = avail_num[avail_head++];
+        int id = avail_num[avail_head++];
 
         if (avail_head >= SAMPLE_MAX_SAMPLES)
             avail_head = 0;
-    }
-    else
-    {
-        if (!this_sample_id)
-            this_sample_id = 1;
 
-        id = this_sample_id++;
+        if (id > 0 && id < SAMPLE_MAX_SAMPLES && !sample_exists(id))
+            return id;
     }
-    return id;
+
+    if (this_sample_id < 1)
+        this_sample_id = 1;
+
+    while (this_sample_id < SAMPLE_MAX_SAMPLES && sample_exists(this_sample_id))
+        this_sample_id++;
+
+    if (this_sample_id >= SAMPLE_MAX_SAMPLES) {
+        veejay_msg(VEEJAY_MSG_ERROR, "Maximum number of samples (%d) reached", SAMPLE_MAX_SAMPLES - 1);
+        return -1;
+    }
+
+    return this_sample_id++;
 }
 
 /****************************************************************************************************
@@ -441,6 +453,11 @@ sample_info *sample_skeleton_new(long startFrame, long endFrame)
     }
 
     si->sample_id = _new_id();
+    if (si->sample_id < 0) {
+        free(sec);
+        free(si);
+        return NULL;
+    }
     snprintf(si->descr,SAMPLE_MAX_DESCR_LEN, "Sample %4d", si->sample_id);
     si->first_frame = startFrame;
     si->last_frame = endFrame;
@@ -472,6 +489,7 @@ sample_info *sample_skeleton_new(long startFrame, long endFrame)
     si->subrender = 1;
     si->transition_length = 25;
     si->loop_stat_stop = 1;
+    vj_fx_transport_init(&si->fx_transport);
     si->edit_list_file = sample_default_edl_name(si->sample_id);
     si->main_fx = sec;
 
@@ -509,6 +527,11 @@ int sample_store(sample_info *skel, int skip_edl_close)
     if (!skel)
         return -1;
 
+    if (skel->sample_id < 1 || skel->sample_id >= SAMPLE_MAX_SAMPLES) {
+        veejay_msg(VEEJAY_MSG_ERROR, "Sample id %d is out of range 1..%d", skel->sample_id, SAMPLE_MAX_SAMPLES - 1);
+        return -1;
+    }
+
     sample_clamp_resume_info(skel);
 
     hnode_t *node = hash_lookup(SampleHash, sample_key(skel->sample_id));
@@ -525,9 +548,11 @@ int sample_store(sample_info *skel, int skip_edl_close)
         hash_insert(SampleHash, node, sample_key(skel->sample_id));
     }
 
-    if (skel->sample_id >= 0 && skel->sample_id < SAMPLE_MAX_SAMPLES) {
-        sample_cache[skel->sample_id] = skel;
-    }
+    sample_cache[skel->sample_id] = skel;
+
+    /* new ids continue after the highest stored id */
+    if (skel->sample_id >= this_sample_id)
+        this_sample_id = skel->sample_id + 1;
 
     return 0;
 }
@@ -2478,6 +2503,32 @@ void sample_set_transition_shape(int s1, int shape) {
     sample->transition_shape = shape;
 }
 
+vj_fx_transport_t *sample_get_fx_transport(int s1)
+{
+    sample_info *sample = sample_get(s1);
+    if(!sample)
+        return NULL;
+    return &sample->fx_transport;
+}
+
+long long sample_fx_frame(int s1, long long n_frame)
+{
+    sample_info *sample = sample_get(s1);
+    if(!sample)
+        return n_frame;
+    return vj_fx_transport_frame(&sample->fx_transport, n_frame);
+}
+
+int sample_fx_transport_range(int s1, long long *start, long long *end)
+{
+    sample_info *sample = sample_get(s1);
+    if(!sample)
+        return 0;
+    *start = sample->first_frame;
+    *end = sample->last_frame;
+    return 1;
+}
+
 void sample_set_transition_length(int s1, int length) {
     sample_info *sample = sample_get(s1);
 	if(!sample) return;
@@ -3824,6 +3875,9 @@ xmlNodePtr ParseSample(xmlDocPtr doc, xmlNodePtr cur, sample_info * skel, void *
         else if (!xmlStrcmp(node->name, (const xmlChar *) XMLTAG_FADE_KF_AUDIO_AMOUNT)) {
             skel->fade_kf_audio_amount = sample_chain_fade_clamp255(get_xml_int(doc, node));
         }
+        else if (!xmlStrcmp(node->name, (const xmlChar *) XMLTAG_FX_TRANSPORT)) {
+            vj_fx_transport_xml_load(doc, node, &skel->fx_transport);
+        }
         else if (!xmlStrcmp(node->name, (const xmlChar *) XMLTAG_FADE_KF_ANIM)) {
             if(!skel->fade_kf)
                 skel->fade_kf = vpn(VEVO_ANONYMOUS_PORT);
@@ -3961,7 +4015,8 @@ xmlNodePtr ParseSample(xmlDocPtr doc, xmlNodePtr cur, sample_info * skel, void *
 
         sample_clamp_resume_info(skel);
 
-        sample_store(skel, skip_edl_close);
+        if (sample_store(skel, skip_edl_close) != 0)
+            sample_del_internal(skel, 1);
     }
     else {
         sample_del_internal(skel, 1);
@@ -4475,6 +4530,7 @@ void CreateSample(xmlNodePtr node, sample_info * sample, void *font)
     put_xml_int( node, XMLTAG_FADE_KF_AUDIO_MODE, sample->fade_kf_audio_mode );
     put_xml_int( node, XMLTAG_FADE_KF_AUDIO_SOURCE, sample->fade_kf_audio_source );
     put_xml_int( node, XMLTAG_FADE_KF_AUDIO_AMOUNT, sample->fade_kf_audio_amount );
+    vj_fx_transport_xml_save( node, &sample->fx_transport );
     if(sample->fade_kf) {
         xmlNodePtr fade_anim = xmlNewChild(node, NULL, (const xmlChar*) XMLTAG_FADE_KF_ANIM, NULL);
         xmlNodePtr fade_key = xmlNewChild(fade_anim, NULL, (const xmlChar*) "KEYFRAMES", NULL);

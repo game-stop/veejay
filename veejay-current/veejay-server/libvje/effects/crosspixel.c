@@ -106,8 +106,7 @@ static void crosspixel_copy_raster_rows(uint8_t *restrict dst_y,
                                         int height,
                                         unsigned int step)
 {
-    if(!dst_y || !src_y || !dst_u || !src_u || !dst_v || !src_v ||
-       width <= 0 || height <= 0 || step == 0)
+    if(step == 0)
         return;
 
     #pragma omp for schedule(static)

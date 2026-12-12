@@ -191,7 +191,15 @@ void *falsecolors_malloc(int w, int h)
     thermal_build_palette(s->rainbow, 0.8f);
 
     const int max_dim = (w > h) ? w : h;
-    const int thread_slots = omp_get_max_threads();
+    /* scratch is indexed by omp_get_thread_num(): size it for the largest
+       team the engine can start, not the caller's ICV */
+    int thread_slots = omp_get_max_threads();
+    const int team = vje_advise_num_threads(len);
+    const int procs = omp_get_num_procs();
+    if(team > thread_slots)
+        thread_slots = team;
+    if(procs > thread_slots)
+        thread_slots = procs;
     s->blur = (uint8_t*) vj_malloc(sizeof(uint8_t) * (size_t)thread_slots * (size_t)max_dim * 2u);
     if(!s->blur) {
         free(s->buf[0]);
@@ -318,6 +326,9 @@ void falsecolors_apply(void *ptr, VJFrame *frame, int *args)
         if(local_max > s->global_max)
             s->global_max = local_max;
     }
+
+    /* critical has no implied barrier: wait for every thread's min/max */
+#pragma omp barrier
 
 #pragma omp single
     {

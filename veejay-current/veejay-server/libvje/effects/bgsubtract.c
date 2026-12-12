@@ -206,9 +206,6 @@ void bgsubtract_apply(void *ptr, VJFrame *frame, int *args)
 {
     bgsubtract_t *b = (bgsubtract_t*) ptr;
 
-    if(!b || !frame || !args || !frame->data[0] || !frame->data[1] || !frame->data[2])
-        return;
-
     const int threshold = args[0];
     const int method = args[1];
     const int enabled = args[2];

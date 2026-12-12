@@ -47,6 +47,7 @@
 #include <veejaycore/mpegtimecode.h>
 #include <veejaycore/yuvconv.h>
 #include <veejaycore/atomic.h>
+#include <libveejay/vj-geometry.h>
 #include <veejaycore/vj-msg.h>
 #include <libveejay/vj-perform.h>
 #include <libveejay/libveejay.h>
@@ -4948,6 +4949,65 @@ static int vj_perform_format_changed_rgb(performer_t *p, VJFrame *frame) {
     return 1;
 }
 
+/* frame at which the FX chain of sample/stream 'id' is evaluated */
+static long long vj_perform_fx_frame(veejay_t *info, int id, int mode)
+{
+    const long long n_frame = atomic_load_long_long(&info->settings->current_frame_num);
+
+    if(mode == VJ_PLAYBACK_MODE_SAMPLE)
+        return sample_fx_frame(id, n_frame);
+    if(mode == VJ_PLAYBACK_MODE_TAG)
+        return vj_tag_fx_frame(id, n_frame);
+    return n_frame;
+}
+
+/* advance the FX timeline transport of sample/stream 'id' by one video tick */
+static long long vj_perform_fx_transport_tick(veejay_t *info, int id, int mode, long long sample_frame)
+{
+    video_playback_setup *settings = info->settings;
+    vj_fx_transport_input_t in;
+    vj_fx_transport_t *t = NULL;
+    long long range_start = 0;
+    long long range_end = 0;
+    int speed = 0;
+
+    if(mode == VJ_PLAYBACK_MODE_SAMPLE) {
+        t = sample_get_fx_transport(id);
+        if(!t || !sample_fx_transport_range(id, &range_start, &range_end))
+            return sample_frame;
+        speed = sample_get_speed(id);
+    }
+    else if(mode == VJ_PLAYBACK_MODE_TAG) {
+        t = vj_tag_get_fx_transport(id);
+        if(!t || !vj_tag_fx_transport_range(id, &range_start, &range_end))
+            return sample_frame;
+        speed = atomic_load_int(&settings->current_playback_speed);
+    }
+    else
+        return sample_frame;
+
+    memset(&in, 0, sizeof(in));
+    in.sample_frame = sample_frame;
+    in.range_start = range_start;
+    in.range_end = range_end;
+    in.master_tick = atomic_load_long_long(&settings->master_frame_num);
+    in.sample_speed = speed;
+    in.loop_edges = atomic_load_int(&settings->fx_loop_edges);
+
+#ifdef HAVE_JACK
+    if(t->mode == VJ_FX_TRANSPORT_BEAT_NUDGED) {
+        vj_audio_beat_snapshot_t snap;
+        if(vj_audio_beat_get_snapshot(&settings->audio_beat, &snap)) {
+            in.kick = snap.kick;
+            in.snare = snap.snare;
+            in.bass = snap.bass;
+        }
+    }
+#endif
+
+    return vj_fx_transport_tick(t, &in);
+}
+
 static void vj_perform_apply_first(veejay_t *info,performer_t *p, vjp_kf *todo_info,
     VJFrame **frames, sample_eff_chain *entry, int e , int c, long long n_frame, void *ptr, int playmode, int *alpha_a_valid, int *alpha_b_valid)
 {
@@ -7317,7 +7377,7 @@ static void vj_perform_tag_render_chain_entry(veejay_t *info,performer_t *p,vjp_
         vj_perform_pre_chain(info, p, frames[0], &p->primary_buffer[0]->alpha_valid);
     }
 
-    vj_perform_apply_first(info,p,setup,frames,fx_entry,effect_id,chain_entry,atomic_load_long_long(&settings->current_frame_num),fx_entry->fx_instance,pm, &p->primary_buffer[0]->alpha_valid, &p->frame_buffer[chain_entry]->alpha_valid);
+    vj_perform_apply_first(info,p,setup,frames,fx_entry,effect_id,chain_entry,vj_perform_fx_frame(info, sample_id, pm),fx_entry->fx_instance,pm, &p->primary_buffer[0]->alpha_valid, &p->frame_buffer[chain_entry]->alpha_valid);
 
     if( p->pvar_.fade_entry == chain_entry && p->pvar_.fade_method == 2) {
         vj_perform_pre_chain(info, p, frames[0], &p->primary_buffer[0]->alpha_valid);
@@ -7437,7 +7497,7 @@ static  int vj_perform_preprocess_secundary( veejay_t *info,performer_t *p, int 
                 else
                     vj_perform_supersample(settings, p, subframes[0], NULL, sm, chain_entry);
 
-                vj_perform_apply_first(info,p,&setup,subframes,fx_entry,fx_id,n,atomic_load_long_long(&info->settings->current_frame_num),fx_entry->fx_instance, mode, &p->frame_buffer[chain_entry]->alpha_valid, &sub_alpha_valid);
+                vj_perform_apply_first(info,p,&setup,subframes,fx_entry,fx_id,n,vj_perform_fx_frame(info, id, mode),fx_entry->fx_instance, mode, &p->frame_buffer[chain_entry]->alpha_valid, &sub_alpha_valid);
             }
             break;
         case VJ_PLAYBACK_MODE_TAG:
@@ -7468,7 +7528,7 @@ static  int vj_perform_preprocess_secundary( veejay_t *info,performer_t *p, int 
                 else
                     vj_perform_supersample(settings, p, subframes[0], NULL, sm, chain_entry);
 
-                vj_perform_apply_first(info,p,&setup,subframes,fx_entry,fx_id,n,atomic_load_long_long(&info->settings->current_frame_num),fx_entry->fx_instance, mode, &p->frame_buffer[chain_entry]->alpha_valid, &sub_alpha_valid);
+                vj_perform_apply_first(info,p,&setup,subframes,fx_entry,fx_id,n,vj_perform_fx_frame(info, id, mode),fx_entry->fx_instance, mode, &p->frame_buffer[chain_entry]->alpha_valid, &sub_alpha_valid);
             }
             break;
     }
@@ -7536,7 +7596,7 @@ static void vj_perform_render_chain_entry(veejay_t *info,performer_t *p, vjp_kf 
     }
 
     vj_perform_apply_first(info,p,setup,frames,fx_entry,effect_id,chain_entry,
-            atomic_load_long_long(&settings->current_frame_num), fx_entry->fx_instance,pm,
+            vj_perform_fx_frame(info, sample_id, pm), fx_entry->fx_instance,pm,
             &p->primary_buffer[0]->alpha_valid, &p->frame_buffer[chain_entry]->alpha_valid);
 
     if( p->pvar_.fade_entry == chain_entry && p->pvar_.fade_method == 2) {
@@ -9301,7 +9361,7 @@ static int vj_perform_post_chain_sample(veejay_t *info,performer_t *p, VJFrame *
         opacity = (int) sample_get_fader_val(sample_id);
     else if(mode == SAMPLE_FADER_CURVE) {
         int kf_opacity = 0;
-        long long n_frame = atomic_load_long_long(&info->settings->current_frame_num);
+        long long n_frame = vj_perform_fx_frame(info, sample_id, VJ_PLAYBACK_MODE_SAMPLE);
         if(sample_chain_fade_get_value(sample_id, n_frame, &kf_opacity))
             opacity = kf_opacity;
         else
@@ -9402,7 +9462,7 @@ static int vj_perform_post_chain_tag(veejay_t *info,performer_t *p, VJFrame *fra
         opacity = (int) vj_tag_get_fader_val(sample_id);
     else if(mode == SAMPLE_FADER_CURVE) {
         int kf_opacity = 0;
-        long long n_frame = atomic_load_long_long(&info->settings->current_frame_num);
+        long long n_frame = vj_perform_fx_frame(info, sample_id, VJ_PLAYBACK_MODE_TAG);
         if(vj_tag_chain_fade_get_value(sample_id, n_frame, &kf_opacity))
             opacity = kf_opacity;
         else
@@ -18479,6 +18539,14 @@ int vj_perform_queue_video_frame(veejay_t *info, VJFrame *dst)
                        atomic_load_long_long(&info->settings->master_frame_num);
     int trace = vj_perform_ssm_debug_enabled() && vj_perform_ssm_debug_periodic(render_frame);
 
+    if(info->uc && (info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE ||
+                    info->uc->playback_mode == VJ_PLAYBACK_MODE_TAG))
+        atomic_store_long_long(&settings->fx_frame_num,
+                               vj_perform_fx_transport_tick(info, info->uc->sample_id,
+                                                            info->uc->playback_mode, cur_frame));
+    else
+        atomic_store_long_long(&settings->fx_frame_num, render_frame);
+
     if(trace)
         veejay_msg(VEEJAY_MSG_DEBUG,
                    "[PERF-SSM] frame-begin frame=%lld sample=%d mode=%s dst=%p dst_ssm=%s effect1=%p/%s effect2=%p/%s out_buf=%d",
@@ -18526,6 +18594,9 @@ int vj_perform_queue_video_frame(veejay_t *info, VJFrame *dst)
 
         sample_position += start;
 
+        vj_perform_fx_transport_tick(info, info->settings->transition.next_id,
+                                     info->settings->transition.next_type, sample_position);
+
         vj_perform_queue_video_frames( info,info->effect_frame3, info->effect_frame4, g->B, info->settings->transition.next_id, info->settings->transition.next_type, sample_position );
     }
 
@@ -18554,6 +18625,10 @@ int vj_perform_queue_video_frame(veejay_t *info, VJFrame *dst)
 
     const uint64_t osd_start = vj_perf_now_ns();
     vj_perform_scene_detect_frame(settings, info->effect_frame1, render_frame);
+    vj_geometry_process(info->effect_frame1->data[0],
+                        info->effect_frame1->width,
+                        info->effect_frame1->height,
+                        info->effect_frame1->stride[0] > 0 ? info->effect_frame1->stride[0] : info->effect_frame1->width);
 
     vj_perform_render_font( info, settings, info->effect_frame1);
 
@@ -18886,6 +18961,9 @@ void vj_perform_inc_frame(veejay_t *info, int num)
     if (max_sfd > 1 && cur_slice < (max_sfd - 1)) {
         atomic_store_int(&settings->audio_slice, cur_slice + 1);
 
+        if (cycle_done)
+            atomic_add_fetch_old_int(&settings->fx_loop_edges, 1);
+
         if (cycle_done && mode != VJ_PLAYBACK_MODE_PLAIN) {
             vj_perform_maybe_publish_sequence_boundary(info,
                                                        mode,
@@ -19048,6 +19126,9 @@ void vj_perform_inc_frame(veejay_t *info, int num)
             vj_perform_audio_handle_sample_loop_reset(info, next_frame);
 #endif
     }
+
+    if (cycle_done)
+        atomic_add_fetch_old_int(&settings->fx_loop_edges, 1);
 
     if (mode != VJ_PLAYBACK_MODE_PLAIN && cycle_done) {
         vj_perform_maybe_publish_sequence_boundary(info,

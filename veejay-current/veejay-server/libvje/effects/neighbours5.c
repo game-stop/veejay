@@ -201,6 +201,27 @@ void neighbours5_free(void *ptr)
     free(n);
 }
 
+/* scratch slots indexed by omp_get_thread_num(): size for the largest team
+   the engine can start (vje_advise_num_threads), not the caller's ICV */
+static int nb5_worker_slots(int len)
+{
+#ifdef _OPENMP
+    int n = omp_get_max_threads();
+    const int team = vje_advise_num_threads(len);
+    const int procs = omp_get_num_procs();
+
+    if(team > n)
+        n = team;
+    if(procs > n)
+        n = procs;
+
+    return n;
+#else
+    (void) len;
+    return 1;
+#endif
+}
+
 void *neighbours5_malloc(int w, int h)
 {
     nb5_t *n = (nb5_t*) vj_calloc(sizeof(nb5_t));
@@ -221,7 +242,7 @@ void *neighbours5_malloc(int w, int h)
     n->src[2] = n->src[1] + len;
     n->bin = n->src[2] + len;
     n->scratch = (int*) vj_calloc(
-        sizeof(int) * NB5_SCRATCH_STRIDE * (size_t)omp_get_max_threads());
+        sizeof(int) * NB5_SCRATCH_STRIDE * (size_t)nb5_worker_slots(len));
 
     if(!n->scratch) {
         neighbours5_free(n);

@@ -123,6 +123,10 @@ can also auto-connect to locally running instances when requested.
 .PP
 Preview can be enabled at startup with \fB--preview\fR or toggled from the UI.
 Preview quality uses the levels full, half, quarter, and one eighth. The
+selected level sets the capture size of the main preview and of every track
+preview, is marked on its button, and stays in effect across reconnects. When
+a connection is re-established, the main track's preview follows the preview
+toggle. The
 preview panel also exposes greyscale and alpha-only preview modes, preview
 speed, preview scale, and preview dimensions where available.
 .PP
@@ -835,6 +839,34 @@ The curve widget shows frame, value, and timecode near the active marker. Live
 traces can be shown as underlays or as the current live overview. User edits
 and stored curves can override the live trace until a later backend refresh or
 clear operation restores backend-authoritative display.
+.SS Log interpolation
+The Log toggle next to the curve type buttons makes linear and spline curves
+interpolate in the log domain: between two curve points the parameter changes
+by equal ratios of its distance to the parameter minimum instead of by equal
+steps.  This suits parameters with a wide range, where a linear sweep spends
+most of its time at large values.  The setting is stored with the curve.
+.PP
+FX parameter sliders for parameters whose range spans 1000 or more use a log
+scale: each slider step changes the value by the same ratio, so small values
+are as easy to set as large ones.  The value sent to the engine is the
+parameter value itself.
+.SS FX timeline transport
+Below the animation curve, the FX transport strip controls the FX timeline of
+the playing sample or stream: the mode (Locked, Free Run, Ping Pong, Random
+Step, Drift, Beat Nudged, Elastic), the FX loop type (once, loop, bounce), the
+direction, the speed in percent and the frame repeat.  Random Step shows the
+jump interval, Beat Nudged shows the nudge amount, and Elastic shows the nudge,
+stiffness, damping and lag.  Reset moves the FX cursor to the start of the FX
+loop.
+.PP
+The bar under the controls shows the sample frame range, the FX loop region,
+the sample position in orange and the FX cursor in cyan.  A click or drag on
+the bar moves the FX cursor, dragging an edge of the FX loop region moves that
+edge, and a double click sets the FX loop back to the sample range.
+.PP
+When the FX transport runs apart from the sample (every mode except Locked),
+the animation curve shows the FX cursor as a dashed cyan line marked FX, with a
+diamond on the curve at the value the FX chain receives.
 .SH AUDIO OUTPUT
 Reloaded's audio controls are split into global default output, per-sample
 overrides, JACK master level, and recording source. These are separate

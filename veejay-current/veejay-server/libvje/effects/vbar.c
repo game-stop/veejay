@@ -284,6 +284,8 @@ void vbar_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     const float fast = 0.245f;
     const float slow = 0.112f;
 
+#pragma omp single
+    {
     if(!vbar->initialized) {
         vbar->top_y_env = (float)top_y_delta;
         vbar->bot_y_env = (float)bot_y_delta;
@@ -306,7 +308,6 @@ void vbar_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     const int top_x_base = clampi((int)(vbar->top_x_env + 0.5f), 0, width);
     const int bot_x_base = clampi((int)(vbar->bot_x_env + 0.5f), 0, width);
     const int slide_q = clampi((int)(vbar->slide_env + 0.5f), 0, 1000);
-    const int glow_q = clampi((int)(vbar->glow_env + 0.5f), 0, 1000);
 
     const int slide_limit = width > height ? width : height;
     const int slide_depth_q = slide_q;
@@ -331,12 +332,14 @@ void vbar_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     const int top_x_eff = top_x_base + lfo_x;
     const int bot_x_eff = bot_x_base - lfo_x;
 
-    const int left_width = width / divider;
-
     vbar->bar_top_auto = wrap_add(vbar->bar_top_auto, top_y_eff, height);
     vbar->bar_top_vert = wrap_add(vbar->bar_top_vert, top_x_eff, width);
     vbar->bar_bot_auto = wrap_add(vbar->bar_bot_auto, bot_y_eff, height);
     vbar->bar_bot_vert = wrap_add(vbar->bar_bot_vert, bot_x_eff, width);
+    }
+
+    const int glow_q = clampi((int)(vbar->glow_env + 0.5f), 0, 1000);
+    const int left_width = width / divider;
 
     vbar_copy_region(
         frame,

@@ -151,14 +151,20 @@ void medianfilter_apply(void *ptr, VJFrame *frame, int *args)
 
     uint8_t **buffer = m->buffer;
 
+    /* ctmf() asserts width >= 2r+1 and height >= 2r+1 */
+    const int min_y = width < height ? width : height;
+    const int min_uv = uv_width < uv_height ? uv_width : uv_height;
+    const int radius_y = clampi(radius, 0, (min_y - 1) / 2);
+    const int radius_uv = clampi(radius, 0, (min_uv - 1) / 2);
+
 #pragma omp sections
     {
 #pragma omp section
-        { ctmf(Y,  buffer[0], width,    height,    width,    width,    radius, 1, l2_cache_size_); }
+        { ctmf(Y,  buffer[0], width,    height,    width,    width,    radius_y, 1, l2_cache_size_); }
 #pragma omp section
-        { ctmf(Cb, buffer[1], uv_width, uv_height, uv_width, uv_width, radius, 1, l2_cache_size_); }
+        { ctmf(Cb, buffer[1], uv_width, uv_height, uv_width, uv_width, radius_uv, 1, l2_cache_size_); }
 #pragma omp section
-        { ctmf(Cr, buffer[2], uv_width, uv_height, uv_width, uv_width, radius, 1, l2_cache_size_); }
+        { ctmf(Cr, buffer[2], uv_width, uv_height, uv_width, uv_width, radius_uv, 1, l2_cache_size_); }
     }
 
 #pragma omp sections

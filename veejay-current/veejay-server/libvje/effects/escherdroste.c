@@ -255,6 +255,11 @@ static void escherdroste_render(box_escherdroste_t *t, VJFrame *frame, int *args
             t->time += args[0] * 0.000725f;
             t->phase += args[4] * 0.000725f;
         }
+        /* only the fractional part is used (16-bit fixed point mask);
+         * keep the accumulators small so the float->int32 conversion
+         * below never overflows */
+        t->time = fmod(t->time, 1.0);
+        t->phase = fmod(t->phase, 1.0);
     }
 
     const float branches = (float)(args[2] < 1 ? 1 : (args[2] > 20 ? 20 : args[2]));

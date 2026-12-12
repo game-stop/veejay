@@ -579,11 +579,11 @@ void timedistort_apply(void *ptr, VJFrame *frame, int *args)
     {
         td->plane = (td->plane + 1) & td->plane_mask;
         td->warptimeFrame ^= 1;
-
-        if(interpolate)
-            motionmap_interpolate_frame(td->motionmap, frame, td->N__, td->n__);
-
-        if(motion)
-            motionmap_store_frame(td->motionmap, frame);
     }
+
+    if(interpolate)
+        motionmap_interpolate_frame(td->motionmap, frame, td->N__, td->n__);
+
+    if(motion)
+        motionmap_store_frame(td->motionmap, frame);
 }

@@ -319,6 +319,8 @@ void virtualcamera_apply(void *ptr, VJFrame *frame, int *args)
     const int lock_aspect  = args[P_LOCK_ASPECT] ? 1 : 0;
     const int edge_black   = args[P_EDGE_MODE] ? 1 : 0;
 
+#pragma omp single
+    {
     if(!c->is_initialized) {
         c->speed_env = (float)speed_arg;
         c->zoom_env = (float)zoom_arg;
@@ -336,7 +338,6 @@ void virtualcamera_apply(void *ptr, VJFrame *frame, int *args)
     const float speed = virtualcamera_param1000_to_unit((int)(c->speed_env + 0.5f));
     const float zoom_t = virtualcamera_param1000_to_unit((int)(c->zoom_env + 0.5f));
     const float pan_t = virtualcamera_param1000_to_unit((int)(c->pan_env + 0.5f));
-    const float shake_t = virtualcamera_param1000_to_unit((int)(c->shake_env + 0.5f));
 
     const float fov_w_base = ((float)fov_w_arg * (float)w) * 0.001f;
     const float fov_h_base = lock_aspect
@@ -373,6 +374,9 @@ void virtualcamera_apply(void *ptr, VJFrame *frame, int *args)
         c->current_fov_w += (fov_w_target - c->current_fov_w) * fov_speed;
         c->current_fov_h += (fov_h_target - c->current_fov_h) * fov_speed;
     }
+    }
+
+    const float shake_t = virtualcamera_param1000_to_unit((int)(c->shake_env + 0.5f));
 
     float sample_x = c->current_x;
     float sample_y = c->current_y;

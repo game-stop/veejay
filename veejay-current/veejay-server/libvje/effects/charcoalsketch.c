@@ -188,7 +188,7 @@ void charcoalsketch_apply(void *ptr, VJFrame *frame, int *args)
         }
     }
 
-    if(frame->data[1] && frame->data[2])
+#pragma omp single
     {
         const int uv_len = frame->ssm ? frame->len : frame->uv_len;
 

@@ -262,6 +262,16 @@ void trimirror_apply(void *ptr, VJFrame *frame, int *args)
     const int raw_spin_drive = args[P_SPIN_DRIVE];
     const int raw_zoom_drive = args[P_ZOOM_DRIVE];
 
+    uint8_t *restrict Y  = frame->data[0];
+    uint8_t *restrict U  = frame->data[1];
+    uint8_t *restrict V  = frame->data[2];
+
+    uint8_t *restrict srcY = s->buf[0];
+    uint8_t *restrict srcU = s->buf[1];
+    uint8_t *restrict srcV = s->buf[2];
+
+#pragma omp single
+    {
     if(!s->state_ready) {
         s->segment_state = (float)raw_segments;
         s->rotation_state = (float)raw_rotation;
@@ -286,27 +296,17 @@ void trimirror_apply(void *ptr, VJFrame *frame, int *args)
     s->spin_drive_state = trimirror_smooth(s->spin_drive_state, (float)raw_spin_drive, geom_fast);
     s->zoom_drive_state = trimirror_smooth(s->zoom_drive_state, (float)raw_zoom_drive, geom_fast);
 
-    int segments = trimirror_clampi((int)(s->segment_state + 0.5f), 1, TRIMIRROR_MAX_SEGMENTS);
-
-    const float spin_drive = s->spin_drive_state * 0.001f;
-    const float zoom_drive = s->zoom_drive_state * 0.001f;
-
-    uint8_t *restrict Y  = frame->data[0];
-    uint8_t *restrict U  = frame->data[1];
-    uint8_t *restrict V  = frame->data[2];
-
-    uint8_t *restrict srcY = s->buf[0];
-    uint8_t *restrict srcU = s->buf[1];
-    uint8_t *restrict srcV = s->buf[2];
-
     veejay_memcpy(srcY, Y, len);
     veejay_memcpy(srcU, U, len);
     veejay_memcpy(srcV, V, len);
 
-    const float spin = s->spin_state * 0.00125f;
-    const float direct_spin = spin_drive * 0.0125f;
+    s->phase = trimirror_wrap_angle(s->phase + s->spin_state * 0.00125f + s->spin_drive_state * 0.001f * 0.0125f);
+    }
 
-    s->phase = trimirror_wrap_angle(s->phase + spin + direct_spin);
+    int segments = trimirror_clampi((int)(s->segment_state + 0.5f), 1, TRIMIRROR_MAX_SEGMENTS);
+
+    const float spin_drive = s->spin_drive_state * 0.001f;
+    const float zoom_drive = s->zoom_drive_state * 0.001f;
 
     const float user_rot = s->rotation_state * (TRIMIRROR_TWO_PI / 360.0f);
     const float base_angle = trimirror_wrap_angle(user_rot + s->phase + spin_drive * 0.16f * sinf(s->phase * 1.37f));

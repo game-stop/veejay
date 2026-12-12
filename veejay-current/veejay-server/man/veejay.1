@@ -448,6 +448,89 @@ Beat auto-FX mode values are 0 for off, 1 for primary, 2 for primary plus
 motion, 3 for primary plus motion plus memory, and 4 for chaos. Individual FX
 chain entries can also have beat control enabled or disabled at runtime.
 
+.SH FX TIMELINE TRANSPORT
+Every sample and stream owns an FX timeline transport.  Its cursor is the frame
+at which the FX chain is evaluated: parameter keyframe curves, the chain
+opacity curve and the beat auto-FX curves.  The sample transport (frame
+position, loop mode, speed, frame repeat) moves the video; the FX transport
+moves the animation, with its own cursor, loop, speed, frame repeat and
+direction.  The FX transport advances once per rendered video frame.
+.TP
+.B Locked
+The FX cursor is the sample position.  This is the default mode.
+.TP
+.B Free Run
+The FX cursor moves at its own speed and direction, independently of the
+sample.
+.TP
+.B Ping Pong
+The FX cursor moves at its own speed and reverses its direction at every
+sample loop edge.
+.TP
+.B Random Step
+The FX cursor moves at its own speed and jumps to a random frame of the FX
+loop at every sample loop edge, or every N frames when N is set.
+.TP
+.B Drift
+The FX cursor advances with the sample speed multiplied by the FX speed, so an
+FX speed of 103 percent drifts slowly ahead of a sample playing at speed 1.
+.TP
+.B Beat Nudged
+The FX cursor advances like Drift; a kick pushes it forward by the nudge
+amount, a snare by half of it, and bass energy pushes it continuously.
+.TP
+.B Elastic
+The FX cursor is a damped spring pulled toward the sample position plus the
+lag.  Kicks, snares and bass add velocity, so the animation overshoots and
+settles back.  When the sample loops or jumps, the cursor moves along with it.
+.PP
+The FX loop defaults to the full frame range of the sample or stream; a loop
+in or out point of -1 selects that default.  At the FX loop edge the cursor
+stops (once), wraps (loop) or reverses (bounce).  A sample recording starts
+with the FX cursor at the beginning of the FX loop.  The FX transport settings
+are saved with the sample list.
+.PP
+The FX transport is set with VIMS selector 399:
+.BI 399: " id property value" ;
+where id 0 selects the playing sample or stream.  Properties: 0 mode (0 locked,
+1 free run, 2 ping pong, 3 random step, 4 drift, 5 beat nudged, 6 elastic),
+1 loop type (0 once, 1 loop, 2 bounce), 2 speed in percent (0..1000),
+3 direction (1 or -1), 4 frame repeat (0..100), 5 loop in, 6 loop out,
+7 random step every N frames (0 at the sample loop edge only), 8 beat nudge in
+frames (0..250), 9 cursor position, 10 reset the cursor to the start of the FX
+loop, 11 elastic stiffness (1..1000, in 1/1000 per frame), 12 elastic damping
+(0..1000, in 1/1000 per frame), 13 elastic lag in frames (-1000..1000).
+.PP
+The status line reports the FX transport of the playing sample or stream in
+tokens 163 to 175: mode, cursor, loop type, speed, direction, frame repeat,
+loop in, loop out, random step, nudge, stiffness, damping and lag.
+.SH GROUP GEOMETRY
+Group geometry reduces a set of points to a few control signals that other
+programs read from the status line.  The points come from motion in the
+rendered output, from an external tracker, or from both.
+.PP
+Motion analysis compares each output frame, before text and OSD are drawn,
+with the previous one on a 64x36 grid.  Connected cells whose luma changed by
+at least the motion threshold form a blob; blobs smaller than the minimum
+size are ignored, and the centroid of each remaining blob is one point.
+.PP
+External points arrive with VIMS 43, for example
+.B 43:120 300 480 310 860 700;
+from any VIMS or OSC client.  Coordinates run 0..1000 across the frame, at
+most 64 points are used, and points that are not refreshed expire after one
+second.  An empty message clears them.
+.PP
+.B 42:source threshold minimum;
+configures the analysis: source 0 is off, 1 motion blobs, 2 external points
+and 3 both; the motion threshold is 1..255 (default 24) and the minimum blob
+size 1..100 grid cells (default 3).  The analysis is off by default.
+.PP
+Status tokens 176..184 carry the source, the point count, the centroid x and
+y, the spread (RMS distance to the centroid), the convex hull area in
+thousandths of the frame, the hull circularity (0..1000, 1000 for a circle),
+the elongation (0 for a round group, 1000 for points on a line) and the zone
+vote: the third of the frame (0 left, 1 center, 2 right) holding most points,
+or -1 when there are none.  All coordinates use the 0..1000 range.
 .SH GENERAL USAGE
 
 Veejay has a console and a video window.
@@ -507,6 +590,162 @@ VIMS, Veejay's Internal Message System, provides remote control. With
 a command-line utility, you can control almost all veejay functions on the fly,
 including in headless setups. You can script performances or video installations
 and connect them to external systems.
+
+.SH OPEN SOUND CONTROL (OSC)
+Veejay receives OSC messages over UDP on the VIMS port plus 4 (3494 by
+default).  With
+.B -M/--multicast-osc
+the receiver joins the given multicast group on that port.  OSC messages are
+executed by the same thread, and in the same way, as VIMS messages from TCP
+clients; veejay reads up to 64 datagrams per rendered frame.  An OSC sender is
+not a TCP client: events act on the sample or stream that is playing, and
+nothing is written to connected TCP clients.
+.SS Addresses
+.TP
+.B /vims/NNN
+Every VIMS event that does not return data, by its three-digit selector, for
+example
+.B /vims/020
+or
+.BR /vims/399 .
+.TP
+.B /vims/name
+The same events by name.  The name is the VIMS symbol in lower case, without
+the VIMS_ prefix and with underscores replaced by dots; these are the selector
+names of the sendVIMS Pure Data external.  Examples:
+.B /vims/fx.transport
+(399),
+.B /vims/geometry.config
+(42),
+.B /vims/geometry.points
+(43),
+.B /vims/video.set.speed
+(20),
+.B /vims/set.mode.and.go
+(328).
+.TP
+.B /vims/5NN
+Execute VIMS bundle 5NN (500..598).  A bundle that does not exist is reported
+and ignored.
+.TP
+.B Descriptive aliases
+Short paths for common events, such as
+.BR /sample/play ,
+.BR /video/speed ,
+.BR /chain/opacity ,
+.B /console/quit
+and
+.BR /stream/new/v4l .
+.B veejay -u
+and
+.B /osc/list
+show all of them.
+.TP
+.B /osc/list [port] [host]
+Reply with one
+.B /osc/list/event
+message per event (selector, numeric address, named address, format, number
+of arguments, description), one
+.B /osc/list/alias
+message per alias (alias, numeric address, selector), one
+.B /osc/list/bundle
+message per existing bundle, and a final
+.B /osc/list/end
+message with the three counts.
+.TP
+.B /osc/help selector|name|address [port] [host]
+Reply with a
+.B /osc/help
+message describing one event: selector, numeric address, named address,
+description, format, number of arguments, "required" or "optional", and for
+each argument its help text and default value.  The same text is written to
+the console.  Without arguments,
+.B /osc/help
+replies with a short usage line.
+.TP
+.B /osc/vims """NNN:arguments;"""
+Execute a VIMS text message, for example
+.BR """080:1;""" .
+Further OSC arguments are appended, separated by spaces.  Messages starting
+with BUN and KEY are accepted as well.
+.TP
+.B /osc/sender host port
+Send a
+.B /status
+message with 17 integers to host:port every rendered frame: playback mode,
+real fps, frame number, sample or stream id, FX chain on/off, first frame,
+last frame, speed, frame repeat, loop type, in point, out point, number of
+samples, frames per 100 seconds, cycle count low, cycle count high and macro
+status.  This address exists when veejay is built with liblo.
+.PP
+Replies go to the address and port the message came from.  An integer argument
+selects another port and a numeric IPv4 address (or localhost) another host.
+.PP
+Selectors that return data over the TCP command connection have no OSC
+address: 400..499 except 451 and 454, and 7, 9 and 259.  Use
+.B sayVIMS
+or another TCP VIMS client for them.
+.PP
+OSC address patterns (*, ?, [ ], { }) are matched against the address space;
+a pattern that matches several addresses executes each of them, so a pattern
+such as /vims/* also matches /vims/quit.  OSC bundles are executed
+immediately, in order, regardless of their time tag; bundles may be nested
+up to 8 levels deep.
+.SS Arguments
+OSC arguments fill the VIMS arguments of the event in order.
+.IP \(bu 2
+i, h, T and F are integers (T is 1, F is 0).
+.IP \(bu 2
+f and d are rounded to the nearest integer and clamped to the 32-bit range.
+.IP \(bu 2
+s and S are strings.  Where the event expects an integer, the string must hold
+a number.  A number where the event expects a string is written in decimal.
+c is a one-character string.
+.IP \(bu 2
+N (nil) and I (impulse) select the default value of that argument; for a
+string argument they give an empty string.
+.IP \(bu 2
+Omitted trailing arguments take the default values listed by
+.B veejay -u
+and
+.BR /osc/help ,
+except for events that require all arguments, which are rejected with a
+description of their arguments.
+.IP \(bu 2
+Additional arguments are rejected, unless the last argument of the event is
+a long string (file names, point lists, parameter lists).  Then the remaining
+OSC arguments are joined with spaces into that string, so
+.B /vims/geometry.points 120 300 480 310
+and
+.B /vims/chain.entry.set.preset 0 -1 12 1 100 200
+work without quoting.
+.IP \(bu 2
+Strings hold at most 255 bytes, long strings at most 4095 bytes.  A single
+OSC message holds at most 8192 bytes.
+.IP \(bu 2
+Events without arguments accept an optional trigger value: they execute when
+no argument is given or when the first argument is non-zero, so the release
+of a controller button (0, 0.0 or F) is ignored.
+.IP \(bu 2
+Messages without a type tag string carry 32-bit integers.  Blobs, time tags,
+MIDI, colour and array arguments are not supported; such messages, and
+messages that are truncated or not terminated, are reported and ignored.
+.PP
+Examples, using
+.B oscsend
+from liblo:
+.PP
+.RS
+.nf
+\fBoscsend localhost 3494 /vims/fx.transport iii 0 2 150\fR
+\fBoscsend localhost 3494 /vims/399 iii 0 0 1\fR
+\fBoscsend localhost 3494 /vims/geometry.config iii 2 24 3\fR
+\fBoscsend localhost 3494 /vims/geometry.points s "120 300 480 310"\fR
+\fBoscsend localhost 3494 /sample/play ii 1 0\fR
+\fBoscsend localhost 3494 /osc/help s fx.transport\fR
+\fBoscsend localhost 3494 /osc/list i 9000\fR
+.fi
+.RE
 
 .SH OPTIONS
 
@@ -1425,8 +1664,16 @@ Veejay creates a new directory in your home directory:
 
 .TP
 .B .veejay/recovery
-If veejay stops unexpectedly, it will try to save your samplelist and editlist
-before aborting. Most of the time, veejay will be able to recover fully.
+When veejay crashes or stops, it saves its samplelist and editlist here as
+.BI recovery_samplelist_p PID .sl
+and
+.BI recovery_editlist_p PID .edl\fR.
+Each file is written under a temporary
+.B .part
+name and renamed when complete, so a recovery file is never truncated. Saving
+the crash state is bounded to 10 seconds; a crashed veejay that cannot finish
+within that time terminates. Loading both files restores the samples, and
+veejay-director uses them to restart crashed engines.
 
 .TP
 .B .veejay/plugins.cfg
@@ -1728,7 +1975,10 @@ input.
 
 .TP
 .B [CTRL] + [r]
-Start recording.
+Start recording. A sample recording begins at the sample's first frame in its
+playing direction: the start, or the marker in point when markers are set, for
+forward playback, and the end for reverse playback. FX animation follows the
+same position. A sequence recording begins at the first slot of the sequence.
 
 .TP
 .B [CTRL] + [s]

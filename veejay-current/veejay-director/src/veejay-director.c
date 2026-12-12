@@ -42,6 +42,7 @@
 
 #include "director-model.h"
 #include "director-presets.h"
+#include "director-cue-ui.h"
 #include "director-client.h"
 #include "director-wire.h"
 #include "director-ndi.h"
@@ -60,6 +61,18 @@
 #define DIRECTOR_PREVIEW_RETRY_INITIAL_US 250000LL
 #define DIRECTOR_PREVIEW_RETRY_MAX_US 30000000LL
 #define DIRECTOR_RETIRE_POLL_MS 100
+/* Crash recovery pacing: restart attempts back off from the base delay up to
+ * the cap; a recovered engine refills its retry budget only after staying up
+ * for the stability window, so a state that crashes again shortly after
+ * loading runs into the retry limit instead of looping forever. */
+#define DIRECTOR_RECOVERY_BASE_DELAY_MS 800
+#define DIRECTOR_RECOVERY_MAX_DELAY_MS 15000
+#define DIRECTOR_RECOVERY_STABLE_SECONDS 30
+/* A managed engine whose process runs but whose control link stays down this
+ * long is considered hung: it gets SIGABRT so its crash handler saves the
+ * recovery files, then SIGKILL if it is still there after the grace period. */
+#define DIRECTOR_HANG_TIMEOUT_SECONDS 20
+#define DIRECTOR_HANG_KILL_GRACE_SECONDS 15
 #define DIRECTOR_PREVIEW_DEFAULT_QUALITY_DIVISOR 8
 #define DIRECTOR_PREVIEW_DEFAULT_FRAME_STRIDE 4
 #define DIRECTOR_ROUTE_APPLY_RETRY_US 2500000LL
@@ -105,7 +118,8 @@ enum {
     DIRECTOR_PAGE_INSTANCE,
     DIRECTOR_PAGE_SCREEN,
     DIRECTOR_PAGE_TELEMETRY,
-    DIRECTOR_PAGE_LOG
+    DIRECTOR_PAGE_LOG,
+    DIRECTOR_PAGE_CUES
 };
 
 typedef struct _DirectorApp DirectorApp;
@@ -841,6 +855,8 @@ struct _DirectorApp {
     gint64 start_all_deadline;
     guint live_ui_idle;
     gboolean live_ui_sync_previews;
+
+    DirectorCueUi *cue_ui;
 };
 
 static void director_refresh_all_ui(DirectorApp *app);
@@ -981,6 +997,10 @@ static DirectorVenueOutput *director_active_venue_output(DirectorApp *app,
 static void director_restart_instance(DirectorApp *app, DirectorInstance *instance);
 static void director_recovery_schedule(DirectorApp *app, DirectorInstance *instance);
 static void director_recovery_clear_files(DirectorInstance *instance);
+static void director_recovery_reset(DirectorInstance *instance);
+static void director_hang_watch_cancel(DirectorInstance *instance);
+static void director_hang_watch_arm(DirectorApp *app, DirectorInstance *instance);
+static void director_recovery_mark_recovered(DirectorApp *app, DirectorInstance *instance);
 static void director_invalidate_video_wires_from_source(DirectorApp *app, const DirectorInstance *source);
 static DirectorInstance *director_live_route_source(DirectorApp *app,
                                                     DirectorInstance *target,
@@ -5414,6 +5434,15 @@ static void director_expire_instance(DirectorApp *app,
     director_stop_client(instance);
     director_stop_instance(app, instance);
 
+    /* A managed engine is part of the show configuration: stop it and stop
+     * monitoring it, but keep it so it can be started again. */
+    if(instance->managed) {
+        director_log(app, "%s stays in the show; start it again when its endpoint is available", id);
+        g_free(id);
+        director_refresh_all_ui(app);
+        return;
+    }
+
     if(!instance->process_running && !instance->eidolon_running &&
        !instance->reloaded_running) {
         director_remove_instance_completely(app, instance);
@@ -5461,6 +5490,7 @@ static void director_client_event(DirectorClient *client,
     gboolean previous_ready = instance->backend_ready;
     switch(event) {
         case DIRECTOR_CLIENT_CONNECTED:
+            director_hang_watch_cancel(instance);
             director_clear_live_connection_state(instance);
             instance->connected = TRUE;
             sync_preview_targets = TRUE;
@@ -5472,10 +5502,12 @@ static void director_client_event(DirectorClient *client,
             const gboolean was_connected = instance->connected;
             if(was_connected) {
                 if(instance->managed && director_instance_is_local(instance) &&
-                   instance->process_running)
+                   instance->process_running) {
                     director_log(app,
                                  "%s control link disconnected; process is still running, waiting for VIMS reconnect",
                                  instance->id);
+                    director_hang_watch_arm(app, instance);
+                }
                 else
                     director_log(app, "%s disconnected", instance->id);
             }
@@ -5562,19 +5594,8 @@ static void director_client_event(DirectorClient *client,
                         director_client_query_v4l(instance->client, 0);
                 }
                 instance->physical_restore_pending = FALSE;
-                if(instance->recovery_active) {
-                    const gdouble elapsed = instance->recovery_started_us > 0 ?
-                        (gdouble)(g_get_monotonic_time() - instance->recovery_started_us) / 1000000.0 : 0.0;
-                    director_log(app, "Recovered %s in %.1f s", instance->id, elapsed);
-                    instance->recovery_active = FALSE;
-                    instance->recovery_attempts = 0;
-                    instance->recovery_started_us = 0;
-                    director_recovery_clear_files(instance);
-                    if(instance->recovery_timer) {
-                        g_source_remove(instance->recovery_timer);
-                        instance->recovery_timer = 0;
-                    }
-                }
+                if(instance->recovery_active)
+                    director_recovery_mark_recovered(app, instance);
             }
             if(previous_ready != instance->backend_ready)
                 sync_preview_targets = TRUE;
@@ -5740,6 +5761,140 @@ static void director_recovery_clear_files(DirectorInstance *instance)
     instance->recovery_source_pid = 0;
 }
 
+/* Forget every recovery decision, for an intentional stop or an exhausted
+ * retry budget. */
+static void director_recovery_reset(DirectorInstance *instance)
+{
+    if(!instance)
+        return;
+    if(instance->recovery_timer) {
+        g_source_remove(instance->recovery_timer);
+        instance->recovery_timer = 0;
+    }
+    if(instance->recovery_stable_timer) {
+        g_source_remove(instance->recovery_stable_timer);
+        instance->recovery_stable_timer = 0;
+    }
+    instance->recovery_active = FALSE;
+    instance->recovery_unstable = FALSE;
+    instance->recovery_skip_crash_state = FALSE;
+    instance->recovery_attempts = 0;
+    instance->recovery_started_us = 0;
+    director_recovery_clear_files(instance);
+}
+
+static gboolean director_recovery_stable_timeout(gpointer data)
+{
+    ProcessWait *watch = data;
+    DirectorInstance *instance = watch->instance;
+    instance->recovery_stable_timer = 0;
+    if(instance->recovery_unstable) {
+        director_log(watch->app, "Recovery: %s stayed up for %d s; retry budget restored",
+                     instance->id, DIRECTOR_RECOVERY_STABLE_SECONDS);
+        instance->recovery_unstable = FALSE;
+        instance->recovery_skip_crash_state = FALSE;
+        instance->recovery_attempts = 0;
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void director_recovery_mark_recovered(DirectorApp *app, DirectorInstance *instance)
+{
+    const gdouble elapsed = instance->recovery_started_us > 0 ?
+        (gdouble)(g_get_monotonic_time() - instance->recovery_started_us) / 1000000.0 : 0.0;
+    director_log(app, "Recovered %s in %.1f s (attempt %d/%d)",
+                 instance->id, elapsed, MAX(1, instance->recovery_attempts),
+                 MAX(1, instance->recovery_retry_limit));
+    if(instance->recovery_timer) {
+        g_source_remove(instance->recovery_timer);
+        instance->recovery_timer = 0;
+    }
+    instance->recovery_active = FALSE;
+    instance->recovery_started_us = 0;
+    director_recovery_clear_files(instance);
+
+    /* The attempt counter is kept until the engine proves stable. */
+    instance->recovery_unstable = TRUE;
+    if(instance->recovery_stable_timer)
+        g_source_remove(instance->recovery_stable_timer);
+    ProcessWait *watch = g_new0(ProcessWait, 1);
+    watch->app = app;
+    watch->instance = instance;
+    instance->recovery_stable_timer = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT,
+                                                                 DIRECTOR_RECOVERY_STABLE_SECONDS,
+                                                                 director_recovery_stable_timeout,
+                                                                 watch, g_free);
+}
+
+static void director_hang_watch_cancel(DirectorInstance *instance)
+{
+    if(!instance)
+        return;
+    if(instance->hang_timer) {
+        g_source_remove(instance->hang_timer);
+        instance->hang_timer = 0;
+    }
+    instance->hang_abort_sent = FALSE;
+}
+
+static gboolean director_hang_watch_timeout(gpointer data)
+{
+    ProcessWait *watch = data;
+    DirectorApp *app = watch->app;
+    DirectorInstance *instance = watch->instance;
+    instance->hang_timer = 0;
+
+    if(app->shutting_down || instance->connected || !instance->process_running ||
+       !instance->process || instance->restart_pending ||
+       instance->recovery_stop_requested) {
+        instance->hang_abort_sent = FALSE;
+        return G_SOURCE_REMOVE;
+    }
+
+    ProcessWait *next = g_new0(ProcessWait, 1);
+    next->app = app;
+    next->instance = instance;
+    if(!instance->hang_abort_sent) {
+        director_log(app,
+                     "%s has not answered VIMS for %d s while PID %d is running; "
+                     "sending SIGABRT so it saves its crash state",
+                     instance->id, DIRECTOR_HANG_TIMEOUT_SECONDS, instance->process_pid);
+        instance->hang_abort_sent = TRUE;
+        g_subprocess_send_signal(instance->process, SIGABRT);
+        instance->hang_timer = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT,
+                                                          DIRECTOR_HANG_KILL_GRACE_SECONDS,
+                                                          director_hang_watch_timeout,
+                                                          next, g_free);
+    }
+    else {
+        director_log(app, "%s did not exit after SIGABRT; killing PID %d",
+                     instance->id, instance->process_pid);
+        g_free(next);
+        g_subprocess_force_exit(instance->process);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+/* Arm the hang watchdog when a managed engine loses its control link but its
+ * process keeps running.  Without it a deadlocked engine would never be
+ * restarted. */
+static void director_hang_watch_arm(DirectorApp *app, DirectorInstance *instance)
+{
+    if(!app || !instance || app->shutting_down || instance->hang_timer ||
+       !instance->managed || !director_instance_is_local(instance) ||
+       !instance->process_running || !instance->recovery_restart_engine ||
+       instance->restart_pending || instance->recovery_stop_requested)
+        return;
+    ProcessWait *watch = g_new0(ProcessWait, 1);
+    watch->app = app;
+    watch->instance = instance;
+    instance->hang_abort_sent = FALSE;
+    instance->hang_timer = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT,
+                                                      DIRECTOR_HANG_TIMEOUT_SECONDS,
+                                                      director_hang_watch_timeout,
+                                                      watch, g_free);
+}
+
 static gboolean director_recovery_file_is_fresh(const gchar *path,
                                                  gint64 process_started_real_us)
 {
@@ -5829,14 +5984,15 @@ static gboolean director_recovery_timeout(gpointer data)
         director_log(app, "Recovery exhausted for %s after %d attempt%s",
                      instance->id, instance->recovery_attempts,
                      instance->recovery_attempts == 1 ? "" : "s");
-        instance->recovery_active = FALSE;
-        director_recovery_clear_files(instance);
+        director_recovery_reset(instance);
         return G_SOURCE_REMOVE;
     }
     instance->recovery_attempts++;
-    director_log(app, "Recovery attempt %d/%d: restarting %s",
+    director_log(app, "Recovery attempt %d/%d: restarting %s%s",
                  instance->recovery_attempts, MAX(1, instance->recovery_retry_limit),
-                 instance->id);
+                 instance->id,
+                 instance->recovery_editlist_path ? " from its crash state" :
+                 " with the configured startup");
     director_restart_instance(app, instance);
     if(!instance->process_running && !instance->connected &&
        !instance->restart_timer && !instance->restart_pending &&
@@ -5853,19 +6009,32 @@ static void director_recovery_schedule(DirectorApp *app, DirectorInstance *insta
         return;
     if(!instance->recovery_active) {
         instance->recovery_active = TRUE;
-        instance->recovery_attempts = 0;
+        /* A crash inside the stability window continues the previous
+         * recovery's attempt count. */
+        if(!instance->recovery_unstable)
+            instance->recovery_attempts = 0;
         instance->recovery_started_us = g_get_monotonic_time();
+    }
+    if(instance->recovery_stable_timer) {
+        g_source_remove(instance->recovery_stable_timer);
+        instance->recovery_stable_timer = 0;
     }
     if(instance->recovery_attempts >= MAX(1, instance->recovery_retry_limit)) {
         director_log(app, "Recovery disabled for %s: retry limit reached", instance->id);
-        instance->recovery_active = FALSE;
-        director_recovery_clear_files(instance);
+        director_recovery_reset(instance);
         return;
     }
+    guint delay_ms = DIRECTOR_RECOVERY_BASE_DELAY_MS;
+    for(gint i = 0; i < instance->recovery_attempts && delay_ms < DIRECTOR_RECOVERY_MAX_DELAY_MS; i++)
+        delay_ms *= 2;
+    delay_ms = MIN(delay_ms, DIRECTOR_RECOVERY_MAX_DELAY_MS);
+    if(instance->recovery_attempts > 0)
+        director_log(app, "Recovery: next attempt for %s in %.1f s",
+                     instance->id, delay_ms / 1000.0);
     ProcessWait *watch = g_new0(ProcessWait, 1);
     watch->app = app;
     watch->instance = instance;
-    instance->recovery_timer = g_timeout_add_full(G_PRIORITY_DEFAULT, 800,
+    instance->recovery_timer = g_timeout_add_full(G_PRIORITY_DEFAULT, delay_ms,
                                                    director_recovery_timeout,
                                                    watch, g_free);
 }
@@ -5937,9 +6106,25 @@ static void director_process_waited(GObject *source, GAsyncResult *result, gpoin
     }
     const gboolean unexpected_exit = !instance->restart_pending &&
         !instance->recovery_stop_requested && !watch->app->shutting_down;
-    if(unexpected_exit && instance->recovery_restart_engine)
-        director_recovery_capture_files(watch->app, instance, exited_pid,
-                                        exited_started_real_us);
+    const gboolean launched_crash_state = instance->recovery_launched_crash_state;
+    instance->recovery_launched_crash_state = FALSE;
+    director_hang_watch_cancel(instance);
+    if(unexpected_exit && instance->recovery_restart_engine) {
+        if(launched_crash_state &&
+           (instance->recovery_active || instance->recovery_unstable)) {
+            /* The crash state brought the engine down again: its new
+             * recovery files carry the same state, so do not reuse them. */
+            instance->recovery_skip_crash_state = TRUE;
+            director_recovery_clear_files(instance);
+            director_log(watch->app,
+                         "Recovery: %s crashed again after loading its crash state; "
+                         "the next attempt uses the configured startup",
+                         instance->id);
+        }
+        if(!instance->recovery_skip_crash_state)
+            director_recovery_capture_files(watch->app, instance, exited_pid,
+                                            exited_started_real_us);
+    }
     instance->process_pid = 0;
     instance->process_started_real_us = 0;
     if(instance->process == (GSubprocess*)source) {
@@ -11003,6 +11188,9 @@ static void director_start_instance(DirectorApp *app, DirectorInstance *instance
     instance->process_running = TRUE;
     instance->process_pid = director_subprocess_pid(instance->process);
     instance->process_started_real_us = process_started_real_us;
+    instance->recovery_launched_crash_state = instance->recovery_active &&
+        instance->role != DIRECTOR_ROLE_OUTPUT &&
+        instance->recovery_editlist_path && *instance->recovery_editlist_path;
     if(instance->process_pid > 0)
         director_log(app, "%s managed PID: %d", instance->id, instance->process_pid);
     if(instance->recovery_active && instance->recovery_editlist_path &&
@@ -11043,16 +11231,9 @@ static void director_stop_instance(DirectorApp *app, DirectorInstance *instance)
     if(!instance)
         return;
     instance->recovery_stop_requested = TRUE;
-    if(!instance->restart_pending) {
-        if(instance->recovery_timer) {
-            g_source_remove(instance->recovery_timer);
-            instance->recovery_timer = 0;
-        }
-        instance->recovery_active = FALSE;
-        instance->recovery_attempts = 0;
-        instance->recovery_started_us = 0;
-        director_recovery_clear_files(instance);
-    }
+    director_hang_watch_cancel(instance);
+    if(!instance->restart_pending)
+        director_recovery_reset(instance);
 
     if(instance->reloaded_running)
         director_stop_reloaded_for_instance(app, instance);
@@ -11389,6 +11570,7 @@ static gboolean director_replace_show(DirectorApp *app, DirectorShow *show)
     g_clear_pointer(&app->calibration_selected_device_name, g_free);
     director_show_free(app->show);
     app->show = show;
+    director_cue_ui_show_changed(app->cue_ui);
     director_show_remove_ndi_patch_position(show, "ndi-network-sink");
     if(app->stage_ndi_positions)
         g_hash_table_remove_all(app->stage_ndi_positions);
@@ -23265,6 +23447,42 @@ static void on_about_director(GtkButton *button, gpointer data)
         director_architecture_string());
 #endif
 
+    static const gchar *authors[] = {
+        "Niels Elburg <nwelburg@gmail.com> (2002-2026)",
+        NULL
+    };
+    static const gchar *artists[] = {
+        "Matthijs v. Henten (glade, pixmaps) (2004-2006)",
+        "Dursun Koca (V-logo) (2004)",
+        NULL
+    };
+    static const gchar *contributors[] = {
+        "Jerome Blanchi (d/j/a/y) - GTK3 port, user interface (2015-2020, 2026)",
+        "lauris-nl - client and director hardening (2026)",
+        "Thomas Reinhold - samplebank (2005)",
+        "Toni <oc2pus@arcor.de> - GTK 2.4 support, veejay.spec (2005)",
+        "Tim-Philipp M\303\274ller - CellRendererSpin (2003)",
+        "Patric Schmitz - build fixes (2015-2016)",
+        "frijol - libvje fixes (2017)",
+        "Kasper Jordaens - build fixes (2022)",
+        "t-sin - build fixes (2026)",
+        "gui-lux - documentation (2026)",
+        "orbisai0security - security fix (2026)",
+        "Jaromil - initial repository (2004)",
+        "Jeff Carpenter - XML sample lists (2003)",
+        "David Denny (2004)",
+        "Daniel Jircik (2004)",
+        "Pilo Chambert (2004)",
+        "Peter de Man (2004)",
+        "Stefan Thieme (2004)",
+        "Andrew Wood (2004)",
+        "Kyle Davenport (2004)",
+        "Daniel Rohr (2004)",
+        "Rupert Reddington (2005)",
+        "Maciek Szczesniak - maskstop, cutstop effects (2005)",
+        NULL
+    };
+
     gtk_about_dialog_set_program_name(about, "VeeJay Director");
     gtk_about_dialog_set_version(about, director_version_string());
     gtk_about_dialog_set_comments(about, comments);
@@ -23273,6 +23491,9 @@ static void on_about_director(GtkButton *button, gpointer data)
     gtk_about_dialog_set_website_label(about, "VeeJay on GitHub");
     gtk_about_dialog_set_license_type(about, GTK_LICENSE_GPL_2_0);
     gtk_about_dialog_set_wrap_license(about, TRUE);
+    gtk_about_dialog_set_authors(about, authors);
+    gtk_about_dialog_set_artists(about, artists);
+    gtk_about_dialog_add_credit_section(about, "Contributors", contributors);
 
     gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(app->window));
     gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
@@ -23299,6 +23520,26 @@ static gboolean on_window_delete(GtkWidget *widget, GdkEvent *event, gpointer da
     return FALSE;
 }
 
+static DirectorShow *director_cue_host_show(gpointer data)
+{
+    DirectorApp *app = data;
+    return app->show;
+}
+
+static void director_cue_host_log(const gchar *message, gpointer data)
+{
+    director_log(data, "%s", message);
+}
+
+static void director_cue_host_mark_dirty(gpointer data)
+{
+    DirectorApp *app = data;
+    if(!app->show)
+        return;
+    app->show->dirty = TRUE;
+    director_update_header(app);
+}
+
 static void on_main_page_changed(GtkNotebook *notebook, GtkWidget *page,
                                  guint page_num, gpointer data)
 {
@@ -23316,6 +23557,9 @@ static void on_main_page_changed(GtkNotebook *notebook, GtkWidget *page,
     else if(page_num == DIRECTOR_PAGE_LOG)
         director_status_set_text(app, DIRECTOR_PAGE_LOG,
             "Director events and stdout/stderr from locally launched VeeJay backends");
+    else if(page_num == DIRECTOR_PAGE_CUES)
+        director_status_set_text(app, DIRECTOR_PAGE_CUES,
+            "Cue lists: Space = GO, digit keys = GO with a value, Escape = stop");
     director_overview_previews_sync(app);
     director_source_preview_sync_target(app);
 }
@@ -23465,6 +23709,15 @@ static void director_build_ui(DirectorApp *app)
     gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook),
                              director_build_log_page(app),
                              gtk_label_new("Log"));
+    const DirectorCueUiHost cue_host = {
+        director_cue_host_show,
+        director_cue_host_log,
+        director_cue_host_mark_dirty
+    };
+    app->cue_ui = director_cue_ui_new(GTK_WINDOW(app->window), &cue_host, app);
+    gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook),
+                             director_cue_ui_widget(app->cue_ui),
+                             gtk_label_new("Cues"));
     gtk_paned_pack2(GTK_PANED(main_paned), app->notebook, TRUE, FALSE);
     g_signal_connect(app->notebook, "switch-page", G_CALLBACK(on_main_page_changed), app);
 
@@ -23797,6 +24050,7 @@ static void director_shutdown(GApplication *application, gpointer data)
     (void)application;
     DirectorApp *app = data;
     app->shutting_down = TRUE;
+    director_cue_ui_shutdown(app->cue_ui);
     director_stage_clear_wire_drag(app);
     app->stage_ndi_node_dragging = FALSE;
     g_clear_pointer(&app->stage_ndi_drag_key, g_free);

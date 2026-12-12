@@ -1250,6 +1250,7 @@ static void afm_render_staircase_mirror(mirrormadness_t *m,
         step_w = 2.0f;
     step_y = (0.045f + afm_absf(offset_t) * 0.23f + max_width_t * 0.060f) * (float) h;
 
+#pragma omp single
     afm_build_axis_map(m, 0, 0, w, min_width_t, max_width_t, offset_t, time,
                        m->x_src, m->x_mask, m->x_edge);
 
@@ -1610,9 +1611,12 @@ static void afm_render_barcode_mirror(mirrormadness_t *m,
         min_t = t;
     }
 
+#pragma omp single
+    {
     afm_build_axis_map(m, 3, 0, m->w, min_t, max_t, offset_t * 1.25f, time * 1.10f,
                        m->x_src, m->x_mask, m->x_edge);
     afm_prepare_axis_index(m->x_src, m->x_mask, m->w, m->x_i0, m->x_i1, m->x_w, m->x_n);
+    }
     afm_render_vertical_fast(m, frame, afm_clampf(seam_t * 1.12f, 0.0f, 1.0f));
 }
 
@@ -1633,9 +1637,12 @@ static void afm_render_letterbox_mirror(mirrormadness_t *m,
         min_t = t;
     }
 
+#pragma omp single
+    {
     afm_build_axis_map(m, 4, 1, m->h, min_t, max_t, -offset_t * 0.92f, time * 0.84f,
                        m->y_src, m->y_mask, m->y_edge);
     afm_prepare_axis_index(m->y_src, m->y_mask, m->h, m->y_i0, m->y_i1, m->y_w, m->y_n);
+    }
     afm_render_horizontal_fast(m, frame, afm_clampf(seam_t * 1.08f, 0.0f, 1.0f));
 }
 
@@ -2251,6 +2258,7 @@ static void afm_render_wave_bars(mirrormadness_t *m,
     inv_stripe_w = 1.0f / stripe_w;
     x_phase = time;
 
+#pragma omp single
     for (x = 0; x < w; x++)
         x_warp[x] = afm_lut_sin(m, (float) x * 0.012f + x_phase) * stripe_w * 0.24f;
 
@@ -2425,6 +2433,7 @@ static void afm_render_slit_scan(mirrormadness_t *m,
 
     inv_stripe_w = 1.0f / stripe_w;
 
+#pragma omp single
     for (x = 0; x < w; x++) {
         float coord = (float) x + phase_x;
         float q = coord * inv_stripe_w;
@@ -4036,6 +4045,7 @@ static void afm_render_woven_mirror(mirrormadness_t *m,
     xoff = -offset_t * pitch_x * 0.5f - time * pitch_x * 0.018f;
     yoff =  offset_t * pitch_y * 0.4f + time * pitch_y * 0.02f;
 
+#pragma omp single
     for (x = 0; x < w; x++) {
         float px = (float) x + 0.5f;
         float vx = px + xoff;
@@ -4774,6 +4784,10 @@ void hyperfold_apply(void *ptr, VJFrame *frame, int *args)
     h = m->h;
     len = m->len;
 
+    /* snapshot before the first barrier: m->time is rewritten inside an omp single below */
+    const float time_prev = m->time;
+    const int frame_prev = m->frame;
+
     Y = frame->data[0];
     U = frame->data[1];
     V = frame->data[2];
@@ -4810,8 +4824,8 @@ void hyperfold_apply(void *ptr, VJFrame *frame, int *args)
     motion_profile = afm_mode_motion_profile(mode_i);
 
     if (turbulence_t > 0.0f) {
-        float a = afm_lut_sin(m, m->time * 1.73f + (float) m->frame * 0.013f);
-        float b = afm_lut_sin(m, m->time * 2.41f + 2.10f);
+        float a = afm_lut_sin(m, time_prev * 1.73f + (float) frame_prev * 0.013f);
+        float b = afm_lut_sin(m, time_prev * 2.41f + 2.10f);
         float turb_lfo = (a * 0.63f + b * 0.37f) * turbulence_t;
         float tw = afm_absf(turb_lfo);
 

@@ -158,6 +158,170 @@ An output/rendering instance consuming a configured source.
 Director can also connect to unmanaged VeeJay instances that were started
 outside Director.  Remote instances are controlled but are not launched or
 terminated by Director.
+.PP
+When a managed engine with recovery enabled exits unexpectedly, Director
+restarts it from the edit list and sample list the engine saved in
+.I ~/.veejay/recovery
+when it crashed.  Restart attempts start after 0.8 seconds and the delay
+doubles with each further attempt, up to 15 seconds, within the configured
+retry limit.  A restarted engine counts as stable after it stays up for 30
+seconds; when it fails again before that, the attempt count carries on.  An
+engine that fails again after loading its crash state is restarted from its
+configured startup instead.
+.PP
+An engine whose process keeps running while its control link stays down for 20
+seconds is treated as hung: Director sends it
+.B SIGABRT
+so that it saves its crash state, and kills it when it has not exited 15
+seconds later.  The engine is then recovered as above.
+.PP
+A managed engine stays in the show when its control endpoint is unreachable
+for an extended time; Director stops it and stops monitoring it until it is
+started again.
+.SH CUE LISTS
+A show contains any number of named cue lists.  A cue list is an ordered,
+event-driven program of cues that Director runs to control its engines during a
+performance.  The
+.B Cues
+page edits the cue lists of the current show and holds the cue player.
+.PP
+Each cue has an optional label, which names a jump target inside its own cue
+list, and one action:
+.TP
+.B Send VIMS
+Sends one VIMS message, a selector with its arguments, to one engine of the
+show or, with engine
+.BR * ,
+to every connected engine.  The arguments may contain
+.B $0
+to
+.B $9
+(register values),
+.B $e
+(the value of the event that released the last trigger) and
+.B $$
+(a dollar sign).  A message for an engine that is not connected is skipped
+and logged.
+.TP
+.B Wait
+Pauses the cue list for a number of milliseconds.
+.TP
+.B Wait for event
+Blocks the cue list until an event occurs.  A condition (any, =, \(!=, >,
+\(>=, <, \(<=) compares the event value with a fixed value, and events raised
+by engines can be limited to one engine.  The value of the event that releases
+the trigger becomes
+.BR $e .
+With a timeout, the cue list continues at the timeout label, or at the next
+cue when that label is empty, when no matching event occurs in time.  A
+timeout of 0 waits without limit.
+.TP
+.B Go to label
+Continues at the cue with the given label in the same cue list.
+.TP
+.B Computed go to
+Evaluates a value
+.RB ( $e
+by default, a register or a number) and looks it up in a comma separated label
+table.  Plain labels are numbered from 0 in their order,
+.I value=label
+maps a single value and
+.I *=label
+applies when nothing else matches.  Without a match the next cue runs.
+.TP
+.BR "Set register" ", " "Add to register"
+Sets or increments one of the integer registers
+.B $0
+to
+.BR $9 .
+The value is a number, a register or
+.BR $e .
+.TP
+.B Call scene
+Runs another cue list of the show and continues after the call cue when the
+called cue list ends or reaches a
+.B Return
+cue.  Calls nest up to 16 levels deep; a deeper call stops the player.
+.TP
+.B Return
+Returns from a called cue list.  At the top level it ends playback.
+.TP
+.B Stop
+Stops the player.  Play continues with the cue after it.
+.SS Events
+.TP
+.B GO
+Raised by the
+.B GO
+button and by the Space key with value 0, and by the digit keys 0 to 9 with
+the digit as value.
+.TP
+.B Show clock
+Raised once per second with the number of seconds the player has been
+running since it started or was reset.
+.TP
+.B Audio beat
+The engine's audio beat detector registers a hit.  The value is the bass level
+at that moment, from 0 to 100.  The engine needs audio beat detection enabled.
+.TP
+.B Sample changed
+The engine starts playing another sample.  The value is the sample id.
+.TP
+.B Stream changed
+The engine starts playing another stream.  The value is the stream id.
+.TP
+.B Sample loop edge
+The playhead of the playing sample wraps around or reverses direction.  The
+value counts the loop edges since the sample started playing.
+.TP
+.B Frame position
+Raised with every engine status update; the value is the current frame.  The
+condition \(>= waits until a position is reached.
+.TP
+.B Sequence slot changed
+The sample sequencer moves to another slot.  The value is the slot, or \-1
+when the sequence stops.
+.TP
+.B Recorder stopped
+A recording ends.  The value is the number of recorded frames.
+.PP
+Engine events are derived from the status stream that every VeeJay engine
+publishes on its control port plus one, one status line per rendered frame.
+Director opens a status connection to each connected engine of the show when
+the cue player starts for the first time after the show is opened, and keeps
+it while the engine stays in the show at the same address.  The
+.B Cues
+page lists every status connection as live, idle or offline.
+.SS Cue player
+.B Play
+continues where the player stopped, or starts the shown cue list at its first
+cue.
+.B Play from selected
+starts the shown cue list at the selected cue.
+.B Stop
+halts the player at the current cue; a halted wait or trigger starts over when
+playback continues.
+.B GO
+raises the GO event, or starts a halted player.
+.B Reset
+returns to the top and clears the registers, the call stack and the show
+clock.
+.PP
+On the
+.B Cues
+page the Space key raises GO, the digit keys raise GO with their value and
+Escape stops the player, unless a text field has the keyboard focus.  The
+running cue is highlighted in green, the cue where the player halted in amber.
+The page shows the player state, the registers, the last event value and the
+call depth.  The player runs on Director's main loop and its running state is
+not stored in the show.
+.PP
+A go to an unknown label, a call to an unknown cue list or an invalid value
+does not stop a performance: it is logged and the next cue runs.  The
+cue list editor marks such cues.  A cue list that runs 2000 cues without
+reaching a wait or a trigger is treated as an endless loop and stops the
+player.  Editing cue lists during playback keeps the player on its current
+cue; deleting the running cue list resets the player.
 .SH SHOW FILES
 Director show files use the
 .B .vjd
@@ -169,6 +333,19 @@ as a positional
 .I SHOW.vjd
 argument, through the desktop environment, or from the Director user
 interface.
+.PP
+A show stores its cue lists in the groups
+.B [Cue List
+.IB n ]
+and
+.B [Cue List
+.IB n " Cue " m ]
+with their number in the
+.B cue-lists
+key of the
+.B [Show]
+group.  Shows without cue lists load unchanged, and Director versions without
+cue list support ignore these groups.
 .SH FILES
 .TP
 .I ~/.config/veejay/director/state.ini
@@ -181,6 +358,11 @@ User-defined Director setup templates.
 .TP
 .I ~/.veejay/director/<instance-id>/
 Default working directory for Director-managed VeeJay instances.
+.TP
+.I ~/.veejay/recovery/
+Edit lists and sample lists written by VeeJay engines when they crash or stop,
+named after the engine's process ID.  Director restarts crashed engines from
+these files.
 .TP
 .I *.vjd
 VeeJay Director show files.

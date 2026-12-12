@@ -24,6 +24,7 @@
  */
 
 #include "common.h"
+#include <libsubsample/subsample.h>
 #include "softblur.h"
 #include "chameleon.h"
 #include "motionmap.h"
@@ -93,9 +94,12 @@ int chameleon_prepare(void *ptr, VJFrame *frame)
 {
     chameleon_t *c = (chameleon_t*) ptr;
 
+    const int uv_len = frame->ssm ? frame->len : frame->uv_len;
     veejay_memcpy(c->bgimage[0], frame->data[0], frame->len);
-    veejay_memcpy(c->bgimage[1], frame->data[1], frame->len);
-    veejay_memcpy(c->bgimage[2], frame->data[2], frame->len);
+    veejay_memcpy(c->bgimage[1], frame->data[1], uv_len);
+    veejay_memcpy(c->bgimage[2], frame->data[2], uv_len);
+    if(!frame->ssm)
+        chroma_supersample(SSM_422_444, frame, c->bgimage);
 
     VJFrame tmp;
     veejay_memset(&tmp, 0, sizeof(VJFrame));

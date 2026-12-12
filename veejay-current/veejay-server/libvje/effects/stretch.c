@@ -189,23 +189,32 @@ void stretch_apply(void *ptr, VJFrame *frame, int *args)
         upper_target = t;
     }
 
-    if(!s->initialized) {
-        s->eff_upper = (float)upper_target;
-        s->eff_lower = (float)lower_target;
-        s->eff_gain = (float)gain_target;
-        s->eff_sat = (float)sat_target;
-        s->eff_chroma_drive = (float)chroma_drive_target;
-        s->initialized = 1;
-    }
-
     const float fast = 0.165f;
     const float slow = 0.072f;
 
-    int upper = stretch_smooth_i(&s->eff_upper, upper_target, fast, slow);
-    int lower = stretch_smooth_i(&s->eff_lower, lower_target, fast, slow);
-    int gain = stretch_smooth_i(&s->eff_gain, gain_target, fast, slow);
-    int gain_saturation = stretch_smooth_i(&s->eff_sat, sat_target, fast, slow);
-    int chroma_drive = stretch_smooth_i(&s->eff_chroma_drive, chroma_drive_target, fast, slow);
+#pragma omp single
+    {
+        if(!s->initialized) {
+            s->eff_upper = (float)upper_target;
+            s->eff_lower = (float)lower_target;
+            s->eff_gain = (float)gain_target;
+            s->eff_sat = (float)sat_target;
+            s->eff_chroma_drive = (float)chroma_drive_target;
+            s->initialized = 1;
+        }
+
+        stretch_smooth_i(&s->eff_upper, upper_target, fast, slow);
+        stretch_smooth_i(&s->eff_lower, lower_target, fast, slow);
+        stretch_smooth_i(&s->eff_gain, gain_target, fast, slow);
+        stretch_smooth_i(&s->eff_sat, sat_target, fast, slow);
+        stretch_smooth_i(&s->eff_chroma_drive, chroma_drive_target, fast, slow);
+    }
+
+    int upper = (int)(s->eff_upper + 0.5f);
+    int lower = (int)(s->eff_lower + 0.5f);
+    int gain = (int)(s->eff_gain + 0.5f);
+    int gain_saturation = (int)(s->eff_sat + 0.5f);
+    int chroma_drive = (int)(s->eff_chroma_drive + 0.5f);
 
     upper = clampi(upper, 0, 255);
     lower = clampi(lower, 0, 255);

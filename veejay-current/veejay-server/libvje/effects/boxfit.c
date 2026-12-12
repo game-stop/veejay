@@ -179,6 +179,8 @@ void boxfit_apply(void *ptr, VJFrame *frame, int *args)
         }
     }
 
+#pragma omp single
+    {
     int i = 0;
 
     while(i < height)
@@ -254,5 +256,6 @@ void boxfit_apply(void *ptr, VJFrame *frame, int *args)
         }
 
         i += row_h;
+    }
     }
 }

@@ -421,11 +421,18 @@ also treats an empty selected entry as rejection.
 .B off
 disables this learning path.
 .SH BEAT AND AUTO-FX COMMANDS
+Eidolon chooses the beat action, mode and amount from its chaos and
+aggression each time it builds or mutates a chain.  A number given to one of
+the commands below pins that value, and Eidolon keeps it until the command is
+given the argument
+.BR auto .
+Without an argument the command prints the current value and whether it is
+pinned or automatic.  Pinned values are stored in the mind state file.
 .TP
-.BI amount " n"
+.BI amount " n|auto"
 Set beat Auto-FX amount, 0 through 100.
 .TP
-.BI beatmode " n"
+.BI beatmode " n|auto"
 Set beat mode:
 .B 0
 off,
@@ -438,7 +445,7 @@ plus memory,
 .B 4
 chaos.
 .TP
-.BI action " n"
+.BI action " n|auto"
 Set beat action:
 .B 0
 none,
@@ -448,6 +455,74 @@ Auto-FX,
 breakbeat plus Auto-FX,
 .B 4
 breakbeat.
+.SH PARAMETER ORBIT COMMANDS
+The parameter values Eidolon sends when it builds a chain, replaces an entry or
+mutates form the preset of each FX entry, its home.  Between those moments,
+while orbit is on, the continuous parameters of the live chain behave as a
+damped particle circling that home.  A linear pull toward the home and a
+repulsion away from it balance at the orbit radius, friction damps the motion,
+a small random push perturbs it, acceleration and speed are capped, and a
+minimum speed keeps the particle from settling.  The parameters of one entry
+share one particle in their normalized parameter space, each axis spanning the
+parameter's range, so they travel together around the preset.  A mutation
+re-rolls the home itself.  Rates refer to a 250 ms tick, so the motion keeps
+its feel at any
+.BR tempo .
+.PP
+A parameter stays at its home when it is discrete (a mode, type or other small
+integer range), structural (reset, clear, mask or background), or carries a
+beat hint while beat Auto-FX is active
+.RB ( action
+2 or 3,
+.B beatmode
+above 0 and
+.B amount
+above 0), so the beat modulation is left undisturbed.  Eidolon does not see
+keyframe curves; it only moves values it has itself sent to the current chain.
+Values reach VeeJay as integers in the entry preset, only when a rounded value
+changes, and no faster than
+.B pace param
+and
+.B pace hold
+allow.  With orbit off, parameters follow their free cellular drift instead.
+.PP
+By default the radius follows chaos and the stiffness follows the aggression of
+the current organism.  A number given to
+.B orbit radius
+or
+.B orbit stiffness
+pins that value until the command is given the argument
+.BR auto .
+Without an argument the command prints the current value and whether it is
+pinned or automatic.  The on/off setting and the pins are stored in the mind
+state file.
+.TP
+.BI orbit " on|off|status"
+Switch orbiting on or off.
+.B status
+or no argument prints the state, the radius and stiffness in effect, and how
+many parameters of the live chain orbit or stay at home.  Orbit is on by
+default.
+.TP
+.BI "orbit radius" " n|auto"
+Set the orbit radius in percent of each parameter's range,
+.B 0
+through
+.BR 50 :
+the distance each orbiting parameter keeps from its home value.
+.B 0
+keeps parameters hovering close to the preset.  Automatic: 4 plus 16 times
+chaos.
+.TP
+.BI "orbit stiffness" " n|auto"
+Set the pull toward home,
+.B 1
+(loose, slow swing) through
+.B 100
+(tight, fast swing); one unit is a pull of 1/1000 of the offset per tick.
+Automatic: 4 plus 36 times the organism's aggression.  Aggression also raises
+the speed and acceleration caps; chaos lowers friction and strengthens the
+random push.
 .SH EXPLORATION COMMANDS
 .TP
 .BI explore " off|[sec [len [n]]]"
@@ -616,6 +691,14 @@ Inspect what Eidolon heard from the deck:
 gesture last
 apprentice status
 pace status
+.EE
+.PP
+Let the parameters circle their presets in a small, slow orbit:
+.PP
+.EX
+orbit on
+orbit radius 6
+orbit stiffness 8
 .EE
 .PP
 Teach Eidolon during a performance:

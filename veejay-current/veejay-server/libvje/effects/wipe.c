@@ -165,6 +165,8 @@ void wipe_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     const int edge_arg = args[P_EDGE_WIDTH];
     const int glow_arg = args[P_EDGE_GLOW];
 
+#pragma omp single
+    {
     if(!wipe->initialized) {
         wipe->speed_env = (float)speed_arg;
         wipe->edge_env = (float)edge_arg;
@@ -191,6 +193,7 @@ void wipe_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
 
     if(wipe->wipe_position > width)
         wipe->wipe_position = width;
+    }
 
     const int copy_w = wipe_clampi(wipe->wipe_position, 0, width);
 

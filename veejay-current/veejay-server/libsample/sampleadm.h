@@ -26,6 +26,7 @@
 #include <veejaycore/hash.h>
 #include <veejaycore/vims.h>
 #include <libel/vj-el.h>
+#include <libsample/vj-fx-transport.h>
 #ifdef HAVE_XML2
 #include <libxml/xmlmemory.h>
 #include <libxml/parser.h>
@@ -269,6 +270,8 @@ typedef struct sample_info_t {
     int transition_length;
     int transition_active;
 
+    vj_fx_transport_t fx_transport;
+
 } sample_info;
 
 typedef enum {
@@ -487,6 +490,9 @@ extern sample_eff_chain **sample_get_effect_chain(int s1);
 
 extern int sample_get_transition_shape(int s1);
 extern int sample_get_transition_length(int s1);
+extern vj_fx_transport_t *sample_get_fx_transport(int s1);
+extern long long sample_fx_frame(int s1, long long n_frame);
+extern int sample_fx_transport_range(int s1, long long *start, long long *end);
 extern void sample_set_transition_shape(int s1, int shape);
 extern void sample_set_transition_length(int s1, int length);
 extern int sample_get_transition_active(int t1);

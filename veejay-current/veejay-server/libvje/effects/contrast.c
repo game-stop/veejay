@@ -91,7 +91,7 @@ void contrast_apply(void *ptr, VJFrame *frame, int *s)
         }
     }
 
-    if((mode == 1 || mode == 2) && Cb && Cr && uv_len > 0)
+    if(mode == 1 || mode == 2)
     {
 #pragma omp for schedule(static)
         for(int r = 0; r < uv_len; r++)

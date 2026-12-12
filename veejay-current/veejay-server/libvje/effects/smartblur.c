@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <libvje/omp-compat.h>
+#include <libvje/libvje.h>
 #include <veejaycore/vjmem.h>
 #include "smartblur.h"
 
@@ -219,8 +220,14 @@ void *smartblur_malloc(int w, int h)
     const size_t small_bytes = (size_t)s->small_len;
     const size_t plane_bytes = (size_t)s->len;
     const size_t plane_floats = (size_t)s->small_len;
+    int thread_slots = omp_get_max_threads();
+    const int advised_threads = vje_advise_num_threads(s->len);
+    if(advised_threads > thread_slots)
+        thread_slots = advised_threads;
+    if(thread_slots < 1)
+        thread_slots = 1;
     const size_t prefix_floats =
-        (size_t)omp_get_max_threads() * (size_t)(s->max_sdim + 1);
+        (size_t)thread_slots * (size_t)(s->max_sdim + 1);
     const size_t inv_floats = (size_t)(s->max_sdim + 2);
 
     uintptr_t off = 0;

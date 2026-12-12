@@ -121,6 +121,8 @@ static void vj_gui_activate(GApplication *app, gpointer user_data)
     register_signals();
 
     if (preview) {
+        /* -P 1..4 selects 1/1, 1/2, 1/4 or 1/8 */
+        vj_gui_set_preview_quality(preview - 1);
         gveejay_preview(preview);
     }
 

@@ -355,14 +355,11 @@ void lumamask_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
             lumamask_noalpha_clamp(l, frame, map, x_mul_q8, y_mul_q8);
     }
 
-#pragma omp single
-    {
-        if(interpolate)
-            motionmap_interpolate_frame(l->motionmap, frame, l->N__, l->n__);
+    if(interpolate)
+        motionmap_interpolate_frame(l->motionmap, frame, l->N__, l->n__);
 
-        if(motion)
-            motionmap_store_frame(l->motionmap, frame);
-    }
+    if(motion)
+        motionmap_store_frame(l->motionmap, frame);
 }
 
 void lumamask_free(void *ptr)

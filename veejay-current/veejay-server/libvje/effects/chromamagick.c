@@ -234,6 +234,9 @@ static void chromamagic_diffreplace(VJFrame *frame,
     *op_b = (int) (local_sum & 0xff);
     *op_a = 255 - *op_b;
 
+    /* every thread sums the whole Y plane; wait until all are done reading before Y is modified */
+#pragma omp barrier
+
 #pragma omp for schedule(static)
     for(int i = 0; i < len; i++)
     {

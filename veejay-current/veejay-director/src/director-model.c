@@ -15,6 +15,7 @@
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  */
 #include "director-model.h"
+#include "director-cue.h"
 
 #include <errno.h>
 #include <math.h>
@@ -514,6 +515,10 @@ void director_instance_free(DirectorInstance *instance)
         g_source_remove(instance->recovery_timer);
     if(instance->restart_timer)
         g_source_remove(instance->restart_timer);
+    if(instance->recovery_stable_timer)
+        g_source_remove(instance->recovery_stable_timer);
+    if(instance->hang_timer)
+        g_source_remove(instance->hang_timer);
     if(instance->eidolon_io_watch)
         g_source_remove(instance->eidolon_io_watch);
     if(instance->eidolon_pty_channel) {
@@ -629,6 +634,7 @@ DirectorShow *director_show_new(const gchar *name)
     show->ndi_patch_positions = g_ptr_array_new_with_free_func(
         (GDestroyNotify)director_ndi_patch_position_free);
     show->instances = g_ptr_array_new_with_free_func((GDestroyNotify)director_instance_free);
+    show->cue_lists = director_cue_lists_new();
     return show;
 }
 
@@ -649,6 +655,8 @@ void director_show_free(DirectorShow *show)
         g_ptr_array_free(show->ndi_patch_positions, TRUE);
     if(show->instances)
         g_ptr_array_free(show->instances, TRUE);
+    if(show->cue_lists)
+        g_ptr_array_free(show->cue_lists, TRUE);
     g_free(show);
 }
 
@@ -1879,6 +1887,8 @@ gboolean director_show_save(DirectorShow *show, const gchar *path, GError **erro
         }
     }
 
+    director_cue_lists_save(file, show->cue_lists);
+
     gsize length = 0;
     gchar *data = g_key_file_to_data(file, &length, error);
     g_key_file_free(file);
@@ -2479,6 +2489,8 @@ DirectorShow *director_show_load(const gchar *path, GError **error)
         }
         g_ptr_array_add(show->snapshots, snapshot);
     }
+
+    director_cue_lists_load(file, show->cue_lists);
 
     g_key_file_free(file);
     show->path = g_strdup(path);

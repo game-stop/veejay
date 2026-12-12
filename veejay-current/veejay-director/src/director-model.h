@@ -459,6 +459,12 @@ typedef struct {
     gint recovery_source_pid;
     gchar *recovery_editlist_path;
     gchar *recovery_samplelist_path;
+    guint recovery_stable_timer;       /* recovered process must stay up before the retry budget refills */
+    gboolean recovery_unstable;        /* recovered, still inside the stability window */
+    gboolean recovery_launched_crash_state; /* running process was started from captured crash state */
+    gboolean recovery_skip_crash_state;     /* that crash state failed; restart from the configured startup */
+    guint hang_timer;                  /* control link lost while the process keeps running */
+    gboolean hang_abort_sent;
     gboolean restart_pending;
     gboolean physical_restore_pending;
     gdouble live_latency_ms;
@@ -485,6 +491,7 @@ typedef struct {
     GPtrArray *snapshots;
     GPtrArray *ndi_patch_positions;
     GPtrArray *instances;
+    GPtrArray *cue_lists;      /* DirectorCueList*, see director-cue.h */
 } DirectorShow;
 
 const gchar *director_role_name(DirectorRole role);

@@ -244,18 +244,26 @@ void threshold_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     const float fast = 0.245f;
     const float slow = 0.112f;
 
-    if(!t->initialized) {
-        t->threshold_state = (float)threshold;
-        t->softness_state = (float)softness;
-        t->glow_state = (float)edge_glow;
-        t->mix_drive_state = (float)mix_drive;
-        t->initialized = 1;
-    } else {
-        threshold = threshold_smooth_i(&t->threshold_state, threshold, fast, slow);
-        softness = threshold_smooth_i(&t->softness_state, softness, fast * 0.90f, slow);
-        edge_glow = threshold_smooth_i(&t->glow_state, edge_glow, fast * 1.08f, slow);
-        mix_drive = threshold_smooth_i(&t->mix_drive_state, mix_drive, fast * 1.16f, slow);
+#pragma omp single
+    {
+        if(!t->initialized) {
+            t->threshold_state = (float)threshold;
+            t->softness_state = (float)softness;
+            t->glow_state = (float)edge_glow;
+            t->mix_drive_state = (float)mix_drive;
+            t->initialized = 1;
+        } else {
+            threshold_smooth_i(&t->threshold_state, threshold, fast, slow);
+            threshold_smooth_i(&t->softness_state, softness, fast * 0.90f, slow);
+            threshold_smooth_i(&t->glow_state, edge_glow, fast * 1.08f, slow);
+            threshold_smooth_i(&t->mix_drive_state, mix_drive, fast * 1.16f, slow);
+        }
     }
+
+    threshold = (int)(t->threshold_state + 0.5f);
+    softness = (int)(t->softness_state + 0.5f);
+    edge_glow = (int)(t->glow_state + 0.5f);
+    mix_drive = (int)(t->mix_drive_state + 0.5f);
 
     mix_drive = clampi(mix_drive, 0, 1000);
 

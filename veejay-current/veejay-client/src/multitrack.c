@@ -2351,7 +2351,7 @@ void *multitrack_new(
     mt->transition_pending_shape = 0;
     mt->drift_lock_enabled = 1;
     mt->fps = 25.0f;
-    mt->quality = 0;
+    mt->quality = vj_gui_get_preview_quality();
     for(int track = 0; track < __MAX_TRACKS; track++) {
         mt->drift_last_source[track] = -1;
         mt->drift_last_mode[track] = -1;
@@ -2482,7 +2482,10 @@ int multitrack_add_track(void *data)
                    track + 1);
 
     multitrack_preview_configure(mt, track);
-    gvr_track_toggle_preview(mt->preview, track, 1);
+    /* Lanes always preview; the main track follows the preview toggle so a
+     * reconnect restores what the toggle shows. */
+    gvr_track_toggle_preview(mt->preview, track,
+                             track == mt->current_ui_track ? gveejay_preview_wanted() : 1);
     mt->preview_enabled[track] =
         gvr_get_preview_status(mt->preview, track);
     gvr_multi_track_edit_set_track_preview_enabled(mt->timeline,
@@ -2588,7 +2591,10 @@ int multrack_audoadd(void *data, char *hostname, int port_num)
                    track + 1);
 
     multitrack_preview_configure(mt, track);
-    gvr_track_toggle_preview(mt->preview, track, 1);
+    /* Lanes always preview; the main track follows the preview toggle so a
+     * reconnect restores what the toggle shows. */
+    gvr_track_toggle_preview(mt->preview, track,
+                             track == mt->current_ui_track ? gveejay_preview_wanted() : 1);
     mt->preview_enabled[track] =
         gvr_get_preview_status(mt->preview, track);
     gvr_multi_track_edit_set_track_preview_enabled(mt->timeline,
@@ -2688,8 +2694,12 @@ void multitrack_cleanup_track(void *data, int track)
         replacement = multitrack_first_open(mt, track);
         mt->current_ui_track = replacement;
         mt->selected = replacement;
-        if(replacement >= 0)
+        if(replacement >= 0) {
             gvr_set_master(mt->preview, replacement);
+            /* The replacement was captured at lane size; give it the main
+             * preview size for the current quality. */
+            multitrack_preview_configure(mt, replacement);
+        }
     }
 
     if(mt->project_master_track == track) {

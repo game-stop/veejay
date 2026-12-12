@@ -34,6 +34,7 @@
 #include <net/if.h>
 #include <arpa/inet.h>
 #include <time.h>
+#include <poll.h>
 
 #include <libavutil/avutil.h>
 #include <libavcodec/avcodec.h>
@@ -67,6 +68,7 @@ typedef struct {
 	int n_queued;
 	int n_retrieved;
 	void *pool;
+	int broken; /* a message was cut off; the link is dropped at the next update */
 } vj_link;
 
 typedef struct
@@ -784,6 +786,9 @@ int	vj_server_link_can_read( vj_server *vje, int link_id)
 	if( !Link[link_id]->in_use )
 		return 0;
 
+	if( Link[link_id]->broken )
+		return 1;
+
 	if( FD_ISSET( Link[link_id]->handle, &(vje->fds) ) )
 		return 1;
 	return 0;
@@ -863,6 +868,7 @@ int _vj_server_new_client(vj_server *vje, int socket_fd)
 
     Link[entry]->handle = socket_fd;
     Link[entry]->in_use = 1;
+    Link[entry]->broken = 0;
 
     FD_SET( socket_fd, &(vje->fds) );
 	if( vje->logfd ) {
@@ -880,6 +886,7 @@ int _vj_server_del_client(vj_server * vje, int link_id)
 	}
 
 	Link[link_id]->in_use = 0;
+	Link[link_id]->broken = 0;
 
 	if(Link[link_id]->handle > 0)
 	{
@@ -1130,28 +1137,103 @@ static int vj_server_socket_consume(vj_server *vje, int sock_fd, int link_id, ch
 }
 
 
+/* a stalled client may hold the render thread for at most this long between two chunks */
+#define VJ_SERVER_RECV_IDLE_MS 250
+/* upper bound for the payload of a K (keyframe) or X (long string) message */
+#define VJ_SERVER_MAX_LONG_MSG (64 * 1024 * 1024)
+
+/*
+ * Read exactly len bytes of a message whose first byte has arrived.  The
+ * socket is read without blocking; when no data arrives within
+ * VJ_SERVER_RECV_IDLE_MS the client is considered broken.
+ * Returns len, or -1 on error, disconnect or timeout.
+ */
+static int vj_server_recv_exact(vj_server *vje, int sock_fd, int link_id, char *buffer, int len)
+{
+    int got = 0;
+
+    if( len <= 0 )
+        return -1;
+
+    if( vje->use_mcast )
+        return vj_server_socket_consume( vje, sock_fd, link_id, buffer, len, 0 );
+
+    while( got < len ) {
+        ssize_t n = recv( sock_fd, buffer + got, (size_t)(len - got), MSG_DONTWAIT );
+        if( n > 0 ) {
+            got += (int) n;
+            continue;
+        }
+        if( n == 0 ) {
+            veejay_msg( VEEJAY_MSG_WARNING, "Remote has disconnected");
+            return -1;
+        }
+        if( errno == EINTR )
+            continue;
+        if( errno != EAGAIN && errno != EWOULDBLOCK ) {
+            veejay_msg(VEEJAY_MSG_ERROR, "Error: %s", strerror(errno));
+            return -1;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = sock_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int r;
+        do {
+            r = poll( &pfd, 1, VJ_SERVER_RECV_IDLE_MS );
+        } while( r < 0 && errno == EINTR );
+
+        if( r == 0 ) {
+            veejay_msg(VEEJAY_MSG_ERROR,
+                       "VIMS message from link %d incomplete after %d ms (%d of %d bytes)",
+                       link_id, VJ_SERVER_RECV_IDLE_MS, got, len );
+            return -1;
+        }
+        if( r < 0 ) {
+            veejay_msg(VEEJAY_MSG_ERROR, "Error: %s", strerror(errno));
+            return -1;
+        }
+    }
+
+    if( vje->logfd )
+        vj_server_log_msg( vje, link_id, buffer, len );
+
+    return len;
+}
+
+/* parse a fixed-width K/X size header; returns the size or -1 */
+static int vj_server_parse_long_size(vj_server *vje, int sock_fd, int link_id, const char *what)
+{
+    char t_hdr[KF_HEADER_LEN + 1];
+    int size = 0;
+
+    if( vj_server_recv_exact( vje, sock_fd, link_id, t_hdr, KF_HEADER_LEN ) != KF_HEADER_LEN )
+        return -1;
+    t_hdr[KF_HEADER_LEN] = '\0';
+
+    if( sscanf(t_hdr, "%8d", &size ) != 1 || size <= 0 || size > VJ_SERVER_MAX_LONG_MSG ) {
+        veejay_msg(VEEJAY_MSG_ERROR, "VIMS %s-message is corrupted (size '%s')", what, t_hdr);
+        return -1;
+    }
+    return size;
+}
+
 static int vj_server_update_get_msg_kf(vj_server *vje, int sock_fd, int link_id, int *num_msg)
 {
 	vj_link **Link = (vj_link**) vje->link;
-    char t_hdr[KF_HEADER_LEN];
-    int buf_size = vj_server_socket_consume( vje, sock_fd, link_id, t_hdr, KF_HEADER_LEN, 0 );
+    // KF messages have no null termination, their payload is packed ints
+    int buf_size = vj_server_parse_long_size( vje, sock_fd, link_id, "K" );
     if( buf_size <= 0 )
         return -1;
 
-    // KF messages have no null termination, their payload is packed ints
-
-    if(sscanf(t_hdr, "%8d", &buf_size ) != 1 ) {
-        veejay_msg(VEEJAY_MSG_ERROR, "VIMS K-message is corrupted");
-        return -1;
-    }
-    
-    char *buf = (char*) vj_calloc( sizeof(char) * buf_size );
+    char *buf = (char*) vj_calloc( sizeof(char) * (size_t) buf_size );
     if(!buf) {
         veejay_msg(VEEJAY_MSG_ERROR, "Out of memory error");
         return -1;
     }
 
-    int msg_size = vj_server_socket_consume( vje, sock_fd, link_id, buf, buf_size, MSG_WAITALL );
+    int msg_size = vj_server_recv_exact( vje, sock_fd, link_id, buf, buf_size );
     if( msg_size <= 0 ) {
 	free(buf);
         return -1;
@@ -1168,15 +1250,9 @@ static int vj_server_update_get_msg_kf(vj_server *vje, int sock_fd, int link_id,
 static int vj_server_update_get_msg_long(vj_server *vje, int sock_fd, int link_id, int *num_msg)
 {
 	vj_link **Link = (vj_link**) vje->link;
-    char t_hdr[KF_HEADER_LEN];
-    int buf_size = vj_server_socket_consume( vje, sock_fd, link_id, t_hdr, KF_HEADER_LEN, 0 );
+    int buf_size = vj_server_parse_long_size( vje, sock_fd, link_id, "X" );
     if( buf_size <= 0 )
         return -1;
-
-    if(sscanf(t_hdr, "%8d", &buf_size ) != 1 ) {
-        veejay_msg(VEEJAY_MSG_ERROR, "VIMS X-message is corrupted");
-        return -1;
-    }
 
     char *buf = (char*) vj_calloc( sizeof(char) * ((size_t)buf_size + 1u) );
     if(!buf) {
@@ -1184,7 +1260,7 @@ static int vj_server_update_get_msg_long(vj_server *vje, int sock_fd, int link_i
         return -1;
     }
 
-    int msg_size = vj_server_socket_consume( vje, sock_fd, link_id, buf, buf_size, MSG_WAITALL );
+    int msg_size = vj_server_recv_exact( vje, sock_fd, link_id, buf, buf_size );
     if( msg_size <= 0 ) {
 	free(buf);
         return -1;
@@ -1205,22 +1281,21 @@ static int vj_server_update_get_msg_vd(vj_server *vje, int sock_fd, int link_id,
 {
 	vj_link **Link = (vj_link**) vje->link;
     char v_hdr[VIMS_HEADER_LEN+1] = { 0 };
-    int buf_size = vj_server_socket_consume( vje, sock_fd, link_id, v_hdr, VIMS_HEADER_LEN, 0 );
-    if( buf_size <= 0)
+    if( vj_server_recv_exact( vje, sock_fd, link_id, v_hdr, VIMS_HEADER_LEN ) != VIMS_HEADER_LEN )
         return -1;
 
-    if (buf_size < VIMS_HEADER_LEN)
-	    v_hdr[buf_size] = '\0';
-    else
-		v_hdr[VIMS_HEADER_LEN] = '\0';
+    v_hdr[VIMS_HEADER_LEN] = '\0';
 
 	int parsed_size = 0;
-	if (sscanf(v_hdr, "%3dD", &parsed_size) != 1) {
-		veejay_msg(VEEJAY_MSG_ERROR, "VIMS V-message is corrupted");
+	if (sscanf(v_hdr, "%3dD", &parsed_size) != 1 || parsed_size < 0) {
+		veejay_msg(VEEJAY_MSG_ERROR, "VIMS V-message is corrupted (header '%s')", v_hdr);
 		return -1;
 	}
 
-	buf_size = parsed_size;
+	if( parsed_size == 0 )
+		return 1; /* empty message, nothing to queue */
+
+	int buf_size = parsed_size;
 
     int msg_buf_size = buf_size + 1; // messages are null terminated but not sent with null termination
 
@@ -1230,7 +1305,7 @@ static int vj_server_update_get_msg_vd(vj_server *vje, int sock_fd, int link_id,
         return -1;
     }
     
-    int msg_size = vj_server_socket_consume( vje, sock_fd, link_id, buf, buf_size, MSG_WAITALL );
+    int msg_size = vj_server_recv_exact( vje, sock_fd, link_id, buf, buf_size );
     if( msg_size <= 0) {
         return -1;
     }
@@ -1307,19 +1382,26 @@ static int vj_server_queue_vims_messages( vj_server *vje, int sock_fd, int id )
         switch( msg_type ) {
             case V_TYPE_VIMS_KF:
                 if( vj_server_update_get_msg_kf(vje,sock_fd, id, &num_msg) == -1 )
-                    goto gremlin_pool;
+                    goto broken_link;
                 break;
             case V_TYPE_VIMS_LONG:
                 if( vj_server_update_get_msg_long(vje,sock_fd, id, &num_msg) == -1 )
-                    goto gremlin_pool;
+                    goto broken_link;
                 break;
             case V_TYPE_VIMS_DATA:
             case V_TYPE_VIMS_VIDEO:
                 if( vj_server_update_get_msg_vd(vje,sock_fd, id, &num_msg) == -1 )
-                  goto gremlin_pool;
+                  goto broken_link;
                 break;
         }
     }     
+
+    goto gremlin_pool;
+
+broken_link:
+    /* the rest of the stream cannot be trusted: run what arrived intact, then drop the link */
+    if( !vje->use_mcast )
+        Link[id]->broken = 1;
 
 gremlin_pool:
         
@@ -1334,6 +1416,11 @@ int	vj_server_update( vj_server *vje, int id )
 	vj_link **Link = (vj_link**) vje->link;
 	if( Link[id]->pool || Link[id]->n_queued > 0 )
 		_vj_server_empty_queue(vje, id);
+
+    if( Link[id]->broken ) {
+        veejay_msg(VEEJAY_MSG_WARNING, "Closing link %d after an incomplete or corrupted VIMS message", id);
+        return -1;
+    }
 
     int sock_fd = vj_server_msg_pending( vje,id );
     if( sock_fd == 0 )

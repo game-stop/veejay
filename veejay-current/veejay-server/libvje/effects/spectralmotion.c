@@ -406,6 +406,9 @@ void spectralmotion_apply(void *ptr, VJFrame *frame, int *args)
 
     const uint32_t raw_threshold = otsu_method(histogram);
 
+    /* read before the barrier of the next single; s->phase is advanced below */
+    const int color_idx = ((int)s->phase) & 255;
+
 #pragma omp single
     s->smooth_threshold = (s->smooth_threshold * 0.85f) + ((float)raw_threshold * 0.15f);
 
@@ -416,7 +419,6 @@ void spectralmotion_apply(void *ptr, VJFrame *frame, int *args)
     const int adaptation = clampi(256 - sensitivity, 1, 256);
 
     const float cycle = powf(2.0f, ((float)cycle_speed - 128.0f) * (1.0f / 64.0f));
-    const int color_idx = ((int)s->phase) & 255;
 
 #pragma omp single
     {

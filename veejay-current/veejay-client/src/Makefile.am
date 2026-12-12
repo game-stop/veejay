@@ -23,6 +23,7 @@ reloaded_headers = \
     curve.h \
     format_codes.h \
     gtk3curve.h \
+    gtkfxtransport.h \
     gtkeditlistview.h \
     gtkmediaview.h \
     gtkmidicontrol.h \
@@ -72,6 +73,7 @@ reloaded_SOURCES = \
     yuv4mpeg.c \
     yuv4mpeg_ratio.c \
     gtk3curve.c \
+    gtkfxtransport.c \
     gtksequencebankview.c \
     gtksamplebankview.c \
     gtkvimspatternview.c \

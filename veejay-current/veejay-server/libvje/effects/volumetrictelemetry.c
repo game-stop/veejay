@@ -109,6 +109,14 @@ vj_effect *volumetrictelemetry_init(int w, int h)
     ve->limits[0] = (int *) vj_calloc(sizeof(int) * ve->num_params);
     ve->limits[1] = (int *) vj_calloc(sizeof(int) * ve->num_params);
 
+    if (!ve->defaults || !ve->limits[0] || !ve->limits[1]) {
+        free(ve->defaults);
+        free(ve->limits[0]);
+        free(ve->limits[1]);
+        free(ve);
+        return NULL;
+    }
+
     ve->description = "Phosphor Hologram";
     ve->sub_format = 1;
     ve->extra_frame = 0;

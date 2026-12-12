@@ -1271,6 +1271,7 @@ void blackhole_apply(void *ptr, VJFrame *frame, int *args)
     tone_mix = (int) (lens_curve * 255.0f + 0.5f);
     tone_mix = clampi(tone_mix, 0, 255);
 
+#pragma omp single
     for (i = 0; i < 256; i++) {
         int g = t->gamma_lut[i];
         tone_lut[i] = st_u8(i + (((g - i) * tone_mix + 127) / 255));
@@ -1676,5 +1677,6 @@ void blackhole_apply(void *ptr, VJFrame *frame, int *args)
         }
     }
 
+#pragma omp single
     t->frame++;
 }

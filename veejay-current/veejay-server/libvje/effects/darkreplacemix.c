@@ -23,6 +23,7 @@
 #include "opacity.h"
 
 typedef struct {
+    int unused; /* an empty struct has size 0 and vj_calloc(0) returns NULL */
 } darkreplace_t;
 
 static inline uint8_t blend_u8(uint8_t a, uint8_t b, int t)

@@ -2365,6 +2365,47 @@ void		vj_init_vevo_events(void)
 				0,
 				NULL);
 
+	index_map_[VIMS_FX_TRANSPORT]		=	_new_event(
+				"%d %d %d",
+				VIMS_FX_TRANSPORT,
+				"Set FX timeline transport property",
+				vj_event_fx_transport,
+				3,
+				VIMS_REQUIRE_ALL_PARAMS,
+				SAMPLE_STREAM_ID_HELP,
+				0,
+				"Property (0=mode,1=loop type,2=speed %,3=direction,4=frame repeat,5=loop in,6=loop out,7=random step N,8=beat nudge,9=cursor,10=reset,11=stiffness,12=damping,13=lag)",
+				0,
+				"Value (mode: 0=locked,1=free run,2=ping pong,3=random step,4=drift,5=beat nudged,6=elastic; loop type: 0=once,1=loop,2=bounce; loop in/out: -1=sample range)",
+				0,
+				NULL);
+
+	index_map_[VIMS_GEOMETRY_CONFIG]	=	_new_event(
+				"%d %d %d",
+				VIMS_GEOMETRY_CONFIG,
+				"Configure group geometry analysis",
+				vj_event_geometry_config,
+				3,
+				0,
+				"Source (0=off,1=motion blobs in the output,2=external points,3=both)",
+				0,
+				"Motion threshold (1..255)",
+				24,
+				"Minimum blob size in grid cells (1..100)",
+				3,
+				NULL);
+
+	index_map_[VIMS_GEOMETRY_POINTS]	=	_new_event(
+				"%s",
+				VIMS_GEOMETRY_POINTS,
+				"Set external geometry points",
+				vj_event_geometry_points,
+				1,
+				VIMS_LONG_PARAMS,
+				"Points as 'x y x y ...', 0..1000 across the frame, at most 64; empty clears; points expire after 1 second",
+				NULL,
+				NULL);
+
 	index_map_[VIMS_CHAIN_SET_ENTRY]			=	_new_event(
 				"%d",
 				VIMS_CHAIN_SET_ENTRY,

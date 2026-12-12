@@ -198,6 +198,8 @@ void travelmatte_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
     const float fast = 0.24f;
     const float slow = 0.085f;
 
+#pragma omp single
+    {
     if(!tm->state_ready) {
         tm->gain_state = (float)gain;
         tm->bias_state = (float)bias;
@@ -209,6 +211,7 @@ void travelmatte_apply(void *ptr, VJFrame *frame, VJFrame *frame2, int *args)
         tm->bias_state += ((float)bias - tm->bias_state) * (fast * 0.92f);
         tm->soften_state += ((float)soften - tm->soften_state) * slow;
         tm->mix_drive_state += ((float)mix_drive - tm->mix_drive_state) * (fast * 1.18f);
+    }
     }
 
     gain = travelmatte_clampi((int)(tm->gain_state + 0.5f), 0, 2000);

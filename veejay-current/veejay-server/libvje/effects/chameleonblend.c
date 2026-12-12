@@ -24,6 +24,7 @@
  */
 
 #include "common.h"
+#include <libsubsample/subsample.h>
 #include "softblur.h"
 #include "chameleonblend.h"
 #include "motionmap.h"
@@ -101,9 +102,12 @@ int chameleonblend_prepare(void *ptr, VJFrame *frame)
 {
     chameleonblend_t *c = (chameleonblend_t*) ptr;
 
+    const int uv_len = frame->ssm ? frame->len : frame->uv_len;
     veejay_memcpy(c->bgimage[0], frame->data[0], frame->len);
-    veejay_memcpy(c->bgimage[1], frame->data[1], frame->len);
-    veejay_memcpy(c->bgimage[2], frame->data[2], frame->len);
+    veejay_memcpy(c->bgimage[1], frame->data[1], uv_len);
+    veejay_memcpy(c->bgimage[2], frame->data[2], uv_len);
+    if(!frame->ssm)
+        chroma_supersample(SSM_422_444, frame, c->bgimage);
 
     VJFrame tmp;
     veejay_memset(&tmp, 0, sizeof(VJFrame));
@@ -263,6 +267,7 @@ static void drawChameleonBlend(chameleonblend_t *cb, VJFrame *src, VJFrame *dest
         }
     }
 
+#pragma omp single
     cb->plane = (cb->plane + 1) & cb->plane_mask;
 }
 
@@ -273,12 +278,15 @@ void chameleonblend_apply(void *ptr, VJFrame *frame, VJFrame *source, int *args)
 
     const int mode = args[0];
 
-    if(!c->has_bg)
-        chameleonblend_prepare(c, frame);
+#pragma omp single
+    {
+        if(!c->has_bg)
+            chameleonblend_prepare(c, frame);
 
-    if(c->last_mode_ != mode) {
-        chameleonblend_reset_history(c, source->len);
-        c->last_mode_ = mode;
+        if(c->last_mode_ != mode) {
+            chameleonblend_reset_history(c, source->len);
+            c->last_mode_ = mode;
+        }
     }
 
     uint32_t activity = 0;
@@ -288,14 +296,18 @@ void chameleonblend_apply(void *ptr, VJFrame *frame, VJFrame *source, int *args)
 
     if(c->motionmap && motionmap_active(c->motionmap))
     {
+#pragma omp single
         motionmap_scale_to(c->motionmap, 32, 32, 1, 1, &tmp1, &tmp2, &(c->n__), &(c->N__));
         auto_switch = 1;
         activity = motionmap_activity(c->motionmap);
     }
     else
     {
-        c->N__ = 0;
-        c->n__ = 0;
+#pragma omp single
+        {
+            c->N__ = 0;
+            c->n__ = 0;
+        }
     }
 
     if(c->n__ == c->N__ || c->n__ == 0)

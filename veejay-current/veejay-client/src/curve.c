@@ -509,6 +509,10 @@ int set_points_in_curve_ext(GtkWidget *curve,
         vec[k] = (float) (int32_t) raw;
     }
 
+    /* a type of 10 or more marks log-domain interpolation */
+    gtk3_curve_set_log_scale(curve, type >= 10 ? TRUE : FALSE);
+    type %= 10;
+
     switch (type) {
         case 1:
             *curve_type = GTK3_CURVE_TYPE_SPLINE;

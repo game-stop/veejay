@@ -353,6 +353,8 @@ void sobel_apply(void *ptr, VJFrame *frame, int *args)
     const float param_fast = 0.30f;
     const float param_slow = 0.085f;
 
+#pragma omp single copyprivate(threshold, mix, gain, chroma)
+    {
     if(!s->eff_initialized) {
         s->eff_threshold = (float)threshold;
         s->eff_mix = (float)mix;
@@ -364,6 +366,7 @@ void sobel_apply(void *ptr, VJFrame *frame, int *args)
         mix          = sobel_smooth_i(&s->eff_mix,       mix,          param_fast * 0.88f, param_slow);
         gain         = sobel_smooth_i(&s->eff_gain,      gain,         param_fast * 0.88f, param_slow);
         chroma       = sobel_smooth_i(&s->eff_chroma,    chroma,       param_fast * 0.80f, param_slow);
+    }
     }
 
     threshold = clampi(threshold, 0, 255);

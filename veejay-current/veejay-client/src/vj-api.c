@@ -67,6 +67,7 @@ extern void on_previewtoggle_toggled(GtkWidget *w, gpointer user_data);
 #include <libgen.h>
 #include <src/keyboard.h>
 #include <gtk3curve.h>
+#include <gtkfxtransport.h>
 #include <src/curve.h>
 #include <src/multitrack.h>
 #include <src/common.h>
@@ -1841,6 +1842,9 @@ typedef struct
 } vims_keys_t;
 
 static  int user_preview = 0;
+static int preview_quality_ = 0;
+static GtkWidget *curve_log_button_ = NULL;
+static void vj_gui_sync_preview_quality_buttons(void);
 static int NUM_BANKS = 12;
 static  int NUM_SAMPLES_PER_PAGE = 12;
 static int SAMPLEBANK_COLUMNS = 6;
@@ -2085,6 +2089,7 @@ typedef struct
     int prev_mode;
     GtkWidget   *tl;
     GtkWidget   *curve;
+    GtkWidget   *fx_transport;
     int status_frame;
     int key_id;
     GdkRGBA    *normal;
@@ -2215,6 +2220,7 @@ static int edit_list_attached_playmode = -1;
 static int edit_list_attached_source_id = -1;
 
 static int get_slider_val(const char *name);
+static int fx_slider_param_value(GtkWidget *w);
 static int get_slider_val2(GtkWidget *w);
 void vj_msg(int type, const char format[], ...);
 
@@ -3036,6 +3042,7 @@ static void init_fx_param_step_buttons(void)
         snprintf(name, sizeof(name), "slider_p%d", i);
         gtk_widget_set_name(slider, name);
         add_class(slider, "fx-param-slider");
+        g_object_set_data(G_OBJECT(slider), "fx-param-slider", GINT_TO_POINTER(1));
         gtk_widget_set_size_request(slider, slider_w, -1);
         gtk_widget_set_margin_left(slider, 0);
         gtk_widget_set_margin_right(slider, 0);
@@ -6002,22 +6009,43 @@ void about_dialog(void)
 {
     const gchar *artists[] =
     {
-        "Matthijs v. Henten (glade, pixmaps) <matthijs.vanhenten@gmail.com>",
-        "Dursun Koca (V-logo)",
+        "Matthijs v. Henten (glade, pixmaps) <matthijs.vanhenten@gmail.com> (2004-2006)",
+        "Dursun Koca (V-logo) (2004)",
         NULL
     };
 
     const gchar *authors[] =
     {
-        "Developed by:",
-        "Matthijs v. Henten <matthijs.vanhenten@gmail.com>",
-        "Dursun Koca",
-        "Niels Elburg <nwelburg@gmail.com>",
-        "\n",
-        "Contributions by:",
-        "Thomas Reinhold <stan@jf-chemnitz.de>",
-        "Toni <oc2pus@arcor.de>",
-        "d/j/a/y <d.j.a.y@free.fr> (GTK3 port)",
+        "Niels Elburg <nwelburg@gmail.com> (2002-2026)",
+        "Jerome Blanchi (d/j/a/y) <d.j.a.y@free.fr> (2015-2020, 2026)",
+        "Matthijs v. Henten <matthijs.vanhenten@gmail.com> (2004-2006)",
+        NULL
+    };
+
+    const gchar *contributors[] =
+    {
+        "lauris-nl - client and director hardening (2026)",
+        "Thomas Reinhold - samplebank (2005)",
+        "Toni <oc2pus@arcor.de> - GTK 2.4 support, veejay.spec (2005)",
+        "Tim-Philipp M\303\274ller - CellRendererSpin (2003)",
+        "Patric Schmitz - build fixes (2015-2016)",
+        "frijol - libvje fixes (2017)",
+        "Kasper Jordaens - build fixes (2022)",
+        "t-sin - build fixes (2026)",
+        "gui-lux - documentation (2026)",
+        "orbisai0security - security fix (2026)",
+        "Jaromil - initial repository (2004)",
+        "Jeff Carpenter - XML sample lists (2003)",
+        "David Denny (2004)",
+        "Daniel Jircik (2004)",
+        "Pilo Chambert (2004)",
+        "Peter de Man (2004)",
+        "Stefan Thieme (2004)",
+        "Andrew Wood (2004)",
+        "Kyle Davenport (2004)",
+        "Daniel Rohr (2004)",
+        "Rupert Reddington (2005)",
+        "Maciek Szczesniak - maskstop, cutstop effects (2005)",
         NULL
     };
 
@@ -6057,7 +6085,7 @@ void about_dialog(void)
         "program_name", "reloaded",
         "name", VEEJAY_CODENAME,
         "version", VERSION,
-        "copyright", "(C) 2004 - 2019 N. Elburg et all.",
+        "copyright", "(C) 2004 - 2026 N. Elburg et al.",
         "comments", "The graphical interface for Veejay",
         "website", web,
         "authors", authors,
@@ -6065,6 +6093,8 @@ void about_dialog(void)
         "comments", blob,
         "license", license,
         "logo", pixbuf, NULL );
+
+    gtk_about_dialog_add_credit_section(GTK_ABOUT_DIALOG(about), "Contributors", contributors);
 
     add_class(about,"reloaded");
 
@@ -7079,12 +7109,76 @@ static int get_slider_val2(GtkWidget *w)
     return (int) gtk_adjustment_get_value (a);
 }
 
+/*
+ * FX parameter sliders for parameters with a wide range (FX_SLIDER_LOG_SPAN
+ * or more) use a log mapping: the slider position runs 0..FX_SLIDER_LOG_STEPS
+ * and every step changes (value - min + 1) by the same ratio.
+ */
+#define FX_SLIDER_LOG_SPAN  1000
+#define FX_SLIDER_LOG_STEPS 1000.0
+
+static gboolean fx_slider_is_log(GtkWidget *w)
+{
+    return w && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log")) != 0;
+}
+
+static double fx_slider_log_k(GtkWidget *w)
+{
+    const int lo = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log-min"));
+    const int hi = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log-max"));
+    return log((double) (hi - lo) + 1.0);
+}
+
+static double fx_slider_value_to_pos(GtkWidget *w, int value)
+{
+    const int lo = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log-min"));
+    const int hi = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log-max"));
+    const double k = fx_slider_log_k(w);
+    if(value < lo) value = lo;
+    if(value > hi) value = hi;
+    if(k <= 0.0)
+        return 0.0;
+    return FX_SLIDER_LOG_STEPS * log((double) (value - lo) + 1.0) / k;
+}
+
+static int fx_slider_pos_to_value(GtkWidget *w, double pos)
+{
+    const int lo = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log-min"));
+    const int hi = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log-max"));
+    const double k = fx_slider_log_k(w);
+    long v = lo + lround(exp((pos / FX_SLIDER_LOG_STEPS) * k) - 1.0);
+    if(v < lo) v = lo;
+    if(v > hi) v = hi;
+    return (int) v;
+}
+
+/* parameter value shown by a slider, in parameter units */
+static int fx_slider_param_value(GtkWidget *w)
+{
+    GtkAdjustment *a = gtk_range_get_adjustment(GTK_RANGE(w));
+    if(fx_slider_is_log(w))
+        return fx_slider_pos_to_value(w, gtk_adjustment_get_value(a));
+    return (int) gtk_adjustment_get_value(a);
+}
+
+/* TRUE when a slider already shows this range and value */
+static gboolean fx_slider_matches(GtkWidget *w, int min, int max, int value)
+{
+    GtkAdjustment *a = gtk_range_get_adjustment(GTK_RANGE(w));
+    if(fx_slider_is_log(w))
+        return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log-min")) == min &&
+               GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "fx-log-max")) == max &&
+               fx_slider_param_value(w) == value;
+    return (gint) gtk_adjustment_get_lower(a) == min &&
+           (gint) gtk_adjustment_get_upper(a) == max &&
+           (gint) gtk_adjustment_get_value(a) == value;
+}
+
 static int get_slider_val(const char *name)
 {
     GtkWidget *w = glade_xml_get_widget_( info->main_window, name );
     if(!w) return 0;
-    GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
-    return (int) gtk_adjustment_get_value (a);
+    return fx_slider_param_value(w);
 }
 
 static void audio_beat_update_curve_live_traces(gboolean push_samples);
@@ -9574,6 +9668,7 @@ static void update_curve_widget(GtkWidget *curve)
                                   lo, hi,
                                   fallback_value,
                                   (double) info->el.fps);
+                gtk3_curve_set_log_scale(curve, curve_log_active());
                 set_points_in_curve(ui_type, curve);
                 update_slider_state(selected_parameter_id, FALSE);
                 curve_editor_clear_local_dirty();
@@ -9586,6 +9681,9 @@ static void update_curve_widget(GtkWidget *curve)
                 info->status_lock = 1;
 
                 vj_kf_set_curve_type_button_locked((Gtk3CurveType)curve_type);
+                if(curve_log_button_ &&
+                   gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(curve_log_button_)) != gtk3_curve_get_log_scale(curve))
+                    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(curve_log_button_), gtk3_curve_get_log_scale(curve));
                 set_points_in_curve((Gtk3CurveType)curve_type, curve);
                 if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget_cache[WIDGET_CURVE_TOGGLEENTRY_PARAM])) != status)
                     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget_cache[WIDGET_CURVE_TOGGLEENTRY_PARAM]), status);
@@ -9615,6 +9713,7 @@ static void update_curve_widget(GtkWidget *curve)
                           lo, hi,
                           fallback_value,
                           (double) info->el.fps);
+        gtk3_curve_set_log_scale(curve, curve_log_active());
         set_points_in_curve(ui_type, curve);
         update_slider_state(selected_parameter_id, FALSE);
         curve_editor_clear_local_dirty();
@@ -9732,6 +9831,9 @@ static void update_slider_value2(GtkWidget *w, gint value, gint scale)
     if(!GTK_IS_RANGE(w))
         return;
 
+    if(fx_slider_is_log(w))
+        gvalue = fx_slider_value_to_pos(w, value);
+
     GtkAdjustment *a = gtk_range_get_adjustment(GTK_RANGE(w));
     if(fabs(gtk_adjustment_get_value(a) - gvalue) < 0.000001)
         return;
@@ -9752,6 +9854,9 @@ static void update_slider_value(const char *name, gint value, gint scale)
         gvalue = (gdouble) value / (gdouble) scale;
     else
         gvalue = (gdouble) value;
+
+    if(fx_slider_is_log(w))
+        gvalue = fx_slider_value_to_pos(w, value);
 
     GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( w ));
     gtk_adjustment_set_value( a, gvalue );
@@ -9867,6 +9972,21 @@ static void update_slider_range2(GtkWidget *w, gint min, gint max, gint value, g
     }
 
     GtkRange *range = GTK_RANGE(w);
+
+    if(!scaled && g_object_get_data(G_OBJECT(w), "fx-param-slider") &&
+       min >= 0 && (max - min) >= FX_SLIDER_LOG_SPAN)
+    {
+        g_object_set_data(G_OBJECT(w), "fx-log", GINT_TO_POINTER(1));
+        g_object_set_data(G_OBJECT(w), "fx-log-min", GINT_TO_POINTER(min));
+        g_object_set_data(G_OBJECT(w), "fx-log-max", GINT_TO_POINTER(max));
+        gtk_range_set_range(range, 0.0, FX_SLIDER_LOG_STEPS);
+        gtk_range_set_increments(range, 1.0, 50.0);
+        gtk_range_set_value(range, fx_slider_value_to_pos(w, value));
+        return;
+    }
+
+    g_object_set_data(G_OBJECT(w), "fx-log", GINT_TO_POINTER(0));
+
     if(!scaled)
     {
         gtk_range_set_range(range, (gdouble) min, (gdouble) max );
@@ -12461,6 +12581,7 @@ static void load_effectchain_info(void)
         kf_status = arr[8];
         subrender_entry = arr[9];
 #else
+        beat_enabled = arr[4];
         chain_source = arr[5];
         chain_channel = arr[6];
         kf_status = arr[7];
@@ -20075,6 +20196,62 @@ static void update_audio_sync_status_widgets(int *history, int force)
 #undef AS_CUR
 }
 
+static void on_fx_transport_property_changed(GtkWidget *widget, gint prop, gint value, gpointer data)
+{
+    (void) widget;
+    (void) data;
+    multi_vims(VIMS_FX_TRANSPORT, "%d %d %d", 0, prop, value);
+}
+
+/* FX timeline transport: transport strip and the FX playhead on the curve */
+static void update_fx_transport(int pm, gint timeline_offset)
+{
+    GvrFxTransportState st;
+    const int *t = info->status_tokens;
+
+    if(!info->fx_transport)
+        return;
+
+    if(pm != MODE_SAMPLE && pm != MODE_STREAM) {
+        gvr_fx_transport_set_idle(info->fx_transport);
+        if(info->curve)
+            gtk3_curve_set_fx_position(info->curve, 0.0, FALSE);
+        return;
+    }
+
+    memset(&st, 0, sizeof(st));
+    st.mode      = t[VJ_STATUS_FX_TRANSPORT_MODE];
+    st.cursor    = t[VJ_STATUS_FX_TRANSPORT_CURSOR];
+    st.looptype  = t[VJ_STATUS_FX_TRANSPORT_LOOPTYPE];
+    st.speed     = t[VJ_STATUS_FX_TRANSPORT_SPEED];
+    st.direction = t[VJ_STATUS_FX_TRANSPORT_DIRECTION];
+    st.repeat    = t[VJ_STATUS_FX_TRANSPORT_REPEAT];
+    st.loop_in   = t[VJ_STATUS_FX_TRANSPORT_LOOP_IN];
+    st.loop_out  = t[VJ_STATUS_FX_TRANSPORT_LOOP_OUT];
+    st.step      = t[VJ_STATUS_FX_TRANSPORT_STEP];
+    st.nudge     = t[VJ_STATUS_FX_TRANSPORT_NUDGE];
+    st.stiffness = t[VJ_STATUS_FX_TRANSPORT_STIFFNESS];
+    st.damping   = t[VJ_STATUS_FX_TRANSPORT_DAMPING];
+    st.lag       = t[VJ_STATUS_FX_TRANSPORT_LAG];
+    st.sample_pos = info->status_frame;
+
+    if(pm == MODE_SAMPLE) {
+        st.range_start = t[SAMPLE_START];
+        st.range_end = t[SAMPLE_END];
+    }
+    else {
+        st.range_start = 0;
+        st.range_end = MAX(st.loop_out, ui_stream_transport_length() - 1);
+    }
+
+    gvr_fx_transport_set_state(info->fx_transport, &st);
+
+    if(info->curve)
+        gtk3_curve_set_fx_position(info->curve,
+                                   (gdouble) (st.cursor - timeline_offset),
+                                   st.mode != GVR_FX_TRANSPORT_MODE_LOCKED);
+}
+
 static void update_globalinfo(int *history, int pm, int last_pm)
 {
     int i;
@@ -20162,6 +20339,7 @@ static void update_globalinfo(int *history, int pm, int last_pm)
     timeline_set_pos(info->tl, (gdouble) timeline_frame);
 
     curve_set_position(info->curve, (gdouble) timeline_frame);
+    update_fx_transport(pm, pm == MODE_SAMPLE ? info->status_tokens[SAMPLE_START] : 0);
     timeline_update_compact_overlay();
 
     char *current_time_ = format_time( info->status_frame, (double) info->el.fps );
@@ -21043,10 +21221,7 @@ static void enable_fx_entry(void) {
         value = entry_tokens[ENTRY_PARAMSET + i];
         if( _effect_get_minmax( entry_tokens[ENTRY_FXID], &min,&max, i ))
         {
-            GtkAdjustment *a = gtk_range_get_adjustment( GTK_RANGE( widget_cache[WIDGET_SLIDER_P0 + i] ));
-            if( (gint) gtk_adjustment_get_lower(a) == min &&
-                (gint) gtk_adjustment_get_upper(a) == max &&
-                (gint) gtk_adjustment_get_value(a) == value )
+            if( fx_slider_matches( widget_cache[WIDGET_SLIDER_P0 + i], min, max, value ) )
                 continue;
 
             update_slider_range2( widget_cache[WIDGET_SLIDER_P0 + i],min,max, value, 0);
@@ -22876,7 +23051,7 @@ static void reloaded_discovery_add(const char *source_host,
         }
 
         multitrack_set_master_track(info->mt, track);
-        multitrack_set_quality(info->mt, 0);
+        vj_gui_set_preview_quality(preview_quality_);
         update_spin_value2(widget_cache[WIDGET_BUTTON_PORTNUM], port);
         put_text2(widget_cache[WIDGET_ENTRY_HOSTNAME], source_host);
         info->watch.state = STATE_PLAYING;
@@ -26150,10 +26325,31 @@ void vj_gui_init(const char *glade_file,
                              use_threads);
 
     GtkWidget *curve_container = widget_cache[ WIDGET_CURVECONTAINER ];
+    GtkWidget *curve_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gui->curve = gtk3_curve_new ();
     add_class(gui->curve, "curve");
 
-    gtk_container_add(GTK_CONTAINER(curve_container), gui->curve);
+    gui->fx_transport = gvr_fx_transport_new();
+    g_signal_connect(gui->fx_transport, "property-changed",
+                     G_CALLBACK(on_fx_transport_property_changed), NULL);
+
+    {
+        GtkWidget *linear = widget_cache[WIDGET_CURVE_TYPELINEAR];
+        GtkWidget *parent = linear ? gtk_widget_get_parent(linear) : NULL;
+        if(parent && GTK_IS_BOX(parent)) {
+            curve_log_button_ = gtk_toggle_button_new_with_label("Log");
+            gtk_widget_set_tooltip_text(curve_log_button_,
+                "Interpolate between curve points in the log domain: values change by equal ratios, "
+                "for parameters with a wide range");
+            g_signal_connect(curve_log_button_, "toggled", G_CALLBACK(on_curve_log_toggled), NULL);
+            gtk_box_pack_start(GTK_BOX(parent), curve_log_button_, FALSE, FALSE, 0);
+            gtk_widget_show(curve_log_button_);
+        }
+    }
+
+    gtk_box_pack_start(GTK_BOX(curve_box), gui->curve, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(curve_box), gui->fx_transport, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(curve_container), curve_box);
 
     GtkWidget *shape_combo = widget_cache[WIDGET_CURVE_COMBO_ANIMATION];
 
@@ -26273,6 +26469,8 @@ void vj_gui_init(const char *glade_file,
         info->status_lock = old_lock;
     }
 
+    vj_gui_sync_preview_quality_buttons();
+
     ui_window_set_startup_size(mainw);
     ui_window_log_startup_size(mainw, "startup");
 }
@@ -26322,9 +26520,68 @@ void vj_gui_preview(void)
     preview_apply_current_allocation(1);
 }
 
+/*
+ * Live preview quality: 0 = 1/1, 1 = 1/2, 2 = 1/4, 3 = 1/8 of the preview
+ * capture size.  It is a client setting that outlives a connection, so a
+ * reconnect, a backend restart or a switch of the main track keeps the size
+ * the user picked; the matching button carries the "preview-quality-active"
+ * style class.
+ */
+static const char *const preview_quality_buttons_[4] = {
+    "hqbutton",
+    "lqbutton",
+    "bq_button",
+    "uq_button"
+};
+
+int vj_gui_get_preview_quality(void)
+{
+    return preview_quality_;
+}
+
+static void vj_gui_sync_preview_quality_buttons(void)
+{
+    if(!info || !info->main_window)
+        return;
+
+    for(int i = 0; i < 4; i++) {
+        GtkWidget *button = glade_xml_get_widget_(info->main_window,
+                                                  preview_quality_buttons_[i]);
+        if(!button)
+            continue;
+        if(i == preview_quality_)
+            add_class(button, "preview-quality-active");
+        else
+            remove_class(button, "preview-quality-active");
+    }
+}
+
+void vj_gui_set_preview_quality(int quality)
+{
+    preview_quality_ = quality < 0 ? 0 : (quality > 3 ? 3 : quality);
+
+    if(info && info->mt)
+        multitrack_set_quality(info->mt, preview_quality_);
+
+    vj_gui_sync_preview_quality_buttons();
+}
+
+/* Set once the preview toggle has a known state: the user clicked it, -P was
+ * given, or a track's preview state was synced into it. */
+static int user_preview_known_ = 0;
+
+/* Preview state for the main track of a new or re-established connection:
+ * it follows the preview toggle, and defaults to on before the toggle has a
+ * known state. */
+int gveejay_preview_wanted(void)
+{
+    return user_preview_known_ ? (user_preview != 0) : 1;
+}
+
 void gveejay_preview( int p )
 {
     user_preview = p;
+    user_preview_known_ = 1;
 
     if(!user_preview) {
         sample_preview_cancel_requests();
@@ -26634,7 +26891,7 @@ gboolean    is_alive( int *do_sync )
 
         veejay_msg(VEEJAY_MSG_DEBUG, "Connected to current track %d", current_track);
         multitrack_set_master_track( info->mt, current_track );
-        multitrack_set_quality( info->mt, 0 );
+        vj_gui_set_preview_quality( preview_quality_ );
 
         *do_sync = 1;
         info->watch.state = STATE_PLAYING;

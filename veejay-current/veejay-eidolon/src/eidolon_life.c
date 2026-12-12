@@ -74,6 +74,37 @@
 #define AVJ_NAME_LEN        48
 #define AVJ_LINE            2048
 #define AVJ_DEFAULT_STATE   "eidolon.life"
+
+/* User-pinned beat settings: the organism keeps re-rolling the beat
+ * action/mode/amount from chaos and aggression, a pinned field is left alone
+ * until the user releases it with "auto". */
+#define AVJ_BEAT_LOCK_ACTION 0x1
+#define AVJ_BEAT_LOCK_MODE   0x2
+#define AVJ_BEAT_LOCK_AMOUNT 0x4
+#define AVJ_BEAT_LOCK_ALL    (AVJ_BEAT_LOCK_ACTION | AVJ_BEAT_LOCK_MODE | AVJ_BEAT_LOCK_AMOUNT)
+
+/* Parameter orbit: between chain builds every driven parameter of the live
+ * chain drifts around its "home" (the preset value sent when the entry was
+ * materialized) instead of wandering freely. Radius and stiffness follow
+ * chaos/aggression unless pinned from the shell. */
+#define AVJ_ORBIT_LOCK_RADIUS    0x1
+#define AVJ_ORBIT_LOCK_STIFFNESS 0x2
+#define AVJ_ORBIT_LOCK_ALL       (AVJ_ORBIT_LOCK_RADIUS | AVJ_ORBIT_LOCK_STIFFNESS)
+#define AVJ_ORBIT_RADIUS_MAX     50   /* percent of a parameter's range */
+#define AVJ_ORBIT_STIFF_MIN      1
+#define AVJ_ORBIT_STIFF_MAX      100  /* 1/1000 of range per tick^2 per unit offset */
+#define AVJ_ORBIT_REF_TICK_MS    250.0
+
+/* What the orbit does with one parameter cell of the live chain. */
+#define AVJ_ORBIT_NONE 0   /* orbit off, or not a value Eidolon materialized */
+#define AVJ_ORBIT_HOLD 1   /* kept at home: discrete, structural or beat-owned */
+#define AVJ_ORBIT_MOVE 2   /* orbits home */
+
+/* VeeJay beat actions: 0 none, 2 auto-fx, 3 break-beat+auto-fx, 4 break-beat */
+static int avj_beat_action_valid(int action)
+{
+    return action == 0 || action == 2 || action == 3 || action == 4;
+}
 #define AVJ_VERSION         24
 #define AVJ_STATUS_FEATURES  48
 #define AVJ_STATUS_TOKEN_CAP VIMS_STATUS_TOKENS
@@ -2308,8 +2339,10 @@ typedef struct {
     double vel;
     double heat;
     double phase;
+    double home;
     unsigned char alive;
     unsigned char dirty;
+    unsigned char homed;
     int last_sent;
 } avj_cell_t;
 
@@ -2613,7 +2646,13 @@ typedef struct {
     int beat_scratch;
     int beat_source_loss_pause;
     int beat_latency;
+    int beat_lock;
     unsigned long last_beat_update_tick;
+
+    int orbit_enabled;
+    int orbit_lock;
+    int orbit_radius;
+    int orbit_stiffness;
 
     double chaos;
     double mutation;
@@ -5687,6 +5726,8 @@ static void avj_randomize_gene(avj_t *a, avj_gene_t *g, int dbi)
         c->phase = avj_frand(a) * 6.283185307179586;
         c->alive = (avj_frand(a) < 0.55) ? 1 : 0;
         c->dirty = 1;
+        c->home = c->v;
+        c->homed = 0;
         c->last_sent = 0x7fffffff;
     }
 }
@@ -5784,6 +5825,9 @@ static void avj_mutate_org(avj_t *a, avj_org_t *o, double amount)
                 c->vel += (avj_frand(a) - 0.5) * amount * 0.2;
                 c->alive ^= (avj_frand(a) < 0.33);
                 c->dirty = 1;
+                /* With orbiting, a mutation re-rolls the preset itself: the
+                 * next materialization makes this the new home. */
+                if (a->orbit_enabled) c->v = c->target;
             }
         }
     }
@@ -5847,6 +5891,12 @@ static int avj_sanitize_mind(avj_t *a)
     a->beat_enabled = a->beat_enabled ? 1 : 0;
     a->beat_mode = avj_clampi(a->beat_mode, 0, 4);
     a->beat_amount = avj_clampi(a->beat_amount, 0, 100);
+    if (!avj_beat_action_valid(a->beat_action)) a->beat_action = 3;
+    a->beat_lock &= AVJ_BEAT_LOCK_ALL;
+    a->orbit_enabled = a->orbit_enabled ? 1 : 0;
+    a->orbit_lock &= AVJ_ORBIT_LOCK_ALL;
+    a->orbit_radius = avj_clampi(a->orbit_radius, 0, AVJ_ORBIT_RADIUS_MAX);
+    a->orbit_stiffness = avj_clampi(a->orbit_stiffness, AVJ_ORBIT_STIFF_MIN, AVJ_ORBIT_STIFF_MAX);
     a->beat_hold = avj_clampi(a->beat_hold, 0, 10000);
     a->beat_cooldown = avj_clampi(a->beat_cooldown, 0, 10000);
     a->beat_threshold = avj_clampi(a->beat_threshold, 0, 1000);
@@ -5922,6 +5972,8 @@ static int avj_sanitize_mind(avj_t *a)
                 c->phase = isfinite(c->phase) ? c->phase : avj_frand(a) * 6.283185307179586;
                 c->alive = c->alive ? 1 : 0;
                 c->dirty = 1;
+                c->home = c->v;
+                c->homed = 0;
                 c->last_sent = 0x7fffffff;
             }
         }
@@ -5991,16 +6043,26 @@ static void avj_update_beat_event(avj_t *a, int force)
     aggression = avj_clampd(o->aggression, 0.0, 1.0);
     wild = (a->chaos > 0.68 || aggression > 0.62 || avj_frand(a) < a->chaos);
 
-    a->beat_action = wild ? 3 : 2;
-    if (a->chaos > 0.88 && avj_frand(a) < 0.08) a->beat_action = 4;
+    {
+        /* Always draw the same random numbers so pinning a field does not
+         * shift the organism's random stream for the other fields. */
+        int action = wild ? 3 : 2;
+        int mode;
+        int amount;
+        if (a->chaos > 0.88 && avj_frand(a) < 0.08) action = 4;
 
-    if (a->chaos < 0.20) a->beat_mode = 1;
-    else if (a->chaos < 0.45) a->beat_mode = 2;
-    else if (a->chaos < 0.70) a->beat_mode = 3;
-    else a->beat_mode = 4;
-    if (avj_frand(a) < 0.18 + a->chaos * 0.20) a->beat_mode = avj_irand(a, 2, 4);
+        if (a->chaos < 0.20) mode = 1;
+        else if (a->chaos < 0.45) mode = 2;
+        else if (a->chaos < 0.70) mode = 3;
+        else mode = 4;
+        if (avj_frand(a) < 0.18 + a->chaos * 0.20) mode = avj_irand(a, 2, 4);
 
-    a->beat_amount = avj_clampi((int)(58.0 + a->chaos * 34.0 + aggression * 22.0 + (avj_frand(a) - 0.5) * 20.0), 35, 100);
+        amount = avj_clampi((int)(58.0 + a->chaos * 34.0 + aggression * 22.0 + (avj_frand(a) - 0.5) * 20.0), 35, 100);
+
+        if (!(a->beat_lock & AVJ_BEAT_LOCK_ACTION)) a->beat_action = action;
+        if (!(a->beat_lock & AVJ_BEAT_LOCK_MODE)) a->beat_mode = mode;
+        if (!(a->beat_lock & AVJ_BEAT_LOCK_AMOUNT)) a->beat_amount = amount;
+    }
     a->beat_hold = avj_clampi(45 + avj_irand(a, 0, 110) + (int)(a->chaos * 80.0), 15, 420);
     a->beat_cooldown = avj_clampi(25 + avj_irand(a, 0, 100) - (int)(a->chaos * 35.0), 5, 360);
     a->beat_pulse = avj_clampi(35 + avj_irand(a, 0, 160) + (int)(aggression * 120.0), 10, 500);
@@ -6128,6 +6190,16 @@ static int avj_send_entry_preset(avj_t *a, avj_org_t *o, int i, int reset_first,
     avj_log(a, "%s entry %d -> FX %d %s preset[%s]\n", reset_first ? "materialize" : "preset", i, fx->id, fx->name, values);
     avj_wire_mark_entry(a, i, fx);
     avj_mark_entry_values_sent(o, i, fx);
+    if (reset_first) {
+        /* A freshly materialized entry is a new preset: it becomes the home
+         * every parameter orbits until the next build or mutation. */
+        int p;
+        for (p = 0; p < fx->param_count && p < AVJ_MAX_PARAMS; p++) {
+            avj_cell_t *c = &o->gene[i].param[p];
+            c->home = c->v;
+            c->homed = 1;
+        }
+    }
     a->last_entry_preset_tick[i] = a->tick;
 
     avj_send(a, a->ev.chain_enable, NULL);
@@ -6408,6 +6480,165 @@ static void avj_neighbor_stats(avj_org_t *o, int e, int p, int *alive_count, dou
     if (n > 0) *avg = s / (double)n;
 }
 
+/* Beat Auto-FX modulates hinted parameters around the value it captured when
+ * it took them over and restores that value on release. Moving such a
+ * parameter underneath it would fight the beat, so the orbit leaves it at
+ * home whenever Auto-FX can be running on this chain. */
+static int avj_orbit_beat_owns(const avj_t *a, const avj_param_info_t *pi)
+{
+    if (!a->beat_enabled) return 0;
+    if (a->beat_action != 2 && a->beat_action != 3) return 0;
+    if (a->beat_mode <= 0 || a->beat_amount <= 0) return 0;
+    return avj_beat_hint_usable(&pi->beat);
+}
+
+static int avj_orbit_role(const avj_t *a, const avj_org_t *o, int e, const avj_fx_info_t *fx, int p)
+{
+    const avj_param_info_t *pi;
+    const avj_cell_t *c;
+
+    if (!a->orbit_enabled || !a->built || !o || !fx) return AVJ_ORBIT_NONE;
+    if (o != &a->pop[a->active]) return AVJ_ORBIT_NONE;
+    if (e < 0 || e >= o->chain_len || e >= AVJ_MAX_CHAIN || e >= a->max_chain) return AVJ_ORBIT_NONE;
+    if (p < 0 || p >= fx->param_count || p >= AVJ_MAX_PARAMS) return AVJ_ORBIT_NONE;
+    c = &o->gene[e].param[p];
+    if (!c->homed) return AVJ_ORBIT_NONE;
+
+    /* Only touch values Eidolon itself materialized on the engine. */
+    pi = &avj_param_db[fx->first_param + p];
+    if (a->wire_fx_id[e] != fx->id) return AVJ_ORBIT_NONE;
+    if (pi->index < 0 || pi->index >= AVJ_MAX_PARAMS || !a->wire_param_valid[e][pi->index]) return AVJ_ORBIT_NONE;
+
+    if (pi->maxv <= pi->minv) return AVJ_ORBIT_HOLD;
+    if (!avj_param_should_be_driven(pi) || avj_param_is_discrete(pi)) return AVJ_ORBIT_HOLD;
+    if (avj_orbit_beat_owns(a, pi)) return AVJ_ORBIT_HOLD;
+    return AVJ_ORBIT_MOVE;
+}
+
+/* Orbit radius in percent of each parameter's range. */
+static double avj_orbit_radius_pct(const avj_t *a)
+{
+    if (a->orbit_lock & AVJ_ORBIT_LOCK_RADIUS)
+        return (double)avj_clampi(a->orbit_radius, 0, AVJ_ORBIT_RADIUS_MAX);
+    return 4.0 + avj_clampd(a->chaos, 0.0, 1.0) * 16.0;
+}
+
+/* Orbit stiffness units: k = units / 1000 per reference tick squared. */
+static double avj_orbit_stiffness_units(const avj_t *a)
+{
+    const avj_org_t *o = &a->pop[avj_clampi(a->active, 0, AVJ_POP - 1)];
+    if (a->orbit_lock & AVJ_ORBIT_LOCK_STIFFNESS)
+        return (double)avj_clampi(a->orbit_stiffness, AVJ_ORBIT_STIFF_MIN, AVJ_ORBIT_STIFF_MAX);
+    return 4.0 + avj_clampd(o->aggression, 0.0, 1.0) * 36.0;
+}
+
+/*
+ * Each FX entry of the live chain is one particle in the space spanned by its
+ * orbiting parameters (normalized 0..1). Its home is the preset vector. The
+ * force is a linear pull toward home plus a softened 1/r push away from it,
+ * which balance at the equilibrium radius, plus friction and a small random
+ * kick. Acceleration and speed are capped, and a speed floor keeps the
+ * particle circling instead of settling. Rates are per 250 ms reference tick,
+ * so the motion keeps its real-time feel at any tempo.
+ */
+static void avj_orbit_step(avj_t *a)
+{
+    avj_org_t *o;
+    double chaos, aggr, r0, k, vmax, vmin, amax, gamma, sigma, dt, h, fr;
+    int e, steps;
+
+    if (!a->orbit_enabled || !a->built) return;
+    o = &a->pop[a->active];
+    if (o->chain_len <= 0) return;
+
+    chaos = avj_clampd(a->chaos, 0.0, 1.0);
+    aggr = avj_clampd(o->aggression, 0.0, 1.0);
+    r0 = avj_orbit_radius_pct(a) / 100.0;
+    k = avj_orbit_stiffness_units(a) / 1000.0;
+    vmax = 0.008 + aggr * 0.024;
+    vmin = vmax * 0.12;
+    amax = 0.004 + aggr * 0.012;
+    gamma = 0.04 + (1.0 - chaos) * 0.08;
+    sigma = 0.0004 + chaos * 0.0020;
+    dt = avj_clampd((double)a->tick_ms / AVJ_ORBIT_REF_TICK_MS, 0.04, 20.0);
+    steps = (int)ceil(dt);
+    if (steps < 1) steps = 1;
+    h = dt / (double)steps;
+    fr = exp(-gamma * h);
+
+    for (e = 0; e < o->chain_len && e < AVJ_MAX_CHAIN; e++) {
+        const avj_fx_info_t *fx = avj_fx_by_id(o->gene[e].fx_id, &o->gene[e].fx_db_index);
+        avj_cell_t *cell[AVJ_MAX_PARAMS];
+        double kick[AVJ_MAX_PARAMS];
+        double big_r2, eps2;
+        int n = 0, p, i, s;
+
+        if (!fx) continue;
+        for (p = 0; p < fx->param_count && p < AVJ_MAX_PARAMS; p++) {
+            avj_cell_t *c = &o->gene[e].param[p];
+            int role = avj_orbit_role(a, o, e, fx, p);
+            if (role == AVJ_ORBIT_HOLD) {
+                c->v = avj_clampd(c->home, 0.0, 1.0);
+                c->vel = 0.0;
+            } else if (role == AVJ_ORBIT_MOVE) {
+                cell[n] = c;
+                kick[n] = (avj_frand(a) - 0.5) * 2.0 * sigma;
+                n++;
+            }
+        }
+        if (n == 0) continue;
+
+        /* r0 is the typical offset per parameter; scale it to the particle's
+         * dimension so every coordinate wanders about r0 from its home. */
+        big_r2 = r0 * r0 * (double)n;
+        eps2 = big_r2 / 16.0 + 1e-6;
+
+        for (s = 0; s < steps; s++) {
+            double acc[AVJ_MAX_PARAMS];
+            double r2 = 0.0, an = 0.0, un = 0.0, push;
+
+            for (i = 0; i < n; i++) {
+                double x = cell[i]->v - cell[i]->home;
+                r2 += x * x;
+            }
+            push = k * big_r2 / (r2 + eps2);
+            for (i = 0; i < n; i++) {
+                double x = cell[i]->v - cell[i]->home;
+                acc[i] = -k * x + push * x + kick[i];
+                an += acc[i] * acc[i];
+            }
+            an = sqrt(an);
+            if (an > amax) {
+                for (i = 0; i < n; i++) acc[i] *= amax / an;
+            }
+            for (i = 0; i < n; i++) {
+                cell[i]->vel = (cell[i]->vel + acc[i] * h) * fr;
+                un += cell[i]->vel * cell[i]->vel;
+            }
+            un = sqrt(un);
+            if (un > vmax) {
+                for (i = 0; i < n; i++) cell[i]->vel *= vmax / un;
+            } else if (un < vmin) {
+                if (un > 1e-12) {
+                    for (i = 0; i < n; i++) cell[i]->vel *= vmin / un;
+                } else {
+                    double kn = 0.0;
+                    for (i = 0; i < n; i++) kn += kick[i] * kick[i];
+                    kn = sqrt(kn);
+                    for (i = 0; i < n; i++)
+                        cell[i]->vel = kn > 1e-12 ? kick[i] * vmin / kn : (i == 0 ? vmin : 0.0);
+                }
+            }
+            for (i = 0; i < n; i++) {
+                avj_cell_t *c = cell[i];
+                c->v += c->vel * h;
+                if (c->v < 0.0) { c->v = 0.0; c->vel = fabs(c->vel) * 0.5; }
+                if (c->v > 1.0) { c->v = 1.0; c->vel = -fabs(c->vel) * 0.5; }
+            }
+        }
+    }
+}
+
 static void avj_evolve_cells(avj_t *a)
 {
     avj_org_t *o = &a->pop[a->active];
@@ -6445,6 +6676,11 @@ static void avj_evolve_cells(avj_t *a)
                 c->target = c->alive ? avj_frand(a) : c->target;
                 c->dirty = 1;
             }
+            if (avj_orbit_role(a, o, e, fx, p) != AVJ_ORBIT_NONE) {
+                /* position and velocity belong to the orbit */
+                c->heat = avj_clampd(c->heat * 0.96 + (c->alive ? 0.04 : 0.0), 0.0, 1.0);
+                continue;
+            }
             wave = sin((double)a->tick * (0.018 + c->phase * 0.001) + c->phase) * (0.004 + a->chaos * 0.026 + o->aggression * 0.012);
             pull = (c->target - c->v) * (0.025 + a->chaos * 0.060);
             noise = (avj_frand(a) - 0.5) * (c->alive ? 0.020 : 0.004) * (0.35 + a->chaos);
@@ -6458,6 +6694,7 @@ static void avj_evolve_cells(avj_t *a)
             c->heat = avj_clampd(c->heat * 0.96 + (c->alive ? 0.04 : 0.0), 0.0, 1.0);
         }
     }
+    avj_orbit_step(a);
 }
 
 static void avj_drive_params(avj_t *a)
@@ -6478,6 +6715,11 @@ static void avj_drive_params(avj_t *a)
             avj_cell_t *c = &o->gene[e].param[p];
             int v;
             if (!avj_param_should_be_driven(pi)) continue;
+            if (avj_orbit_role(a, o, e, fx, p) != AVJ_ORBIT_NONE) {
+                /* orbit-owned: resend only when the rounded integer moved */
+                if (avj_preset_value(pi, c) != c->last_sent) changed = 1;
+                continue;
+            }
             if (!c->alive && !c->dirty && avj_frand(a) > 0.02 + a->chaos * 0.04) continue;
             if (avj_param_is_discrete(pi) && !c->dirty && avj_frand(a) > 0.02 + a->chaos * 0.08) continue;
             v = avj_preset_value(pi, c);
@@ -7055,6 +7297,9 @@ static int avj_save_state(avj_t *a, const char *path)
             a->beat_enabled, a->beat_action, a->beat_mode, a->beat_amount,
             a->beat_hold, a->beat_cooldown, a->beat_threshold, a->beat_channels,
             a->beat_pulse, a->beat_gate, a->beat_scratch, a->beat_latency);
+    fprintf(f, "beatlock %d\n", a->beat_lock);
+    fprintf(f, "orbit %d %d %d\n", a->orbit_enabled, a->orbit_radius, a->orbit_stiffness);
+    fprintf(f, "orbitlock %d\n", a->orbit_lock);
     fprintf(f, "brain %d %d %d %d %d %lu\n",
             a->nn_enabled, a->nn_ready, a->corpus_len, a->corpus_pos,
             a->status_seen, a->last_status_tick);
@@ -7209,6 +7454,9 @@ static int avj_load_state(avj_t *a, const char *path)
             &a->beat_enabled, &a->beat_action, &a->beat_mode, &a->beat_amount,
             &a->beat_hold, &a->beat_cooldown, &a->beat_threshold, &a->beat_channels,
             &a->beat_pulse, &a->beat_gate, &a->beat_scratch, &a->beat_latency);
+        else if (!strcmp(key, "beatlock")) sscanf(line, "%*s %d", &a->beat_lock);
+        else if (!strcmp(key, "orbit")) sscanf(line, "%*s %d %d %d", &a->orbit_enabled, &a->orbit_radius, &a->orbit_stiffness);
+        else if (!strcmp(key, "orbitlock")) sscanf(line, "%*s %d", &a->orbit_lock);
         else if (!strcmp(key, "brain")) {
             sscanf(line, "%*s %d %d %d %d %d %lu",
                    &a->nn_enabled, &a->nn_ready, &a->corpus_len, &a->corpus_pos,
@@ -7352,6 +7600,8 @@ static int avj_load_state(avj_t *a, const char *path)
                 c->phase = strtod(s, &s);
                 c->alive = (unsigned char)strtol(s, &s, 10);
                 c->dirty = 1;
+                c->home = c->v;
+                c->homed = 0;
                 c->last_sent = 0x7fffffff;
             }
         }
@@ -7494,9 +7744,16 @@ static void avj_help(avj_t *a)
     avj_ui_printf("                                 learn rejection from chain-off / selected entry / never\n\n");
 
     avj_ui_printf("  %sBeat / Auto-FX%s\n", sec, r);
-    avj_ui_printf("    %samount N%s                     beat auto-fx amount 0..100\n", cmd, r);
-    avj_ui_printf("    %sbeatmode N%s                   0 off, 1 primary, 2 +motion, 3 +memory, 4 chaos\n", cmd, r);
-    avj_ui_printf("    %saction N%s                     0 none, 2 auto-fx, 3 breakbeat+auto-fx, 4 breakbeat\n\n", cmd, r);
+    avj_ui_printf("    %samount N|auto%s                beat auto-fx amount 0..100\n", cmd, r);
+    avj_ui_printf("    %sbeatmode N|auto%s              0 off, 1 primary, 2 +motion, 3 +memory, 4 chaos\n", cmd, r);
+    avj_ui_printf("    %saction N|auto%s                0 none, 2 auto-fx, 3 breakbeat+auto-fx, 4 breakbeat\n", cmd, r);
+    avj_ui_printf("    %s                               a number pins the value, auto hands it back to the organism%s\n\n", dim, r);
+
+    avj_ui_printf("  %sParameter orbit%s\n", sec, r);
+    avj_ui_printf("    %sorbit on|off|status%s          params circle their preset (home) between mutations\n", cmd, r);
+    avj_ui_printf("    %sorbit radius N|auto%s          0..50 percent of each param range; auto follows chaos\n", cmd, r);
+    avj_ui_printf("    %sorbit stiffness N|auto%s       1..100 pull toward home; auto follows aggression\n", cmd, r);
+    avj_ui_printf("    %s                               a number pins the value, auto hands it back to the organism%s\n\n", dim, r);
 
     avj_ui_printf("  %sExploration%s\n", sec, r);
     avj_ui_printf("    %sexplore off|[SEC [LEN [N]]]%s rebuild random FX chains; SEC may be 0.25\n", cmd, r);
@@ -7544,6 +7801,171 @@ static void avj_apply_beat_cli(avj_t *a)
             avj_send(a, a->ev.chain_beat_entry, "%d %d %d", a->current_sample, i, a->beat_enabled ? 1 : 0);
         }
     }
+}
+
+static void avj_print_beat_field(avj_t *a, int field)
+{
+    const char *name = field == AVJ_BEAT_LOCK_ACTION ? "action" : (field == AVJ_BEAT_LOCK_MODE ? "beatmode" : "amount");
+    int value = field == AVJ_BEAT_LOCK_ACTION ? a->beat_action : (field == AVJ_BEAT_LOCK_MODE ? a->beat_mode : a->beat_amount);
+    if (a->beat_lock & field)
+        avj_ui_printf("%s %d %s(pinned; '%s auto' hands it back to the organism)%s\n",
+                      name, value, avj_col(a, AVJ_COL_DIM), name, avj_col(a, AVJ_COL_RESET));
+    else
+        avj_ui_printf("%s %d %s(auto; follows chaos/aggression)%s\n",
+                      name, value, avj_col(a, AVJ_COL_DIM), avj_col(a, AVJ_COL_RESET));
+}
+
+/* action N | beatmode N | amount N pin the value; "auto" releases it; no
+ * argument prints the current value. */
+static void avj_shell_beat_field(avj_t *a, int field, char *arg)
+{
+    char *end = NULL;
+    long v;
+
+    while (arg && *arg && isspace((unsigned char)*arg)) arg++;
+    if (!arg || !*arg) {
+        avj_print_beat_field(a, field);
+        return;
+    }
+    if (!strcasecmp(arg, "auto") || !strcasecmp(arg, "free") || !strcasecmp(arg, "release")) {
+        a->beat_lock &= ~field;
+        avj_update_beat_event(a, 1);
+        avj_print_beat_field(a, field);
+        return;
+    }
+    errno = 0;
+    v = strtol(arg, &end, 10);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    if (errno || end == arg || (end && *end)) {
+        avj_ui_printf("expected a number or 'auto'\n");
+        return;
+    }
+    if (field == AVJ_BEAT_LOCK_ACTION) {
+        if (!avj_beat_action_valid((int)v)) {
+            avj_ui_printf("action expects 0 none, 2 auto-fx, 3 breakbeat+auto-fx, 4 breakbeat, or auto\n");
+            return;
+        }
+        a->beat_action = (int)v;
+    } else if (field == AVJ_BEAT_LOCK_MODE) {
+        a->beat_mode = avj_clampi((int)v, 0, 4);
+    } else {
+        a->beat_amount = avj_clampi((int)v, 0, 100);
+    }
+    a->beat_lock |= field;
+    avj_apply_beat_cli(a);
+    avj_print_beat_field(a, field);
+}
+
+static void avj_orbit_counts(avj_t *a, int *moving, int *held)
+{
+    avj_org_t *o = &a->pop[a->active];
+    int e, p;
+    *moving = 0;
+    *held = 0;
+    if (!a->built) return;
+    for (e = 0; e < o->chain_len && e < AVJ_MAX_CHAIN; e++) {
+        const avj_fx_info_t *fx = avj_fx_by_id(o->gene[e].fx_id, &o->gene[e].fx_db_index);
+        if (!fx) continue;
+        for (p = 0; p < fx->param_count && p < AVJ_MAX_PARAMS; p++) {
+            int role = avj_orbit_role(a, o, e, fx, p);
+            if (role == AVJ_ORBIT_MOVE) (*moving)++;
+            else if (role == AVJ_ORBIT_HOLD) (*held)++;
+        }
+    }
+}
+
+static void avj_print_orbit_field(avj_t *a, int field)
+{
+    const char *name = field == AVJ_ORBIT_LOCK_RADIUS ? "radius" : "stiffness";
+    double value = field == AVJ_ORBIT_LOCK_RADIUS ? avj_orbit_radius_pct(a) : avj_orbit_stiffness_units(a);
+    if (a->orbit_lock & field)
+        avj_ui_printf("orbit %s %.0f %s(pinned; 'orbit %s auto' hands it back to the organism)%s\n",
+                      name, value, avj_col(a, AVJ_COL_DIM), name, avj_col(a, AVJ_COL_RESET));
+    else
+        avj_ui_printf("orbit %s %.1f %s(auto; follows %s)%s\n",
+                      name, value, avj_col(a, AVJ_COL_DIM),
+                      field == AVJ_ORBIT_LOCK_RADIUS ? "chaos" : "aggression",
+                      avj_col(a, AVJ_COL_RESET));
+}
+
+static void avj_print_orbit(avj_t *a)
+{
+    int moving = 0, held = 0;
+    avj_orbit_counts(a, &moving, &held);
+    avj_ui_printf("orbit %s%s%s radius %.1f%%%s stiffness %.1f%s params orbiting %d held %d\n",
+                  avj_col_state(a, a->orbit_enabled, 0), a->orbit_enabled ? "on" : "off", avj_col(a, AVJ_COL_RESET),
+                  avj_orbit_radius_pct(a), (a->orbit_lock & AVJ_ORBIT_LOCK_RADIUS) ? " (pinned)" : " (auto)",
+                  avj_orbit_stiffness_units(a), (a->orbit_lock & AVJ_ORBIT_LOCK_STIFFNESS) ? " (pinned)" : " (auto)",
+                  moving, held);
+}
+
+/* orbit [status] | orbit on|off | orbit radius [N|auto] | orbit stiffness [N|auto] */
+static void avj_shell_orbit(avj_t *a, char *arg)
+{
+    char *sub = arg;
+    char *val;
+    char *end = NULL;
+    int field;
+    long v;
+
+    while (sub && *sub && isspace((unsigned char)*sub)) sub++;
+    if (!sub || !*sub || !strcasecmp(sub, "status")) {
+        avj_print_orbit(a);
+        return;
+    }
+    val = sub;
+    while (*val && !isspace((unsigned char)*val)) val++;
+    if (*val) *val++ = '\0';
+    while (*val && isspace((unsigned char)*val)) val++;
+
+    if (!strcasecmp(sub, "on") || !strcmp(sub, "1")) {
+        a->orbit_enabled = 1;
+        avj_print_orbit(a);
+        return;
+    }
+    if (!strcasecmp(sub, "off") || !strcmp(sub, "0")) {
+        a->orbit_enabled = 0;
+        avj_print_orbit(a);
+        return;
+    }
+    if (!strcasecmp(sub, "radius") || !strcasecmp(sub, "r0")) field = AVJ_ORBIT_LOCK_RADIUS;
+    else if (!strcasecmp(sub, "stiffness") || !strcasecmp(sub, "stiff") || !strcasecmp(sub, "k")) field = AVJ_ORBIT_LOCK_STIFFNESS;
+    else {
+        avj_ui_printf("orbit expects status|on|off|radius [N|auto]|stiffness [N|auto]\n");
+        return;
+    }
+
+    if (!*val) {
+        avj_print_orbit_field(a, field);
+        return;
+    }
+    if (!strcasecmp(val, "auto") || !strcasecmp(val, "free") || !strcasecmp(val, "release")) {
+        a->orbit_lock &= ~field;
+        avj_print_orbit_field(a, field);
+        return;
+    }
+    errno = 0;
+    v = strtol(val, &end, 10);
+    while (end && *end && isspace((unsigned char)*end)) end++;
+    if (errno || end == val || (end && *end)) {
+        avj_ui_printf("expected a number or 'auto'\n");
+        return;
+    }
+    if (field == AVJ_ORBIT_LOCK_RADIUS) {
+        if (v < 0 || v > AVJ_ORBIT_RADIUS_MAX) {
+            avj_ui_printf("orbit radius expects 0..%d (percent of each parameter's range) or auto\n", AVJ_ORBIT_RADIUS_MAX);
+            return;
+        }
+        a->orbit_radius = (int)v;
+    } else {
+        if (v < AVJ_ORBIT_STIFF_MIN || v > AVJ_ORBIT_STIFF_MAX) {
+            avj_ui_printf("orbit stiffness expects %d..%d or auto\n", AVJ_ORBIT_STIFF_MIN, AVJ_ORBIT_STIFF_MAX);
+            return;
+        }
+        a->orbit_stiffness = (int)v;
+    }
+    a->orbit_lock |= field;
+    avj_print_orbit_field(a, field);
 }
 
 static void avj_shell_explore(avj_t *a, char *arg, int force_full)
@@ -7666,7 +8088,7 @@ static void avj_shell_line(avj_t *a, char *line)
     else if (!strcasecmp(cmd, "pause")) { a->paused = 1; avj_ui_printf( "%spaused%s\n", avj_col(a, AVJ_COL_YELLOW), avj_col(a, AVJ_COL_RESET)); }
     else if (!strcasecmp(cmd, "go") || !strcasecmp(cmd, "run")) { a->paused = 0; a->status_warmup = 3; a->apprentice_stable_ticks = 0; avj_ui_printf( "%slive%s\n", avj_col(a, AVJ_COL_GREEN), avj_col(a, AVJ_COL_RESET)); }
     else if (!strcasecmp(cmd, "status")) {
-        avj_ui_printf( "%stick%s %lu chaos %.3f mutation %.3f curiosity %.3f scene %lu/%d chain%s[%d..%d]%s fxpace=%.1f/%.1fs parampace=%.2fs explore=%s%s%s %.2fs len=%d left=%d beat(mode=%d amount=%d action=%d) brain=%s%s%s corpus=%d status=%s%s%s tokens=%d rt=%s%s/%s%s fps=%s%s%s gesture=%s%s/%s%s apprentice=%s%s%s fxdb=%s:%d mix=%s:%d\n",
+        avj_ui_printf( "%stick%s %lu chaos %.3f mutation %.3f curiosity %.3f scene %lu/%d chain%s[%d..%d]%s fxpace=%.1f/%.1fs parampace=%.2fs explore=%s%s%s %.2fs len=%d left=%d beat(mode=%d amount=%d action=%d) orbit=%s brain=%s%s%s corpus=%d status=%s%s%s tokens=%d rt=%s%s/%s%s fps=%s%s%s gesture=%s%s/%s%s apprentice=%s%s%s fxdb=%s:%d mix=%s:%d\n",
                 avj_col(a, AVJ_COL_DIM), avj_col(a, AVJ_COL_RESET),
                 a->tick, a->chaos, a->mutation, a->curiosity,
                 a->tick - a->last_scene_tick, a->scene_ticks,
@@ -7677,6 +8099,7 @@ static void avj_shell_line(avj_t *a, char *line)
                 avj_pace_ticks_to_seconds(a, a->explore_interval_ticks),
                 a->explore_chain_len, a->explore_left,
                 a->beat_mode, a->beat_amount, a->beat_action,
+                a->orbit_enabled ? "on" : "off",
                 avj_col_state(a, a->nn_enabled, 0), a->nn_enabled ? "on" : "off", avj_col(a, AVJ_COL_RESET),
                 a->corpus_len,
                 avj_col_state(a, a->status_seen, 1), a->status_seen ? "seen" : "fallback", avj_col(a, AVJ_COL_RESET), a->status_token_count,
@@ -7746,9 +8169,10 @@ static void avj_shell_line(avj_t *a, char *line)
     else if (!strcasecmp(cmd, "love")) { avj_learn_active(a, 6.0); a->scene_ticks += 32; avj_ui_printf( "%slearned: love%s\n", avj_col(a, AVJ_COL_GREEN), avj_col(a, AVJ_COL_RESET)); }
     else if (!strcasecmp(cmd, "hate")) { avj_learn_active(a, -4.0); avj_age_chain_fx(a, 1); avj_next_scene(a, 1); avj_ui_printf( "%slearned: hate%s, mutated away\n", avj_col(a, AVJ_COL_RED), avj_col(a, AVJ_COL_RESET)); }
     else if (!strcasecmp(cmd, "chaos")) { a->chaos = avj_clampd(strtod(arg, NULL), 0.0, 1.0); a->mutation = avj_clampd(0.12 + a->chaos * 0.75, 0.01, 1.0); avj_update_beat_event(a, 1); avj_ui_printf( "chaos %.3f\n", a->chaos); }
-    else if (!strcasecmp(cmd, "amount")) { a->beat_amount = avj_clampi(atoi(arg), 0, 100); avj_apply_beat_cli(a); }
-    else if (!strcasecmp(cmd, "beatmode")) { a->beat_mode = avj_clampi(atoi(arg), 0, 4); avj_apply_beat_cli(a); }
-    else if (!strcasecmp(cmd, "action")) { a->beat_action = atoi(arg); avj_apply_beat_cli(a); }
+    else if (!strcasecmp(cmd, "amount")) avj_shell_beat_field(a, AVJ_BEAT_LOCK_AMOUNT, arg);
+    else if (!strcasecmp(cmd, "beatmode")) avj_shell_beat_field(a, AVJ_BEAT_LOCK_MODE, arg);
+    else if (!strcasecmp(cmd, "action")) avj_shell_beat_field(a, AVJ_BEAT_LOCK_ACTION, arg);
+    else if (!strcasecmp(cmd, "orbit")) avj_shell_orbit(a, arg);
     else if (!strcasecmp(cmd, "tempo")) { a->tick_ms = avj_clampi(atoi(arg), 50, 5000); avj_ui_printf( "tempo %d ms\n", a->tick_ms); }
     else if (!strcasecmp(cmd, "scene")) { a->scene_ticks = avj_clampi(atoi(arg), 8, 1000000); avj_ui_printf( "scene %d ticks\n", a->scene_ticks); }
     else if (!strcasecmp(cmd, "minchain") || !strcasecmp(cmd, "fxmin")) {
@@ -8280,6 +8704,10 @@ static void avj_defaults(avj_t *a)
     a->beat_scratch = 70;
     a->beat_source_loss_pause = 0;
     a->beat_latency = -1;
+    a->orbit_enabled = 1;
+    a->orbit_lock = 0;
+    a->orbit_radius = 12;
+    a->orbit_stiffness = 20;
     a->chaos = 0.72;
     a->mutation = 0.52;
     a->curiosity = 0.85;

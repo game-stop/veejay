@@ -50,7 +50,8 @@ typedef struct {
 
     int n__;
     int N__;
-
+    int motion__;
+    int interpolate__;
 
     uint32_t seed;
 
@@ -368,7 +369,11 @@ void slice_apply(void *ptr, VJFrame *frame, int *args)
     int motion = 0;
     int tmp1 = val;
     int tmp2 = re_init;
+    int slice_q;
+    int recut_q;
 
+#pragma omp single copyprivate(slice_q, recut_q)
+    {
     if(s->motionmap && motionmap_active(s->motionmap)) {
         motionmap_scale_to(
             s->motionmap,
@@ -395,8 +400,8 @@ void slice_apply(void *ptr, VJFrame *frame, int *args)
     slice_update_smoothing(s, val, re_init, mix, chroma, slice_drive, recut_drive);
 
     int effective_val = slice_roundf_i(s->sm_slices);
-    const int slice_q = clampi(slice_roundf_i(s->sm_slice_drive), 0, 1000);
-    const int recut_q = clampi(slice_roundf_i(s->sm_recut_drive), 0, 1000);
+    slice_q = clampi(slice_roundf_i(s->sm_slice_drive), 0, 1000);
+    recut_q = clampi(slice_roundf_i(s->sm_recut_drive), 0, 1000);
 
     effective_val += (slice_q * 92 + 500) / 1000;
     effective_val = clampi(effective_val, 2, 128);
@@ -450,6 +455,13 @@ void slice_apply(void *ptr, VJFrame *frame, int *args)
 
         slice_recalc(s, width, height, effective_val, s->seed, table_smooth);
     }
+
+    s->motion__ = motion;
+    s->interpolate__ = interpolate;
+    }
+
+    motion = s->motion__;
+    interpolate = s->interpolate__;
 
     uint8_t *restrict Y = frame->data[0];
     uint8_t *restrict Cb = frame->data[1];

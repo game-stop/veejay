@@ -159,7 +159,16 @@ void *pixelsort_malloc(int w, int h)
     p->line_cap = w > h ? w : h;
 
 #ifdef _OPENMP
-    const int worker_count = omp_get_max_threads();
+    /* workers are indexed by omp_get_thread_num(): size for the largest team
+       the engine can start (vje_advise_num_threads), not the caller's ICV */
+    int worker_count = omp_get_max_threads();
+    const int team = vje_advise_num_threads(w * h);
+    const int procs = omp_get_num_procs();
+
+    if(team > worker_count)
+        worker_count = team;
+    if(procs > worker_count)
+        worker_count = procs;
 #else
     const int worker_count = 1;
 #endif

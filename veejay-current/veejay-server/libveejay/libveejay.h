@@ -70,6 +70,7 @@ VJ_LIB_LOCAL VJFrame *veejay_video_queue_get_frame(veejay_t *info);
 VJ_LIB_LOCAL void video_queue_return_frame(veejay_t *info, VJFrame *vf);
 
 void veejay_reset_sample_positions(veejay_t *info, int sample_id);
+long veejay_sample_rewind(veejay_t *info, int sample_id);
 
 void veejay_stop_sampling(veejay_t *info);
 

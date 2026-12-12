@@ -148,6 +148,9 @@ struct _Gtk3CurvePrivate
 
   gdouble  current_position;
   gboolean draw_position;
+  gdouble  fx_position;
+  gboolean draw_fx_position;
+  gboolean log_scale;
   gboolean draw_h_guides;
 
   gdouble  marker_x;
@@ -2784,6 +2787,28 @@ gtk3_curve_live_trace_primary_trace(Gtk3CurvePrivate *priv)
   return -1;
 }
 
+/*
+ * Log-domain interpolation: between control points the curve moves by equal
+ * ratios of (value - min + 1) instead of equal steps, so wide-range parameters
+ * change proportionally.
+ */
+static void
+gtk3_curve_log_forward(const Gtk3CurvePrivate *priv, gfloat *y, gint n)
+{
+  if (!priv->log_scale)
+    return;
+  for (gint i = 0; i < n; i++)
+    y[i] = logf(MAX(1.0f, y[i] - priv->min_y + 1.0f));
+}
+
+static gfloat
+gtk3_curve_log_inverse(const Gtk3CurvePrivate *priv, gfloat y)
+{
+  if (!priv->log_scale)
+    return y;
+  return expf(y) - 1.0f + priv->min_y;
+}
+
 static gboolean
 gtk3_curve_curve_value_at_x(Gtk3CurvePrivate *priv,
                             gfloat            x_value,
@@ -2982,8 +3007,9 @@ gtk3_curve_curve_value_at_x(Gtk3CurvePrivate *priv,
           break;
         }
 
+        gtk3_curve_log_forward(priv, yv, count);
         spline_solve(count, xv, yv, y2v);
-        ry = spline_eval(count, xv, yv, y2v, x_value);
+        ry = gtk3_curve_log_inverse(priv, spline_eval(count, xv, yv, y2v, x_value));
         g_free(mem);
       }
       else {
@@ -3024,6 +3050,7 @@ gtk3_curve_curve_value_at_x(Gtk3CurvePrivate *priv,
 
         xv[0] = priv->min_x;
         xv[count - 1] = priv->max_x;
+        gtk3_curve_log_forward(priv, yv, count);
 
         while (seg + 1 < count - 1 && x_value > xv[seg + 1])
           seg++;
@@ -3054,6 +3081,7 @@ gtk3_curve_curve_value_at_x(Gtk3CurvePrivate *priv,
           }
         }
 
+        ry = gtk3_curve_log_inverse(priv, ry);
         g_free(mem);
       }
       break;
@@ -3488,6 +3516,78 @@ gtk3_curve_draw_hover_label(GtkWidget *widget,
   cairo_restore(cr);
 }
 
+/* FX timeline playhead: drawn when the FX transport runs apart from the
+ * sample transport */
+static void
+gtk3_curve_draw_fx_marker(GtkWidget *widget,
+                          cairo_t   *cr,
+                          gint       width,
+                          gint       height)
+{
+  Gtk3CurvePrivate *priv = GTK3_CURVE(widget)->priv;
+  const gdouble pos = priv->fx_position;
+  gfloat v = 0.0f;
+  gdouble px = 0.0;
+  gdouble py = 0.0;
+  gboolean on_curve = FALSE;
+
+  if (!priv->draw_fx_position || width <= 1 || height <= 1)
+    return;
+  if (priv->live_trace_enabled && !priv->live_trace_user_override)
+    return;
+  if (priv->max_x <= priv->min_x || priv->max_y <= priv->min_y)
+    return;
+  if (pos < priv->min_x || pos > priv->max_x)
+    return;
+
+  if (gtk3_curve_display_curve_value_at_position(priv, width, height, (gfloat)pos, &px, &py, &v))
+    on_curve = TRUE;
+  else if (gtk3_curve_curve_value_at_x(priv, (gfloat)pos, &v)) {
+    px = RADIUS + project((gfloat) pos, priv->min_x, priv->max_x, width);
+    py = RADIUS + height - project(v, priv->min_y, priv->max_y, height);
+    on_curve = TRUE;
+  }
+  else
+    px = RADIUS + project((gfloat) pos, priv->min_x, priv->max_x, width);
+
+  cairo_save(cr);
+
+  /* playhead line */
+  {
+    const double dash[2] = { 4.0, 3.0 };
+    cairo_set_dash(cr, dash, 2, 0.0);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 0.000, 0.820, 0.900, 0.75);
+    cairo_move_to(cr, floor(px) + 0.5, RADIUS);
+    cairo_line_to(cr, floor(px) + 0.5, RADIUS + height);
+    cairo_stroke(cr);
+    cairo_set_dash(cr, NULL, 0, 0.0);
+  }
+
+  /* "FX" tag at the top of the line */
+  cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+  cairo_set_font_size(cr, 9.0);
+  cairo_set_source_rgba(cr, 0.000, 0.820, 0.900, 0.95);
+  cairo_move_to(cr, floor(px) + 3.0, RADIUS + 9.0);
+  cairo_show_text(cr, "FX");
+
+  /* diamond on the curve */
+  if (on_curve) {
+    cairo_move_to(cr, px, py - 6.0);
+    cairo_line_to(cr, px + 6.0, py);
+    cairo_line_to(cr, px, py + 6.0);
+    cairo_line_to(cr, px - 6.0, py);
+    cairo_close_path(cr);
+    cairo_set_source_rgba(cr, 0.000, 0.820, 0.900, 0.95);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0.000, 0.300, 0.340, 0.95);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+  }
+
+  cairo_restore(cr);
+}
+
 static void
 gtk3_curve_draw_position_marker(GtkWidget *widget,
                                 cairo_t   *cr,
@@ -3793,6 +3893,8 @@ gtk3_curve_draw(GtkWidget *widget, cairo_t *cr)
                                 allocation.width,
                                 allocation.height);
   }
+
+  gtk3_curve_draw_fx_marker(widget, cr, width, height);
 
   gtk3_curve_draw_position_marker(widget,
                                   cr,
@@ -5657,13 +5759,14 @@ gtk3_curve_get_vector(GtkWidget *widget, int veclen, gfloat vector[])
         return;
       }
 
+      gtk3_curve_log_forward(priv, yv, num_active_ctlpoints);
       spline_solve(num_active_ctlpoints, xv, yv, y2v);
 
       rx = min_x;
       dx = (priv->max_x - min_x) / (veclen - 1);
 
       for (x = 0; x < veclen; ++x, rx += dx) {
-        ry = spline_eval(num_active_ctlpoints, xv, yv, y2v, rx);
+        ry = gtk3_curve_log_inverse(priv, spline_eval(num_active_ctlpoints, xv, yv, y2v, rx));
 
         if (ry < priv->min_y)
           ry = priv->min_y;
@@ -5718,6 +5821,7 @@ gtk3_curve_get_vector(GtkWidget *widget, int veclen, gfloat vector[])
 
       xv[0] = priv->min_x;
       xv[num_active_ctlpoints - 1] = priv->max_x;
+      gtk3_curve_log_forward(priv, yv, num_active_ctlpoints);
 
       gint seg = 0;
 
@@ -5761,6 +5865,8 @@ gtk3_curve_get_vector(GtkWidget *widget, int veclen, gfloat vector[])
           }
         }
 
+        ry = gtk3_curve_log_inverse(priv, ry);
+
         if (ry < priv->min_y)
           ry = priv->min_y;
         else if (ry > priv->max_y)
@@ -5769,8 +5875,8 @@ gtk3_curve_get_vector(GtkWidget *widget, int veclen, gfloat vector[])
         vector[x] = ry;
       }
 
-      vector[0] = yv[0];
-      vector[veclen - 1] = yv[num_active_ctlpoints - 1];
+      vector[0] = gtk3_curve_log_inverse(priv, yv[0]);
+      vector[veclen - 1] = gtk3_curve_log_inverse(priv, yv[num_active_ctlpoints - 1]);
 
       g_free(mem);
       break;
@@ -6895,6 +7001,50 @@ gtk3_curve_live_trace_set_dot(GtkWidget   *widget,
     g_strlcpy(priv->live_trace_dot_label, label, sizeof(priv->live_trace_dot_label));
   else
     priv->live_trace_dot_label[0] = '\0';
+
+  if (gtk_widget_get_mapped(widget))
+    gtk_widget_queue_draw(widget);
+}
+
+void
+gtk3_curve_set_log_scale(GtkWidget *widget, gboolean log_scale)
+{
+  Gtk3CurvePrivate *priv = GTK3_CURVE(widget)->priv;
+
+  if (priv->log_scale == log_scale)
+    return;
+
+  priv->log_scale = log_scale;
+
+  if (gtk_widget_get_realized(widget)) {
+    gint w = gtk_widget_get_allocated_width(widget);
+    gint h = gtk_widget_get_allocated_height(widget);
+    if (priv->width > 1 && priv->height > 1)
+      gtk3_curve_interpolate(widget, priv->width, priv->height);
+    else if (w > 1 && h > 1)
+      gtk_widget_queue_resize(widget);
+  }
+
+  gtk_widget_queue_draw(widget);
+}
+
+gboolean
+gtk3_curve_get_log_scale(GtkWidget *widget)
+{
+  return GTK3_CURVE(widget)->priv->log_scale;
+}
+
+void
+gtk3_curve_set_fx_position(GtkWidget *widget, gdouble pos, gboolean visible)
+{
+  Gtk3Curve *curve = GTK3_CURVE(widget);
+  Gtk3CurvePrivate *priv = curve->priv;
+
+  if (priv->fx_position == pos && priv->draw_fx_position == visible)
+    return;
+
+  priv->fx_position = pos;
+  priv->draw_fx_position = visible;
 
   if (gtk_widget_get_mapped(widget))
     gtk_widget_queue_draw(widget);

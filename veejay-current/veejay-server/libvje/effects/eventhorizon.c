@@ -1346,6 +1346,8 @@ static inline __attribute__((always_inline)) void eh_update_smoke_pixel(eventhor
     if (y > 0) avg += veil[pos - w];
     if (y + 1 < h) avg += veil[pos + w];
     avg = (avg * 37 + 128) >> 8;
+    if (avg > 255)
+        avg = 255;
     v_on = e->spread_lut[avg];
     if (v_on > vl)
         vl = v_on;

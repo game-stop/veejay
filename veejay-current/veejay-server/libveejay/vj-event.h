@@ -66,6 +66,9 @@ void    vj_event_audio_mix_crossfade(void *ptr, const char format[], va_list ap)
 void    vj_event_chain_fade_kf_status(void *ptr, const char format[], va_list ap);
 void    vj_event_chain_fade_kf_clear(void *ptr, const char format[], va_list ap);
 void    vj_event_chain_fade_kf_audio(void *ptr, const char format[], va_list ap);
+void    vj_event_geometry_config(void *ptr, const char format[], va_list ap);
+void    vj_event_geometry_points(void *ptr, const char format[], va_list ap);
+void    vj_event_fx_transport(void *ptr, const char format[], va_list ap);
 int vj_event_get_num_args(int net_id);
 void vj_event_update_remote(void *ptr);
 void    vj_event_vims_message_forwarding( void *ptr, const char format[], va_list ap);

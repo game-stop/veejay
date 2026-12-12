@@ -90,6 +90,14 @@ button.toggle:checked,
     padding-right:2px;
 }
 
+button.preview-quality-active {
+    background-color: @slot-playing-bg;
+    border: 1px solid @slot-playing-color;
+    border-radius: 4px;
+    padding-left:2px;
+    padding-right:2px;
+}
+
 button:checked:hover,
 button.toggle:checked:hover,
 .toggle:checked:hover {

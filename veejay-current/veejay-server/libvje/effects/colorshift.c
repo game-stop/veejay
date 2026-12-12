@@ -69,9 +69,6 @@ vj_effect *colorshift_init(int w, int h)
 
 static void colorshift_or_plane(uint8_t *restrict p, int len, uint8_t value)
 {
-    if(!p || len <= 0)
-        return;
-
     #pragma omp for schedule(static)
     for(int i = 0; i < len; i++)
         p[i] = (uint8_t)(p[i] | value);
@@ -79,9 +76,6 @@ static void colorshift_or_plane(uint8_t *restrict p, int len, uint8_t value)
 
 static void colorshift_and_plane(uint8_t *restrict p, int len, uint8_t value)
 {
-    if(!p || len <= 0)
-        return;
-
     #pragma omp for schedule(static)
     for(int i = 0; i < len; i++)
         p[i] = (uint8_t)(p[i] & value);
@@ -89,9 +83,6 @@ static void colorshift_and_plane(uint8_t *restrict p, int len, uint8_t value)
 
 static void colorshift_or_2planes(uint8_t *restrict p0, uint8_t *restrict p1, int len, uint8_t value)
 {
-    if(!p0 || !p1 || len <= 0)
-        return;
-
     #pragma omp for schedule(static)
     for(int i = 0; i < len; i++) {
         p0[i] = (uint8_t)(p0[i] | value);
@@ -101,9 +92,6 @@ static void colorshift_or_2planes(uint8_t *restrict p0, uint8_t *restrict p1, in
 
 static void colorshift_and_2planes(uint8_t *restrict p0, uint8_t *restrict p1, int len, uint8_t value)
 {
-    if(!p0 || !p1 || len <= 0)
-        return;
-
     #pragma omp for schedule(static)
     for(int i = 0; i < len; i++) {
         p0[i] = (uint8_t)(p0[i] & value);
@@ -119,9 +107,6 @@ static void colorshift_or_ycbcr(VJFrame *frame, uint8_t value)
     uint8_t *restrict Y = frame->data[0];
     uint8_t *restrict Cb = frame->data[1];
     uint8_t *restrict Cr = frame->data[2];
-
-    if(!Y || !Cb || !Cr || len <= 0)
-        return;
 
     {
         #pragma omp for schedule(static)
@@ -144,9 +129,6 @@ static void colorshift_and_ycbcr(VJFrame *frame, uint8_t value)
     uint8_t *restrict Y = frame->data[0];
     uint8_t *restrict Cb = frame->data[1];
     uint8_t *restrict Cr = frame->data[2];
-
-    if(!Y || !Cb || !Cr || len <= 0)
-        return;
 
     {
         #pragma omp for schedule(static)

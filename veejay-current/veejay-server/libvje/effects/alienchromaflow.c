@@ -110,10 +110,16 @@ vj_effect *alienchromaflow_init(int w, int h)
 void *alienchromaflow_malloc(int w, int h)
 {
     alien_t *c = (alien_t *)vj_calloc(sizeof(alien_t));
+    if(!c)
+        return NULL;
 
     c->w = w;
     c->h = h;
     c->sin_lut = (float *)vj_malloc(SIN_LUT_SIZE * sizeof(float));
+    if(!c->sin_lut) {
+        free(c);
+        return NULL;
+    }
 
     for(int i = 0; i < SIN_LUT_SIZE; i++)
         c->sin_lut[i] = sinf(((float)i * PI_X2) / (float)SIN_LUT_SIZE);

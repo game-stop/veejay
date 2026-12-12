@@ -834,8 +834,8 @@ void meteorvector_apply(void *ptr, VJFrame *frame, int *args)
         V[i] = (uint8_t)vv;
     }
 
-    int ycell = 0;
-    for(int y = 1; y < rows - 1; y += step, ycell++) {
+#pragma omp single
+    for(int y = 1, ycell = 0; y < rows - 1; y += step, ycell++) {
         const int row = y * w;
         int row_phase = (ycell & 1) ? (step >> 1) : 0;
         int x_start = 1 + row_phase;

@@ -106,6 +106,12 @@ void gtk3_curve_set_gamma                         (GtkWidget         *widget,
                                                    gfloat             gamma_);
 void gtk3_curve_set_position                      (GtkWidget         *widget,
                                                    gdouble            position);
+void gtk3_curve_set_log_scale                     (GtkWidget         *widget,
+                                                   gboolean           log_scale);
+gboolean gtk3_curve_get_log_scale                 (GtkWidget         *widget);
+void gtk3_curve_set_fx_position                   (GtkWidget         *widget,
+                                                   gdouble            position,
+                                                   gboolean           visible);
 void gtk3_curve_set_grid_resolution               (GtkWidget         *widget,
                                                    gint               grid_resolution);
 void gtk3_curve_set_x_lo                          (GtkWidget         *widget,

@@ -555,6 +555,8 @@ typedef struct {
 	volatile long long min_frame_num;
 	volatile long long max_frame_num;
 	volatile long long current_frame_num;
+	volatile long long fx_frame_num;     /* FX timeline cursor of the playing sample/stream */
+	volatile int fx_loop_edges;          /* counts sample/stream loop edges */
 	volatile long long master_frame_num;
 	volatile long long audio_target_frame;
 	volatile int color_vibrance;

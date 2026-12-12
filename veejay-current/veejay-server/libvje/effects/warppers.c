@@ -300,6 +300,18 @@ void warppers_apply(void *ptr, VJFrame *frame, int *args)
     const double scalar_alpha = 0.152;
     const double drive_alpha = 0.218;
 
+    uint8_t *restrict dstY = frame->data[0];
+    uint8_t *restrict dstU = frame->data[1];
+    uint8_t *restrict dstV = frame->data[2];
+
+    uint8_t *restrict srcY = warp->buf[0];
+    uint8_t *restrict srcU = warp->buf[1];
+    uint8_t *restrict srcV = warp->buf[2];
+
+    const size_t plane_size = (size_t)w * (size_t)h;
+
+#pragma omp single
+    {
     if(!warp->env_ready) {
         warp->x_angle_env = (double)x_angle_arg;
         warp->y_angle_env = (double)y_angle_arg;
@@ -326,6 +338,16 @@ void warppers_apply(void *ptr, VJFrame *frame, int *args)
         warp->warp_drive_env = warppers_smooth(warp->warp_drive_env, (double)warp_drive_in, drive_alpha);
     }
 
+    const int spin_arg_s = clampi((int)(warp->spin_speed_env + (warp->spin_speed_env >= 0.0 ? 0.5 : -0.5)), -1000, 1000);
+    const double warp_t_s = (double)clampi((int)(warp->warp_drive_env + 0.5), 0, 1000) * 0.001;
+
+    warp->spin_phase = warppers_wrap_phase(warp->spin_phase + (double)spin_arg_s * 0.018 + warp_t_s * 15.5);
+
+    veejay_memcpy(srcY, dstY, plane_size);
+    veejay_memcpy(srcU, dstU, plane_size);
+    veejay_memcpy(srcV, dstV, plane_size);
+    }
+
     const int x_angle_base = warppers_wrap_lut((int)(warp->x_angle_env + 0.5));
     const int y_angle_base = warppers_wrap_lut((int)(warp->y_angle_env + 0.5));
     const int zoom_base = clampi((int)(warp->zoom_env + 0.5), 1, 1000);
@@ -333,17 +355,11 @@ void warppers_apply(void *ptr, VJFrame *frame, int *args)
     const int y_center = clampi((int)(warp->y_center_env + 0.5), 0, h - 1);
     int falloff_arg = clampi((int)(warp->falloff_env + 0.5), 0, 1000);
     int strength_arg = clampi((int)(warp->strength_env + 0.5), 0, 1000);
-    const int spin_arg = clampi((int)(warp->spin_speed_env + (warp->spin_speed_env >= 0.0 ? 0.5 : -0.5)), -1000, 1000);
     const int zoom_drive = clampi((int)(warp->zoom_drive_env + 0.5), 0, 1000);
     const int warp_drive = clampi((int)(warp->warp_drive_env + 0.5), 0, 1000);
 
     const double zoom_t = (double)zoom_drive * 0.001;
     const double warp_t = (double)warp_drive * 0.001;
-
-    const double spin_step = (double)spin_arg * 0.018;
-    const double drive_spin = warp_t * 15.5;
-
-    warp->spin_phase = warppers_wrap_phase(warp->spin_phase + spin_step + drive_spin);
 
     const int spin_i = (int)(warp->spin_phase + 0.5);
     const int drive_angle = (int)(warp_t * 112.0 + 0.5);
@@ -357,20 +373,6 @@ void warppers_apply(void *ptr, VJFrame *frame, int *args)
     const int warp_q = clampi(warp_drive, 0, 1000);
     falloff_arg = clampi(falloff_arg + (warp_q * 210 + 500) / 1000, 0, 1000);
     strength_arg = clampi(strength_arg + (warp_q * 320 + 500) / 1000, 0, 1000);
-
-    uint8_t *restrict dstY = frame->data[0];
-    uint8_t *restrict dstU = frame->data[1];
-    uint8_t *restrict dstV = frame->data[2];
-
-    uint8_t *restrict srcY = warp->buf[0];
-    uint8_t *restrict srcU = warp->buf[1];
-    uint8_t *restrict srcV = warp->buf[2];
-
-    const size_t plane_size = (size_t)w * (size_t)h;
-
-    veejay_memcpy(srcY, dstY, plane_size);
-    veejay_memcpy(srcU, dstU, plane_size);
-    veejay_memcpy(srcV, dstV, plane_size);
 
     const double zoom = (double)zoom_eff * 0.01;
     double falloff = (double)falloff_arg * 0.01;

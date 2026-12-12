@@ -181,6 +181,7 @@ typedef struct {
     int transition_shape;
     int transition_length;
     int transition_active;
+    vj_fx_transport_t fx_transport;
 } vj_tag;
 
 #define V4L_BLACKFRAME 1
@@ -208,6 +209,9 @@ int vj_tag_get_buffer_slow(int t1);
 int vj_tag_buffer_supported(int t1);
 int vj_tag_buffer_state(int t1);
 int vj_tag_buffer_active(int t1);
+vj_fx_transport_t *vj_tag_get_fx_transport(int t1);
+long long vj_tag_fx_frame(int t1, long long n_frame);
+int vj_tag_fx_transport_range(int t1, long long *start, long long *end);
 int vj_tag_buffer_play_forward(int t1);
 int vj_tag_buffer_play_reverse(int t1);
 int vj_tag_buffer_stop(int t1);

@@ -249,10 +249,13 @@ void radcor_apply(void *ptr, VJFrame *frame, int *args)
 
     uint32_t *restrict Map = radcor->Map;
 
-    if(radcor->map_upd[0] != alpha_x ||
-       radcor->map_upd[1] != alpha_y ||
-       radcor->map_upd[2] != direction)
-        radcor_build_map(radcor, width, height, alpha_x, alpha_y, direction);
+#pragma omp single
+    {
+        if(radcor->map_upd[0] != alpha_x ||
+           radcor->map_upd[1] != alpha_y ||
+           radcor->map_upd[2] != direction)
+            radcor_build_map(radcor, width, height, alpha_x, alpha_y, direction);
+    }
 
 #pragma omp for schedule(static)
     for(int i = 0; i < len; i++) {

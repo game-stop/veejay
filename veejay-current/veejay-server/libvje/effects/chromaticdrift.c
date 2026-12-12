@@ -341,7 +341,10 @@ void chromaticdrift_apply(void *ptr, VJFrame *frame, int *args)
     }
 
     const float t = n->time;
-    const float base_idx_f = ((global_hue + t) * SCALER_TO_LUT) + (t * 0.15f * rainbow_idx * INV_255);
+    /* only base_idx modulo SIN_LUT_SIZE matters (index is masked); wrap it so the
+       fixed-point conversion below cannot overflow once n->time has grown large */
+    const float base_idx_f = fmodf(((global_hue + t) * SCALER_TO_LUT) + (t * 0.15f * rainbow_idx * INV_255),
+                                   (float) SIN_LUT_SIZE);
     const int32_t base_idx_fp = (int32_t)(base_idx_f * (float)CD_IDX_ONE + ((base_idx_f >= 0.0f) ? 0.5f : -0.5f));
     const int32_t field_mul_fp = (int32_t)(rainbow_idx * INV_255 * (float)CD_IDX_ONE + 0.5f);
 

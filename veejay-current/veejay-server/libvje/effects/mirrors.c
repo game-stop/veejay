@@ -258,8 +258,6 @@ void mirrors_apply(void *ptr, VJFrame *frame, int *args)
     if(m->interpolate)
         motionmap_interpolate_frame(m->motionmap, frame, m->N__, m->n__);
 
-    if(m->motion) {
-#pragma omp single
+    if(m->motion)
         motionmap_store_frame(m->motionmap, frame);
-    }
 }

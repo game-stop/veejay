@@ -1601,6 +1601,7 @@ int vj_tag_new(int type, char *filename, int stream_nr, editlist * el, int pix_f
     tag->fade_kf_audio_mode = VJ_CHAIN_FADE_AUDIO_OFF;
     tag->fade_kf_audio_source = VJ_CHAIN_FADE_AUDIO_LEVEL;
     tag->fade_kf_audio_amount = 0;
+    vj_fx_transport_init(&tag->fx_transport);
     tag->fader_inc = 0.0;
     tag->fader_direction = 0;
     tag->selected_entry = 0;
@@ -2476,6 +2477,36 @@ void *vj_tag_chain_fade_alloc_kf(int t1)
     if(!tag->fade_kf)
         tag->fade_kf = vpn(VEVO_ANONYMOUS_PORT);
     return tag->fade_kf;
+}
+
+vj_fx_transport_t *vj_tag_get_fx_transport(int t1)
+{
+    vj_tag *tag = vj_tag_get(t1);
+    if(!tag)
+        return NULL;
+    return &tag->fx_transport;
+}
+
+long long vj_tag_fx_frame(int t1, long long n_frame)
+{
+    vj_tag *tag = vj_tag_get(t1);
+    if(!tag)
+        return n_frame;
+    return vj_fx_transport_frame(&tag->fx_transport, n_frame);
+}
+
+int vj_tag_fx_transport_range(int t1, long long *start, long long *end)
+{
+    int length;
+    vj_tag *tag = vj_tag_get(t1);
+    if(!tag)
+        return 0;
+    length = vj_tag_buffer_active(t1) ? vj_tag_get_buffer_duration(t1) : tag->n_frames;
+    if(length < 1)
+        length = 1;
+    *start = 0;
+    *end = (long long) (length - 1);
+    return 1;
 }
 
 void *vj_tag_get_chain_fade_kf_port(int t1)
@@ -4405,6 +4436,8 @@ void tagParseStreamFX(char *sampleFile, xmlDocPtr doc, xmlNodePtr cur, void *fon
     int fader_active=0, fader_val=0, fader_dir=0, fade_method=0,fade_alpha = 0,fade_entry = -1,opacity=0, nframes=0, loop_stat_stop=1;
     int fade_kf_status = 0, fade_kf_type = 0, fade_kf_audio_mode = 0, fade_kf_audio_source = 0, fade_kf_audio_amount = 0;
     void *fade_kf = NULL;
+    vj_fx_transport_t fx_transport;
+    vj_fx_transport_init(&fx_transport);
     int stream_buffer_length = 0;
     xmlNodePtr fx[32];
     veejay_memset( fx, 0, sizeof(fx));
@@ -4458,6 +4491,8 @@ void tagParseStreamFX(char *sampleFile, xmlDocPtr doc, xmlNodePtr cur, void *fon
             fade_kf_audio_mode = get_xml_int(doc,cur);
         } else if (!xmlStrcmp(cur->name,(const xmlChar *) XMLTAG_FADE_KF_AUDIO_SOURCE)) {
             fade_kf_audio_source = get_xml_int(doc,cur);
+        } else if (!xmlStrcmp(cur->name,(const xmlChar *) XMLTAG_FX_TRANSPORT)) {
+            vj_fx_transport_xml_load(doc, cur, &fx_transport);
         } else if (!xmlStrcmp(cur->name,(const xmlChar *) XMLTAG_FADE_KF_AUDIO_AMOUNT)) {
             fade_kf_audio_amount = vj_tag_chain_fade_clamp255(get_xml_int(doc,cur));
         } else if (!xmlStrcmp(cur->name,(const xmlChar *) XMLTAG_FADE_KF_ANIM)) {
@@ -4561,6 +4596,8 @@ void tagParseStreamFX(char *sampleFile, xmlDocPtr doc, xmlNodePtr cur, void *fon
             tag->fade_kf_audio_mode = fade_kf_audio_mode;
             tag->fade_kf_audio_source = fade_kf_audio_source;
             tag->fade_kf_audio_amount = fade_kf_audio_amount;
+            fx_transport.rng = tag->fx_transport.rng;
+            tag->fx_transport = fx_transport;
             if(tag->fade_kf_status)
                 tag->fader_active = SAMPLE_FADER_CURVE;
             tag->fader_direction = fader_dir;
@@ -4731,6 +4768,7 @@ void tagCreateStream(xmlNodePtr node, vj_tag *tag, void *font, void *vp)
     put_xml_int( node, XMLTAG_FADE_KF_AUDIO_MODE, tag->fade_kf_audio_mode );
     put_xml_int( node, XMLTAG_FADE_KF_AUDIO_SOURCE, tag->fade_kf_audio_source );
     put_xml_int( node, XMLTAG_FADE_KF_AUDIO_AMOUNT, tag->fade_kf_audio_amount );
+    vj_fx_transport_xml_save( node, &tag->fx_transport );
     if(tag->fade_kf) {
         xmlNodePtr fade_anim = xmlNewChild(node, NULL, (const xmlChar*) XMLTAG_FADE_KF_ANIM, NULL);
         xmlNodePtr fade_key = xmlNewChild(fade_anim, NULL, (const xmlChar*) "KEYFRAMES", NULL);

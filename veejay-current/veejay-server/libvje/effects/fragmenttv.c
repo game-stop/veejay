@@ -506,20 +506,20 @@ void fragmenttv_apply(void *ptr, VJFrame *frame, int *args)
         }
     }
 
-    int changed =
-        m->first ||
-        (refresh > 0 && (m->frame_count % refresh) == 0) ||
-        memcmp(m->prev, stable_args, sizeof(int) * FRAGMENTTV_PARAMS);
-
 #pragma omp single
     {
+        const int changed =
+            m->first ||
+            (refresh > 0 && (m->frame_count % refresh) == 0) ||
+            memcmp(m->prev, stable_args, sizeof(int) * FRAGMENTTV_PARAMS);
+
         if(changed) {
             generate_tiles(m, w, h, tile, vary, scatter, drift, cover);
             veejay_memcpy(m->prev, stable_args, sizeof(int) * FRAGMENTTV_PARAMS);
         }
     }
 
-    const int overlap_risk = (vary > 0 || drift > 0);
+    const int overlap_risk = (vary > 0 || drift > 0 || m->drift_accum > 0);
 
     draw_tiles(m, Y, U, V, m->tmp[0], m->tmp[1], m->tmp[2], w, mode, overlap_risk);
 

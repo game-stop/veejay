@@ -244,6 +244,8 @@ void wave_apply(void *ptr, VJFrame *frame, int *args)
     if(!deform_x && !deform_y)
         return;
 
+#pragma omp single
+    {
     if(!data->env_init) {
         data->factor_env = (float)base_factor;
         data->speed_env = (float)base_speed;
@@ -262,6 +264,7 @@ void wave_apply(void *ptr, VJFrame *frame, int *args)
         data->phase -= 4096.0f;
 
     wave_build_maps(data, width, height, factor, deform_x, deform_y);
+    }
 
     uint8_t *restrict Y = frame->data[0];
     uint8_t *restrict U = frame->data[1];

@@ -47,6 +47,7 @@
 #include <veejaycore/atomic.h>
 #include <libsubsample/subsample.h>
 #include <libveejay/vj-lib.h>
+#include <libveejay/vj-geometry.h>
 #include <libveejay/vj-perform.h>
 #include <libveejay/audioscratcher.h>
 #include <libveejay/libveejay.h>
@@ -2296,10 +2297,36 @@ static void vj_event_parse_kf( veejay_t *v, char *msg, int len )
     }
 }
 
+/* bundles may fire bundles; this bounds the nesting so a bundle cannot recurse forever */
+#define VIMS_BUNDLE_MAX_DEPTH 8
+
+static void vj_event_parse_bundle_text(veejay_t *v, char *msg);
+
 void vj_event_parse_bundle(veejay_t *v, char *msg)
 {
+    static int depth = 0;
+
     if (!msg) return;
 
+    if (depth >= VIMS_BUNDLE_MAX_DEPTH) {
+        veejay_msg(VEEJAY_MSG_ERROR, "(VIMS) Bundles nested deeper than %d levels, not running %.8s",
+                   VIMS_BUNDLE_MAX_DEPTH, msg);
+        return;
+    }
+
+    /* a bundle may delete or replace itself while it runs: work on a copy */
+    char *copy = vj_strdup(msg);
+    if (!copy) return;
+
+    depth++;
+    vj_event_parse_bundle_text(v, copy);
+    depth--;
+
+    free(copy);
+}
+
+static void vj_event_parse_bundle_text(veejay_t *v, char *msg)
+{
     int num_msg = 0;
     int offset = 3;
     char atomic_msg[256];
@@ -7468,8 +7495,6 @@ void vj_event_sample_rec_start( void *ptr, const char format[], va_list ap)
         {
             vj_sequence_store_active_bank(v->seq);
             args[0] = vj_sequence_selected_duration(v);
-
-            veejay_sample_set_initial_positions( v );
         }
         veejay_msg(VEEJAY_MSG_DEBUG, "\tRecording %d frames (sequencer is %s)", args[0],
                 (v->seq->active ? "active" : "inactive"));
@@ -7481,8 +7506,19 @@ void vj_event_sample_rec_start( void *ptr, const char format[], va_list ap)
         return;
     }
 
+    /* A recording always begins at relative frame 0: the first slot of the
+     * sequence, or the first frame of the sample in its playing direction. */
+    if( v->seq->active )
+        veejay_sample_set_initial_positions( v );
+
     if( sample_init_encoder(record_sample_id, tmp, format_, v->effect_frame1, v->current_edit_list, args[0]) == 1)
     {
+        if( !v->seq->active && SAMPLE_PLAYING(v) )
+        {
+            long rel0 = veejay_sample_rewind(v, record_sample_id);
+            if(rel0 >= 0)
+                veejay_msg(VEEJAY_MSG_DEBUG, "Sample %d rewound to frame %ld for recording", record_sample_id, rel0);
+        }
 #ifdef HAVE_JACK
         vj_perform_record_audio_source_reset(v);
 #endif
@@ -7534,10 +7570,6 @@ void vj_event_sample_rec_start( void *ptr, const char format[], va_list ap)
     if( v->seq->active )
     {
         v->seq->rec_id = record_sample_id;
-    }
-    else
-    {
-        veejay_set_frame(v, sample_get_resume(record_sample_id));
     }
 }
 
@@ -8624,6 +8656,79 @@ void vj_event_chain_fade_kf_audio(void *ptr, const char format[], va_list ap)
         vj_tag_chain_fade_audio(args[0], args[1], args[2], args[3]);
         veejay_msg(VEEJAY_MSG_INFO, "Stream %d chain opacity audio response mode=%d source=%d amount=%d", args[0], args[1], args[2], args[3]);
     }
+}
+
+void vj_event_geometry_config(void *ptr, const char format[], va_list ap)
+{
+    int args[3] = { 0, 24, 3 };
+    (void) ptr;
+
+    P_A(args,sizeof(args),NULL,0,format,ap);
+
+    if(!vj_geometry_configure(args[0], args[1], args[2])) {
+        veejay_msg(VEEJAY_MSG_ERROR,
+                   "Geometry: source must be 0..3, threshold 1..255, minimum blob size 1..100");
+        return;
+    }
+
+    static const char *names[] = { "off", "motion blobs", "external points", "motion blobs and external points" };
+    veejay_msg(VEEJAY_MSG_INFO, "Geometry source %s, threshold %d, minimum blob size %d",
+               names[args[0]], args[1], args[2]);
+}
+
+void vj_event_geometry_points(void *ptr, const char format[], va_list ap)
+{
+    int args[1] = { 0 };
+    char str[1024];
+    (void) ptr;
+
+    str[0] = '\0';
+    P_A(args,sizeof(args),str,sizeof(str),format,ap);
+
+    const int n = vj_geometry_set_points(str);
+    veejay_msg(VEEJAY_MSG_DEBUG, "Geometry: %d external points", n);
+}
+
+void vj_event_fx_transport(void *ptr, const char format[], va_list ap)
+{
+    veejay_t *v = (veejay_t*)ptr;
+    int args[3];
+    vj_fx_transport_t *t = NULL;
+    long long range_start = 0, range_end = 0;
+    const char *what = NULL;
+
+    P_A(args,sizeof(args),NULL,0,format,ap);
+
+    if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)))
+        SAMPLE_DEFAULTS(args[0])
+
+    if(SAMPLE_PLAYING(v) && sample_exists(args[0])) {
+        t = sample_get_fx_transport(args[0]);
+        if(t && !sample_fx_transport_range(args[0], &range_start, &range_end))
+            t = NULL;
+        what = "Sample";
+    }
+    else if(STREAM_PLAYING(v) && vj_tag_exists(args[0])) {
+        t = vj_tag_get_fx_transport(args[0]);
+        if(t && !vj_tag_fx_transport_range(args[0], &range_start, &range_end))
+            t = NULL;
+        what = "Stream";
+    }
+
+    if(!t) {
+        p_invalid_mode();
+        return;
+    }
+
+    if(!vj_fx_transport_set(t, args[1], args[2], range_start, range_end)) {
+        veejay_msg(VEEJAY_MSG_ERROR, "%s %d FX transport: invalid value %d for property %d",
+                   what, args[0], args[2], args[1]);
+        return;
+    }
+
+    veejay_msg(VEEJAY_MSG_INFO, "%s %d FX transport %s: property %d = %d (cursor %d)",
+               what, args[0], vj_fx_transport_mode_name(t->mode), args[1], args[2],
+               vj_fx_transport_get(t, VJ_FX_TRANSPORT_PROP_CURSOR));
 }
 
 void vj_event_chain_fade_in(void *ptr, const char format[], va_list ap)
@@ -14627,20 +14732,19 @@ void vj_event_send_chain_list(void *ptr, const char format[], va_list ap)
             }
 
             int beat_enabled = entry ? entry->beat_flag : 0;
-            int volume = entry ? entry->volume : 0;
 
+            /* fixed-width record: entry, fx, video, on, beat, source, channel, kf, subrender */
             snprintf(curr,
                      VIMS_CHAIN_LIST_ENTRY_LENGTH + 1,
                      VIMS_CHAIN_LIST_ENTRY_FORMAT,
-                     i,
-                     effect_id,
-                     is_video,
+                     (i >= 0 && i <= 99) ? i : 0,
+                     (effect_id >= 0 && effect_id <= 999) ? effect_id : 0,
+                     (is_video > 0 ? 1 : 0),
                      (video_on > 0 ? 1 : 0),
-                     beat_enabled,
-                     volume,
-                     ch_src,
-                     ch_chan,
-                     kf_status,
+                     (beat_enabled > 0 ? 1 : 0),
+                     (ch_src >= 0 && ch_src <= 9) ? ch_src : 0,
+                     (ch_chan >= 0 && ch_chan <= 999) ? ch_chan : 0,
+                     (kf_status > 0 ? 1 : 0),
                      (subrender > 0 ? 1 : 0));
 
             curr += VIMS_CHAIN_LIST_ENTRY_LENGTH;
@@ -14856,7 +14960,7 @@ void vj_event_send_chain_entry(void *ptr, const char format[], va_list ap)
 
         if(v && v->settings && entry->kf_status && entry->kf) {
             int kf_value = value;
-            long long n_frame = atomic_load_long_long(&v->settings->current_frame_num);
+            long long n_frame = atomic_load_long_long(&v->settings->fx_frame_num);
 
             if(get_keyframe_value(entry->kf, n_frame, i, &kf_value))
                 value = kf_value;
@@ -15351,7 +15455,14 @@ void    vj_event_set_stream_arg( void *ptr, const char format[], va_list ap)
    
     P_A(args,sizeof(args),str,sizeof(str), format,ap);
 
-    while( (tmp = strtol( end, &end, base ))) {
+    /* every value, including 0, up to the size of args[] */
+    while( index < MAX_ARGUMENTS ) {
+        char *before = end;
+        tmp = strtol( before, &end, base );
+        if( end == before )
+            break;
+        if( tmp > INT_MAX ) tmp = INT_MAX;
+        if( tmp < INT_MIN ) tmp = INT_MIN;
         args[index] = (int) tmp;
         index ++;
     }

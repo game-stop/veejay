@@ -1299,9 +1299,11 @@ void chromadrift_apply(void *ptr, VJFrame *frame, int *args)
         flow_cell = 12;
     else if (flow_cell > 30)
         flow_cell = 30;
-    cell_changed = (e->grid_cell != flow_cell);
-#pragma omp single
-    e->grid_cell = flow_cell;
+#pragma omp single copyprivate(cell_changed)
+    {
+        cell_changed = (e->grid_cell != flow_cell);
+        e->grid_cell = flow_cell;
+    }
 
     old_y = e->paint_y;
     old_u = e->paint_u;
