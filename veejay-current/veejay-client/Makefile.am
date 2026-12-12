@@ -80,10 +80,6 @@ EXTRA_DIST = \
  share/icon_launch.png \
  share/icon_loop.png \
  share/icon_looponce.png \
- share/icon_macroclear.png \
- share/icon_macropause.png \
- share/icon_macroplay.png \
- share/icon_macrorec.png \
  share/icon_mask.png \
  share/icon_minus.png \
  share/icon_new.png \

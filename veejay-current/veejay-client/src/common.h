@@ -49,7 +49,6 @@
 #define SEQ_CUR     22
 #define CHAIN_FADE      23
 #define FRAME_DUP   24
-#define MACRO       25
 #define SUBRENDER   26
 #define FADE_METHOD 27
 #define FADE_ENTRY 28

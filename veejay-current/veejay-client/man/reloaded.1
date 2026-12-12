@@ -525,7 +525,7 @@ Learn owns cursor advancement so repeated slider, toggle, and button actions
 are placed according to the selected policy.
 .PP
 The safety filter rejects query and readback commands, the reserved VIMS range
-400 through 499, sequencer control, macro and bundle automation, source and
+400 through 499, sequencer control, bundle automation, source and
 play-mode changes, sample and stream lifecycle commands, Edit List and project
 structure edits, recording and calibration, FX-chain structure and keyframe
 editing, and global UI or engine configuration. Rejected commands are reported
@@ -850,6 +850,17 @@ FX parameter sliders for parameters whose range spans 1000 or more use a log
 scale: each slider step changes the value by the same ratio, so small values
 are as easy to set as large ones.  The value sent to the engine is the
 parameter value itself.
+.SS FX Opacity audio response
+With FX Opacity selected as the animated parameter, the Audio row below the
+shape controls sets how the audio beat detector changes the FX Opacity curve
+value of the playing sample or stream.  The mode is Off, Add (the signal moves
+opacity up or down around its midpoint), Duck (the signal lowers opacity),
+Multiply (the signal scales opacity) or Gate (opacity drops while the signal is
+low).  The source is the detector's Level, Envelope, Transient, Flux, Pulse or
+Gate signal, and Amount (0-255) sets the strength; Off or an amount of 0
+leaves the curve unchanged.  The response applies while the FX Opacity curve is
+enabled and the audio beat detector runs.  The backend does not report these
+settings, so the row shows the values last sent from Reloaded.
 .SS FX timeline transport
 Below the animation curve, the FX transport strip controls the FX timeline of
 the playing sample or stream: the mode (Locked, Free Run, Ping Pong, Random
@@ -1130,7 +1141,7 @@ window offsets, and video loopback settings.
 The Image Calibration dialog captures dark, light, and flat frames for live
 stream calibration. It can run calibration globally or per stream and provides
 reset, capture, and save controls. Calibration requires a selected live stream.
-.SH VIMS MESSENGER, HISTORY, BUNDLES, KEY BINDINGS, AND MACROS
+.SH VIMS MESSENGER, HISTORY, BUNDLES, AND KEY BINDINGS
 The VIMS messenger sends raw VIMS commands directly to the backend. The VIMS
 and Bundles dialog lists backend-advertised events and stored bundles.
 Activating an ordinary event sends it with its configured arguments;
@@ -1157,11 +1168,6 @@ it at the current Pattern cursor. Drag it to a visible Pattern cell for
 explicit placement, or onto a connected MultiTrack Edit lane to create a track
 event at that project frame. Right-click to copy the raw command or clear the
 local history.
-.PP
-Macro controls can record, play, stop or reset VIMS-driven UI actions, delay
-the start of recording, select and clear macro banks, clear all recorded
-events, and refresh macro state. Start and stop actions report their state
-through the status bar and console logs.
 .SH MIDI
 The MIDI menu enables MIDI learning, toggles MIDI support, clears the MIDI
 layout, saves the MIDI layout, and loads an existing MIDI layout. Many UI

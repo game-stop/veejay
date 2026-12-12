@@ -3772,6 +3772,60 @@ void	on_manualopacity_value_changed(GtkWidget *w, gpointer user_data)
 	vj_msg(VEEJAY_MSG_INFO, "FX Opacity set to %1.2f", val );
 }
 
+static int curve_chain_audio_combo_value(const char *name, int max_value)
+{
+	GtkWidget *w = glade_xml_get_widget_(info->main_window, name);
+	int value;
+
+	if(!w || !GTK_IS_COMBO_BOX(w))
+		return 0;
+
+	value = gtk_combo_box_get_active(GTK_COMBO_BOX(w));
+	if(value < 0)
+		value = 0;
+	if(value > max_value)
+		value = max_value;
+	return value;
+}
+
+void	on_curve_chain_audio_changed(GtkWidget *w, gpointer user_data)
+{
+	static const char *mode_names[] = { "off", "add", "duck", "multiply", "gate" };
+	static const char *source_names[] = { "level", "envelope", "transient", "flux", "pulse", "gate" };
+	char midi_msg[48];
+
+	(void) user_data;
+
+	if(info->status_lock)
+		return;
+
+	const int mode = curve_chain_audio_combo_value("curve_chain_audio_mode", 4);
+	const int source = curve_chain_audio_combo_value("curve_chain_audio_source", 5);
+	int amount = get_nums("curve_chain_audio_amount");
+
+	if(amount < 0)
+		amount = 0;
+	if(amount > 255)
+		amount = 255;
+
+	multi_vims( VIMS_CHAIN_FADE_KF_AUDIO, "%d %d %d %d", 0, mode, source, amount );
+
+	if(w && GTK_IS_SPIN_BUTTON(w)) {
+		g_snprintf(midi_msg, sizeof(midi_msg), "%03d:0 %d %d", VIMS_CHAIN_FADE_KF_AUDIO, mode, source);
+		vj_midi_learning_vims( info->midi, "curve_chain_audio_amount", midi_msg, 2 );
+	}
+	else {
+		g_snprintf(midi_msg, sizeof(midi_msg), "%03d:0 %d %d %d;", VIMS_CHAIN_FADE_KF_AUDIO, mode, source, amount);
+		vj_midi_learning_vims( info->midi, NULL, midi_msg, 0 );
+	}
+
+	if(mode == 0 || amount == 0)
+		vj_msg(VEEJAY_MSG_INFO, "FX Opacity audio response disabled");
+	else
+		vj_msg(VEEJAY_MSG_INFO, "FX Opacity audio response: %s by %s, amount %d",
+		       mode_names[mode], source_names[source], amount);
+}
+
 void	on_button_reset_fx_opacity_clicked(GtkWidget *w, gpointer user_data)
 {
 	(void) w;
@@ -4648,7 +4702,8 @@ void	on_button_sample_play_clicked(GtkWidget *widget, gpointer user_data)
 		vj_msg(VEEJAY_MSG_INFO, "Start playing %s %d (type %d) in slot %d",
 			(info->selection_slot->sample_type == MODE_SAMPLE ? "sample" : "stream"),
 			info->selection_slot->sample_id,
-			info->selection_slot->sample_type);
+			info->selection_slot->sample_type,
+			info->selection_slot->slot_number);
 	}
 }
 void	on_button_sample_del_clicked(GtkWidget *widget, gpointer user_data)
@@ -5283,7 +5338,12 @@ void	on_spin_streamduration_value_changed(GtkWidget *widget , gpointer user_data
 void	on_new_avformat_stream_clicked(GtkWidget *wid, gpointer data)
 {
 	char *url = get_text("inputstream_filename");
-	multi_vims(VIMS_STREAM_NEW_AVFORMAT, "%s", url);
+	if(!url || !url[0])
+		return;
+	if(is_button_toggled("inputstream_filey4m"))
+		multi_vims(VIMS_STREAM_NEW_Y4M, "%s", url);
+	else
+		multi_vims(VIMS_STREAM_NEW_AVFORMAT, "%s", url);
 }
 
 void	on_shm_3490_clicked(GtkWidget *w, gpointer data)
@@ -6511,7 +6571,8 @@ void on_inputstream_create_clicked(GtkWidget *widget, gpointer user_data)
             GtkWidget *mode_combo = glade_xml_get_widget_(info->main_window,
                                                           "inputstream_file_mode");
             gint mode = GTK_IS_COMBO_BOX(mode_combo) ?
-                        gtk_combo_box_get_active(GTK_COMBO_BOX(mode_combo)) : 0;
+                        gtk_combo_box_get_active(GTK_COMBO_BOX(mode_combo)) :
+                        (is_button_toggled("inputstream_filey4m") ? 1 : 0);
 
             if(!filename || !filename[0]) {
                 inputstream_set_status("Enter a media URL or filename.");
@@ -9245,7 +9306,7 @@ static gchar *get_clipboard_fx_parameter_buffer(
     }
 
     int n = sscanf(answer,
-        "%d %d %d %d %d %d %d %d %d %d %d %d %2048[0-9 ]",
+        "%d %d %d %d %d %d %d %d %d %d %d %d %2048[-0-9 ]",
         &fid,
         &is_video,
         &n_params,
@@ -9261,7 +9322,8 @@ static gchar *get_clipboard_fx_parameter_buffer(
         rest
     );
 
-    if (n != 13) {
+    /* 12 fields: effect without parameters, rest stays empty */
+    if (n != 12 && n != 13) {
         g_free(answer);
         return NULL;
     }
@@ -9332,7 +9394,7 @@ static void			do_clipboard(clipboard_t *c, int id, int entry_id)
 			);
 	msg_vims(msg);
 
-	if( last_clipboard->cha > 0 ) {
+	if( c->cha > 0 ) {
 		snprintf( msg, sizeof(msg), "%03d:%d %d %d %d;",
 			VIMS_CHAIN_ENTRY_SET_SOURCE_CHANNEL,
 			id,
@@ -9346,10 +9408,14 @@ static void			do_clipboard(clipboard_t *c, int id, int entry_id)
 
 void	on_button_fx_cut_clicked( GtkWidget *w, gpointer user_data)
 {
+	clipboard_t *c = get_new_clipboard();
+	if( c == NULL )
+		return;
+
 	if(last_clipboard)
 		del_clipboard( last_clipboard );
 
-	last_clipboard = get_new_clipboard();
+	last_clipboard = c;
 
 	on_button_fx_del_clicked( NULL,NULL );
 }
@@ -9375,10 +9441,14 @@ void	on_button_fx_paste_clicked( GtkWidget *w, gpointer user_data)
 
 void	on_button_fx_copy_clicked(GtkWidget *w, gpointer user_data)
 {
+	clipboard_t *c = get_new_clipboard();
+	if( c == NULL )
+		return;
+
 	if(last_clipboard)
 		del_clipboard(last_clipboard);
 
-	last_clipboard = get_new_clipboard();
+	last_clipboard = c;
 }
 void	on_copy1_activate( GtkWidget *w, gpointer user_data)
 {
@@ -9675,136 +9745,6 @@ void    on_subrender_entry_toggle_toggled(GtkWidget *w, gpointer data)
            "Mixing-source FX subrender %s for FX chain entry %d",
            enabled ? "enabled" : "disabled",
            entry);
-}
-
-void    on_transition_enabled_toggled(GtkWidget *w, gpointer data)
-{
-    if(info->status_lock || info->parameter_lock)
-		return;
-    int enabled = is_button_toggled( "transition_enabled" );
-    int loop = get_nums("transition_loop");
-
-    multi_vims( VIMS_SAMPLE_MIX_TRANSITION, "%d %d %d %d", 0, -1, enabled, loop );
-    if(enabled) {
-        vj_msg(VEEJAY_MSG_INFO, "Transitioning to mixing source at loop %d", loop);
-    }
-    else {
-        vj_msg(VEEJAY_MSG_INFO, "Disabled transition to mixing source");
-    }
-}
-
-void    on_transition_loop_value_changed(GtkWidget *w, gpointer data)
-{
-    if(info->status_lock || info->parameter_lock)
-		return;
-
-    int enabled = is_button_toggled( "transition_enabled" );
-    int loop = get_nums("transition_loop");
-
-    multi_vims( VIMS_SAMPLE_MIX_TRANSITION, "%d %d %d %d", 0, -1, enabled, loop );
-}
-
-void	on_macroplay_toggled( GtkWidget *w, gpointer data )
-{
-	if(info->status_lock)
-		return;
-	int macroplay_active = is_button_toggled("macroplay");
-	if(!macroplay_active)
-		macroplay_active = is_button_toggled("macroplay1");
-	if(macroplay_active)
-	{
-		multi_vims( VIMS_MACRO, "%d", 2 );
-		vj_midi_learning_vims_msg( info->midi,NULL,VIMS_MACRO,2 );
-		info->uc.reload_hint[HINT_MACRO] = 1;
-        vj_msg( VEEJAY_MSG_INFO, "Started macro playback");
-	}
-}
-
-void	on_macrorecord_toggled( GtkWidget *w, gpointer data  )
-{
-	if(info->status_lock)
-		return;
-
-    int delay = get_nums("spin_macrodelay");
-
-	int macrorecord_active = is_button_toggled("macrorecord");
-	if(!macrorecord_active)
-		macrorecord_active = is_button_toggled("macrorecord1");
-	if(macrorecord_active && delay == 0)
-	{
-		multi_vims( VIMS_MACRO, "%d", 1 );
-		vj_midi_learning_vims_msg( info->midi,NULL,VIMS_MACRO,1 );
-		info->uc.reload_hint[HINT_MACRO] = 1;
-        vj_msg(VEEJAY_MSG_INFO, "Started macro record");
-	}
-    else {
-        info->uc.reload_hint[HINT_MACRODELAY] = delay;
-        vj_msg(VEEJAY_MSG_INFO, "Delayed start of macro recording");
-    }
-}
-
-void	on_macrostop_toggled( GtkWidget *w, gpointer data )
-{
-	if(info->status_lock)
-		return;
-	int macrostop_active = is_button_toggled("macrostop");
-	if(!macrostop_active)
-		macrostop_active = is_button_toggled("macrostop1");
-	if(macrostop_active)
-	{
-		multi_vims( VIMS_MACRO, "%d", 0 );
-		vj_midi_learning_vims_msg( info->midi,NULL,VIMS_MACRO,0 );
-		info->uc.reload_hint[HINT_MACRO] = 1;
-        vj_msg(VEEJAY_MSG_INFO, "Stopped macro playback/record");
-	}
-}
-
-void	on_macroclear_clicked( GtkWidget *w, gpointer data )
-{
-	if(info->status_lock)
-		return;
-
-	multi_vims( VIMS_MACRO, "%d", 3 );
-	vj_midi_learning_vims_msg( info->midi,NULL, VIMS_MACRO, 3);
-    info->uc.reload_hint[HINT_MACRO] = 1;
-    vj_msg(VEEJAY_MSG_INFO, "Reset macro playback/record");
-}
-
-
-void	on_macro_button_clear_bank_clicked( GtkWidget *w, gpointer data)
-{
-	int num = get_nums("macro_bank_select");
-	multi_vims(VIMS_CLEAR_MACRO_BANK, "%d", num);
-        info->uc.reload_hint[HINT_MACRO] = 1;
-	vj_msg(VEEJAY_MSG_INFO, "Macro bank %d cleared", num);
-}
-
-void 	on_macro_save_button_clicked( GtkWidget *w, gpointer data)
-{
-}
-
-void	on_macro_delete_button_clicked( GtkWidget *w, gpointer data)
-{
-}
-
-void    on_macro_refresh_button_clicked( GtkWidget *w, gpointer data)
-{
-	info->uc.reload_hint[HINT_MACRO] = 1;
-}
-
-void    on_macro_delete_all_button_clicked( GtkWidget *w, gpointer data)
-{
-        multi_vims( VIMS_MACRO, "%d", 3 );
-        info->uc.reload_hint[HINT_MACRO] = 1;
-	vj_msg(VEEJAY_MSG_INFO, "Removed all events from all banks");
-}
-
-void    on_macro_bank_select_value_changed( GtkWidget *w, gpointer data)
-{
-	int bank = gtk_spin_button_get_value(GTK_SPIN_BUTTON(w));
-        multi_vims( VIMS_MACRO_SELECT, "%d",bank);
-        info->uc.reload_hint[HINT_MACRO] = 1;
-	vj_msg(VEEJAY_MSG_INFO, "Selected macro bank %d",bank);
 }
 
 void	on_midilearn_toggled( GtkWidget *w, gpointer data )

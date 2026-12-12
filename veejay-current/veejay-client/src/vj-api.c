@@ -233,9 +233,6 @@ enum {
   WIDGET_LABEL_TOTALTIME = 34,
   WIDGET_LABEL_SAMPLEPOS = 35,
   WIDGET_FEEDBACKBUTTON = 36,
-  WIDGET_MACRORECORD = 37,
-  WIDGET_MACROPLAY = 38,
-  WIDGET_MACROSTOP = 39,
   WIDGET_LABEL_LOOP_STAT_STOP = 42,
   WIDGET_SAMPLE_LOOPSTOP = 43,
   WIDGET_STREAM_LOOPSTOP = 44,
@@ -249,8 +246,6 @@ enum {
   WIDGET_VALUE_FRIENDLYNAME = 52,
   WIDGET_BUTTON_ENTRY_TOGGLE = 53,
   WIDGET_SUBRENDER_ENTRY_TOGGLE = 54,
-  WIDGET_TRANSITION_LOOP = 55,
-  WIDGET_TRANSITION_ENABLED = 56,
   WIDGET_COMBO_CURVE_FX_PARAM = 57,
   WIDGET_FX_M1 = 58,
   WIDGET_FX_M2 = 59,
@@ -411,10 +406,6 @@ enum {
   WIDGET_VEEJAY_BOX = 230,
   WIDGET_CURVE_CHAIN_TOGGLECHAIN = 231,
   WIDGET_FX_MNONE = 232,
-  WIDGET_SPIN_MACRODELAY = 233,
-  WIDGET_MACRORECORD1 = 234,
-  WIDGET_MACROPLAY1 = 235,
-  WIDGET_MACROSTOP1 = 236,
   WIDGET_SPIN_SAMPLEDURATION = 237,
   WIDGET_SAMPLE_TRANSITION_ACTIVE = 238,
   WIDGET_SAMPLE_TRANSITION_LENGTH = 239,
@@ -540,9 +531,6 @@ enum {
   WIDGET_SPIN_FRAMEDELAY = 354,
   WIDGET_ENTRY_HOSTNAME = 355,
   WIDGET_BUTTON_PORTNUM = 356,
-  WIDGET_MACRO_FRAME_POSITION = 357,
-  WIDGET_MACRO_DUP_POSITION = 358,
-  WIDGET_MACRO_LOOP_POSITION = 359,
   WIDGET_PRIOUT_WIDTH = 360,
   WIDGET_PRIOUT_HEIGHT = 361,
   WIDGET_SPIN_STREAMDURATION = 362,
@@ -898,9 +886,6 @@ static struct
     { "label_totaltime",        WIDGET_LABEL_TOTALTIME },
     { "sample_length_label",    WIDGET_SAMPLE_LENGTH_LABEL },
     { "feedbackbutton",         WIDGET_FEEDBACKBUTTON },
-    { "macrorecord",            WIDGET_MACRORECORD },
-    { "macroplay",              WIDGET_MACROPLAY },
-    { "macrostop",              WIDGET_MACROSTOP },
     { "label_loop_stat_stop",   WIDGET_LABEL_LOOP_STAT_STOP },
     { "sample_loopstop",        WIDGET_SAMPLE_LOOPSTOP },
     { "stream_loopstop",        WIDGET_STREAM_LOOPSTOP },
@@ -1082,8 +1067,6 @@ static struct
     { "label_effectanim_name",  WIDGET_LABEL_EFFECTANIM_NAME },
     { "value_friendlyname",     WIDGET_VALUE_FRIENDLYNAME },
     { "button_entry_toggle",    WIDGET_BUTTON_ENTRY_TOGGLE },
-    { "transition_loop",        WIDGET_TRANSITION_LOOP },
-    { "transition_enabled",     WIDGET_TRANSITION_ENABLED },
     { "combo_curve_fx_param",   WIDGET_COMBO_CURVE_FX_PARAM },
     { "fx_m1",                  WIDGET_FX_M1 },
     { "fx_m2",                  WIDGET_FX_M2 },
@@ -1746,9 +1729,7 @@ enum
     HINT_SEQ_ACT = 14,
     HINT_SEQ_CUR = 15,
     HINT_GENERATOR =16,
-	HINT_MACRO=17,
     HINT_KEYS = 18,
-    HINT_MACRODELAY = 19,
     NUM_HINTS = 20,
 };
 
@@ -4551,11 +4532,14 @@ gchar *_utf8str(const char *c_str)
 
     if(error)
     {
-        g_free(error);
+        g_error_free(error);
         if( result )
             g_free(result);
         result = NULL;
     }
+
+    if(!result)
+        result = g_utf8_make_valid( c_str, -1 );
 
     return result;
 }
@@ -4585,6 +4569,13 @@ static void scan_devices( const char *name)
     if(len <= 0|| !text )
     {
         veejay_msg(VEEJAY_MSG_WARNING, "No capture devices found on veejay server");
+        if(text)
+            free(text);
+        return;
+    }
+    if(!GTK_IS_TREE_VIEW(tree))
+    {
+        free(text);
         return;
     }
     GtkTreeModel *model = gtk_tree_view_get_model
@@ -4594,8 +4585,8 @@ static void scan_devices( const char *name)
 
     gint offset =0;
     gint i = 0;
-    gchar *ptr = text + offset;
-    while( offset < len )
+    gchar *ptr = text;
+    while( offset + 3 <= len )
     {
         char tmp[4];
 
@@ -4606,26 +4597,33 @@ static void scan_devices( const char *name)
         gint name_len=0;
         gint loc_len=0;
 
-        strncpy(tmp,ptr+offset,3);
+        memcpy(tmp,ptr+offset,3);
         tmp[3] = '\0';
         offset += 3;
         name_len = atoi( tmp );
-        if(name_len <=  0 )
+        if(name_len <=  0 || name_len > len - offset )
         {
-            veejay_msg(VEEJAY_MSG_ERROR, "Reading name of capture device: '%s'",ptr+offset );
-            return;
+            veejay_msg(VEEJAY_MSG_ERROR, "Reading name of capture device" );
+            break;
         }
         name = strndup( ptr + offset, name_len );
         offset += name_len;
-        strncpy( tmp, ptr + offset, 3 );
+        if( offset + 3 > len )
+        {
+            veejay_msg(VEEJAY_MSG_ERROR, "Reading location of capture device");
+            free(name);
+            break;
+        }
+        memcpy( tmp, ptr + offset, 3 );
         tmp[3] = '\0';
         offset += 3;
 
         loc_len = atoi( tmp );
-        if( loc_len <= 0 )
+        if( loc_len <= 0 || loc_len > len - offset )
         {
             veejay_msg(VEEJAY_MSG_ERROR, "Reading location of capture device");
-            return;
+            free(name);
+            break;
         }
         loca = strndup( ptr + offset, loc_len );
         offset += loc_len;
@@ -6767,7 +6765,11 @@ void vj_msg(int type, const char format[], ...)
     snprintf(buf, sizeof(buf), "%s %s\n",prefix,tmp );
     gsize nr,nw;
     gchar *text = g_locale_to_utf8( buf, -1, &nr, &nw, NULL);
-    text[strlen(text)-1] = '\0';
+    if(!text)
+        text = g_utf8_make_valid( buf, -1 );
+    gsize text_len = strlen(text);
+    if(text_len > 0 && text[text_len-1] == '\n')
+        text[text_len-1] = '\0';
 
     GtkWidget *status = widget_cache[WIDGET_STATUSBAR];
     if(status) {
@@ -7378,9 +7380,6 @@ static const int sequence_vims_sequencer_ids[] = {
 };
 
 static const int sequence_vims_automation_ids[] = {
-    VIMS_MACRO,
-    VIMS_CLEAR_MACRO_BANK,
-    VIMS_MACRO_SELECT,
     VIMS_BUNDLE,
     VIMS_BUNDLE_ADD,
     VIMS_BUNDLE_DEL,
@@ -7496,7 +7495,7 @@ static const char *sequence_vims_command_reject_reason(int id)
     if(sequence_vims_id_in_list(id, sequence_vims_sequencer_ids, G_N_ELEMENTS(sequence_vims_sequencer_ids)))
         return "sequencer control command";
     if(sequence_vims_id_in_list(id, sequence_vims_automation_ids, G_N_ELEMENTS(sequence_vims_automation_ids)))
-        return "macro or bundle automation command";
+        return "bundle automation command";
     if(sequence_vims_id_in_list(id, sequence_vims_source_switch_ids, G_N_ELEMENTS(sequence_vims_source_switch_ids)))
         return "source or playback-mode switch";
     if(sequence_vims_id_in_list(id, sequence_vims_lifecycle_ids, G_N_ELEMENTS(sequence_vims_lifecycle_ids)))
@@ -10345,6 +10344,26 @@ static void fx_chain_panel_toggle_mount(void)
     gtk_widget_show(image);
     gtk_widget_show(toggle);
     fx_chain_panel_toggle_update_icon(toggle);
+}
+
+static void curve_chain_audio_sync_sensitivity(int play_mode)
+{
+    GtkWidget *box;
+    gboolean on;
+
+    if(!info || !info->main_window)
+        return;
+
+    box = glade_xml_get_widget_(info->main_window, "fxanim_chain_audio_controls");
+    if(!box)
+        return;
+
+    play_mode = ui_playmode_effective(play_mode);
+    on = (play_mode == MODE_SAMPLE || play_mode == MODE_STREAM) &&
+         info->uc.selected_parameter_id == VJ_KF_PARAM_CHAIN_OPACITY;
+
+    if(gtk_widget_get_sensitive(box) != on)
+        gtk_widget_set_sensitive(box, on);
 }
 
 static void fx_chain_controls_sync_from_status(int play_mode, int active)
@@ -13555,8 +13574,20 @@ int get_and_draw_frame(int type, char *wid_name)
         return 0;
     }
 
+    if( w <= 0 || h <= 0 || tlen != len || (long long) len < (long long) w * h ) {
+        free(buf);
+        veejay_msg(VEEJAY_MSG_ERROR,"Invalid calibration image header (%d/%d bytes for %dx%d)", tlen, len, w, h );
+        return 0;
+    }
+
     uint8_t *out = (uint8_t*) vj_malloc(sizeof(uint8_t) * (w*h*3));
     uint8_t *srcbuf = (uint8_t*) vj_malloc(sizeof(uint8_t) * len );
+    if( out == NULL || srcbuf == NULL ) {
+        free(out);
+        free(srcbuf);
+        free(buf);
+        return 0;
+    }
 
     int res = vj_client_read(info->client, V_CMD, srcbuf, tlen );
     if( res <= 0 ) {
@@ -14637,8 +14668,6 @@ static const vims_reply_contract_t vims_reply_contracts[] =
     { VIMS_CHAIN_GET_PARAMETERS,    VIMS_REPLY_FRAMED,       3,  "Chain parameter values" },
     { VIMS_GET_GENERATORS,          VIMS_REPLY_FRAMED,       5,  "Generator list" },
     { VIMS_GET_FEEDBACK,            VIMS_REPLY_FRAMED,       3,  "Feedback state" },
-    { VIMS_GET_MACRO,               VIMS_REPLY_FRAMED,       8,  "Macro event" },
-    { VIMS_GET_ALL_MACRO,           VIMS_REPLY_FRAMED,       8,  "Macro contents" },
     { VIMS_GET_FRAME,               VIMS_REPLY_UNSUPPORTED,  0,  "dedicated TCP frame transport" },
     { VIMS_GET_SAMPLELIST_BLOB,     VIMS_REPLY_FRAMED,       6,  "Binary sample-list blob" },
     { VIMS_TRACK_LIST,              VIMS_REPLY_FRAMED,       5,  "Track list" },
@@ -17564,15 +17593,14 @@ int veejay_update_multitrack( void *ptr )
     info->status_lock = 1;
     info->uc.playmode = ui_playmode_effective(info->status_tokens[PLAY_MODE]);
     update_gui();
-    info->prev_mode = info->status_tokens[ PLAY_MODE ];
-
     int pm = info->status_tokens[PLAY_MODE];
-#ifdef STRICT_CHECKING
-    assert( pm >= 0 && pm < 4 );
-#endif
-    int *history = info->history_tokens[pm];
-
-    veejay_memcpy( history, info->status_tokens, sizeof(int) * VJ_STATUS_ARRAY_SIZE );
+    int *history = NULL;
+    if( pm >= 0 && pm < HISTORY_PLAYMODES )
+    {
+        info->prev_mode = pm;
+        history = info->history_tokens[pm];
+        veejay_memcpy( history, info->status_tokens, sizeof(int) * VJ_STATUS_ARRAY_SIZE );
+    }
 
     for( i = 0; i < s->tracks ; i ++ )
     {
@@ -17597,7 +17625,8 @@ int veejay_update_multitrack( void *ptr )
                     gtk_widget_queue_draw(maintrack);
                 }
 
-                if( history[PLAY_MODE] == info->status_tokens[PLAY_MODE] &&
+                if( history &&
+                    history[PLAY_MODE] == info->status_tokens[PLAY_MODE] &&
                     history[CURRENT_ID] == info->status_tokens[CURRENT_ID] ) {
                     vj_img_cb( s->img_list[i] );
                 }
@@ -20376,22 +20405,6 @@ static void update_globalinfo(int *history, int pm, int last_pm)
         vj_msg(VEEJAY_MSG_INFO,"Feedback on main source is %s", (info->status_tokens[FEEDBACK] ? "enabled" : "disabled" ) );
     }
 
-    if( info->status_tokens[MACRO] != history[MACRO] )
-    {
-        switch(info->status_tokens[MACRO])
-        {
-            case 1:
-                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget_cache[WIDGET_MACRORECORD]), TRUE);
-                break;
-            case 2:
-                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget_cache[WIDGET_MACROPLAY]), TRUE);
-                break;
-            default:
-                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget_cache[WIDGET_MACROSTOP]), TRUE);
-                break;
-        }
-    }
-
     if (info->status_tokens[GLOBAL_CHAIN] != history[GLOBAL_CHAIN])
     {
         int state = info->status_tokens[GLOBAL_CHAIN];
@@ -21031,13 +21044,6 @@ static void disable_fx_entry(void) {
         gtk_toggle_button_set_active( GTK_TOGGLE_BUTTON( widget_cache[WIDGET_SUBRENDER_ENTRY_TOGGLE] ), FALSE);
     }
 
-    if( (int) gtk_spin_button_get_value( GTK_SPIN_BUTTON( widget_cache[WIDGET_TRANSITION_LOOP] ) ) != 0 ) {
-        gtk_spin_button_set_value( GTK_SPIN_BUTTON( widget_cache[WIDGET_TRANSITION_LOOP] ), (gdouble) 0);
-    }
-
-    if( gtk_toggle_button_get_active( GTK_TOGGLE_BUTTON( widget_cache[WIDGET_TRANSITION_ENABLED] ) ) ) {
-        gtk_toggle_button_set_active( GTK_TOGGLE_BUTTON( widget_cache[WIDGET_TRANSITION_ENABLED] ), FALSE );
-    }
 
     for( i = WIDGET_FX_M1; i <= WIDGET_FX_M4; i ++ ) {
         if( gtk_widget_is_sensitive(widget_cache[i]) ) {
@@ -21154,14 +21160,6 @@ static void enable_fx_entry(void) {
     if( (int) gtk_spin_button_get_value( GTK_SPIN_BUTTON(widget_cache[WIDGET_BUTTON_FX_ENTRY])) != info->uc.selected_chain_entry ) {
         gtk_spin_button_set_value( GTK_SPIN_BUTTON(widget_cache[WIDGET_BUTTON_FX_ENTRY]), info->uc.selected_chain_entry );
     }
-    if( (int) gtk_spin_button_get_value( GTK_SPIN_BUTTON(widget_cache[WIDGET_TRANSITION_LOOP])) != entry_tokens[ENTRY_TRANSITION_LOOP] ) {
-        gtk_spin_button_set_value( GTK_SPIN_BUTTON(widget_cache[WIDGET_TRANSITION_LOOP]), entry_tokens[ENTRY_TRANSITION_LOOP] );
-    }
-
-    if( gtk_toggle_button_get_active( GTK_TOGGLE_BUTTON(widget_cache[WIDGET_TRANSITION_ENABLED]) ) != entry_tokens[ENTRY_TRANSITION_ENABLED]) {
-        gtk_toggle_button_set_active( GTK_TOGGLE_BUTTON(widget_cache[WIDGET_TRANSITION_ENABLED]), entry_tokens[ENTRY_TRANSITION_ENABLED]);
-    }
-
     for( i = WIDGET_FX_M1; i <= WIDGET_FX_M4; i ++ ) {
         if( !gtk_widget_is_sensitive(widget_cache[i]) ) {
             gtk_widget_set_sensitive_(widget_cache[i], TRUE);
@@ -21170,10 +21168,6 @@ static void enable_fx_entry(void) {
 
     if( _effect_get_mix( entry_tokens[ENTRY_FXID] ) )
     {
-        if(!gtk_widget_is_sensitive(widget_cache[WIDGET_TRANSITION_ENABLED]))
-            gtk_widget_set_sensitive_(widget_cache[WIDGET_TRANSITION_ENABLED], TRUE);
-        if(!gtk_widget_is_sensitive(widget_cache[WIDGET_TRANSITION_LOOP]))
-            gtk_widget_set_sensitive_(widget_cache[WIDGET_TRANSITION_LOOP], TRUE);
         if(!gtk_widget_is_sensitive(widget_cache[WIDGET_SUBRENDER_ENTRY_TOGGLE]))
             gtk_widget_set_sensitive_(widget_cache[WIDGET_SUBRENDER_ENTRY_TOGGLE], TRUE );
     }
@@ -21183,10 +21177,6 @@ static void enable_fx_entry(void) {
             gtk_widget_set_sensitive_(widget_cache[WIDGET_FX_M4], FALSE );
         if( gtk_widget_is_sensitive(widget_cache[WIDGET_FX_M3]))
             gtk_widget_set_sensitive_(widget_cache[WIDGET_FX_M3], FALSE );
-        if( gtk_widget_is_sensitive(widget_cache[WIDGET_TRANSITION_LOOP]))
-            gtk_widget_set_sensitive_(widget_cache[WIDGET_TRANSITION_LOOP], FALSE );
-        if( gtk_widget_is_sensitive(widget_cache[WIDGET_TRANSITION_ENABLED]))
-            gtk_widget_set_sensitive_(widget_cache[WIDGET_TRANSITION_ENABLED], FALSE );
         if( gtk_widget_is_sensitive(widget_cache[WIDGET_SUBRENDER_ENTRY_TOGGLE]))
             gtk_widget_set_sensitive_(widget_cache[WIDGET_SUBRENDER_ENTRY_TOGGLE], FALSE );
     }
@@ -21332,7 +21322,7 @@ static void process_reload_hints(int *history, int pm)
     {
         if(info->status_tokens[STREAM_RECORDING])
         {
-            if(!info->uc.recording[pm]) init_recorder( info->status_tokens[STREAM_DURATION], pm );
+            if((pm == MODE_SAMPLE || pm == MODE_STREAM) && !info->uc.recording[pm]) init_recorder( info->status_tokens[STREAM_DURATION], pm );
         }
     }
 
@@ -21340,6 +21330,7 @@ static void process_reload_hints(int *history, int pm)
         reload_bundles();
 
     fx_chain_controls_sync_from_status(pm, info->status_tokens[SAMPLE_FX]);
+    curve_chain_audio_sync_sensitivity(pm);
 
     if( info->uc.reload_hint[HINT_CHAIN] == 1)
     {
@@ -21491,7 +21482,7 @@ void update_gui(void)
 
     int *history = NULL;
 
-    if(raw_last_pm < 0)
+    if(raw_last_pm < 0 || raw_last_pm >= HISTORY_PLAYMODES)
         history = info->history_tokens[MODE_SAMPLE];
     else
         history = info->history_tokens[raw_last_pm];

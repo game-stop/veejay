@@ -173,6 +173,13 @@
     <property name="step-increment">1</property>
     <property name="page-increment">4</property>
   </object>
+  <object class="GtkAdjustment" id="curve_chain_audio_amount_adj">
+    <property name="lower">0</property>
+    <property name="upper">255</property>
+    <property name="value">128</property>
+    <property name="step-increment">1</property>
+    <property name="page-increment">16</property>
+  </object>
   <object class="GtkAdjustment" id="dummy_duration">
     <property name="upper">1000000</property>
     <property name="step-increment">1</property>
@@ -2852,18 +2859,8 @@
       <class name="reloaded"/>
     </style>
   </object>
-  <object class="GtkAdjustment" id="loop">
-    <property name="upper">10000</property>
-    <property name="step-increment">1</property>
-    <property name="page-increment">10</property>
-  </object>
   <object class="GtkAdjustment" id="loop_stop">
     <property name="upper">1000000</property>
-    <property name="step-increment">1</property>
-    <property name="page-increment">10</property>
-  </object>
-  <object class="GtkAdjustment" id="macro_bank">
-    <property name="upper">12</property>
     <property name="step-increment">1</property>
     <property name="page-increment">10</property>
   </object>
@@ -3092,11 +3089,11 @@
                         <child>
                           <object class="GtkRadioButton" id="inputstream_fileffmpeg">
                             <property name="label" translatable="yes">Use FFmpeg's AVFormat</property>
+                            <property name="visible">True</property>
                             <property name="can-focus">True</property>
                             <property name="receives-default">True</property>
                             <property name="use-underline">True</property>
                             <property name="draw-indicator">True</property>
-                            <property name="group">inputstream_filey4m</property>
                           </object>
                           <packing>
                             <property name="left-attach">0</property>
@@ -3148,10 +3145,12 @@
                         <child>
                           <object class="GtkRadioButton" id="inputstream_filey4m">
                             <property name="label" translatable="yes">Use YUV4MPEG</property>
+                            <property name="visible">True</property>
                             <property name="can-focus">True</property>
                             <property name="receives-default">False</property>
                             <property name="use-underline">True</property>
                             <property name="draw-indicator">True</property>
+                            <property name="group">inputstream_fileffmpeg</property>
                           </object>
                           <packing>
                             <property name="left-attach">4</property>
@@ -4731,11 +4730,6 @@
     <property name="step-increment">1</property>
     <property name="page-increment">10</property>
   </object>
-  <object class="GtkAdjustment" id="vims_macro_delay">
-    <property name="upper">1000000</property>
-    <property name="step-increment">1</property>
-    <property name="page-increment">100</property>
-  </object>
   <object class="GtkWindow" id="gveejay_window">
     <property name="can-focus">False</property>
     <property name="title" translatable="yes">Reloaded</property>
@@ -5302,60 +5296,6 @@
                                       <placeholder/>
                                     </child>
                                     <child>
-                                      <object class="GtkCheckButton" id="transition_enabled">
-                                        <property name="visible">True</property>
-                                        <property name="can-focus">True</property>
-                                        <property name="valign">center</property>
-                                        <property name="receives-default">False</property>
-                                        <property name="tooltip-text" translatable="yes">Switch to mixing sample at end of transition</property>
-                                        <property name="draw-indicator">True</property>
-                                        <signal name="toggled" handler="on_transition_enabled_toggled" swapped="no"/>
-                                        <child>
-                                          <object class="GtkImage" id="image3514">
-                                            <property name="visible">True</property>
-                                            <property name="can-focus">False</property>
-                                            <property name="xalign">0</property>
-                                            <property name="yalign">0</property>
-                                            <property name="xpad">0</property>
-                                            <property name="ypad">0</property>
-                                            <property name="pixbuf">icon_follow.png</property>
-                                          </object>
-                                        </child>
-                                        <style>
-                                          <class name="smallaspossible"/>
-                                        </style>
-                                      </object>
-                                      <packing>
-                                        <property name="expand">False</property>
-                                        <property name="fill">False</property>
-                                        <property name="position">4</property>
-                                      </packing>
-                                    </child>
-                                    <child>
-                                      <object class="GtkSpinButton" id="transition_loop">
-                                        <property name="height-request">22</property>
-                                        <property name="visible">True</property>
-                                        <property name="can-focus">True</property>
-                                        <property name="valign">center</property>
-                                        <property name="tooltip-text" translatable="yes">Set the number of loops before switching to mixing sample</property>
-                                        <property name="width-chars">6</property>
-                                        <property name="max-width-chars">6</property>
-                                        <property name="text" translatable="yes">0</property>
-                                        <property name="caps-lock-warning">False</property>
-                                        <property name="adjustment">loop</property>
-                                        <property name="climb-rate">1</property>
-                                        <signal name="value-changed" handler="on_transition_loop_value_changed" swapped="no"/>
-                                        <style>
-                                          <class name="smallaspossible"/>
-                                        </style>
-                                      </object>
-                                      <packing>
-                                        <property name="expand">False</property>
-                                        <property name="fill">False</property>
-                                        <property name="position">5</property>
-                                      </packing>
-                                    </child>
-                                    <child>
                                       <object class="GtkCheckButton" id="subrender_entry_toggle">
                                         <property name="visible">True</property>
                                         <property name="can-focus">True</property>
@@ -5383,7 +5323,7 @@
                                         <property name="expand">False</property>
                                         <property name="fill">False</property>
                                         <property name="padding">6</property>
-                                        <property name="position">6</property>
+                                        <property name="position">4</property>
                                       </packing>
                                     </child>
                                     <child>
@@ -5414,7 +5354,7 @@
                                         <property name="expand">False</property>
                                         <property name="fill">False</property>
                                         <property name="padding">6</property>
-                                        <property name="position">7</property>
+                                        <property name="position">5</property>
                                       </packing>
                                     </child>
                                   </object>
@@ -10335,6 +10275,95 @@
                         <property name="expand">False</property>
                         <property name="fill">True</property>
                         <property name="position">4</property>
+                      </packing>
+                    </child>
+                    <child>
+                      <object class="GtkBox" id="fxanim_chain_audio_controls">
+                        <property name="visible">True</property>
+                        <property name="can-focus">False</property>
+                        <property name="sensitive">False</property>
+                        <property name="halign">end</property>
+                        <property name="spacing">4</property>
+                        <property name="margin-bottom">2</property>
+                        <property name="tooltip-text" translatable="yes">Audio response of the FX Opacity curve. Select FX Opacity as the animated parameter; the response applies while the FX Opacity curve is enabled and the audio beat detector runs.</property>
+                        <child>
+                          <object class="GtkLabel" id="curve_label_chain_audio">
+                            <property name="visible">True</property>
+                            <property name="can-focus">False</property>
+                            <property name="label" translatable="yes">Audio</property>
+                          </object>
+                          <packing>
+                            <property name="expand">False</property>
+                            <property name="fill">False</property>
+                            <property name="position">0</property>
+                          </packing>
+                        </child>
+                        <child>
+                          <object class="GtkComboBoxText" id="curve_chain_audio_mode">
+                            <property name="visible">True</property>
+                            <property name="can-focus">False</property>
+                            <property name="tooltip-text" translatable="yes">How the audio signal changes the FX Opacity curve value: Off, Add (signal around the midpoint), Duck (signal lowers opacity), Multiply (signal scales opacity) or Gate (opacity drops while the signal is low)</property>
+                            <property name="active">0</property>
+                            <items>
+                              <item translatable="yes">Off</item>
+                              <item translatable="yes">Add</item>
+                              <item translatable="yes">Duck</item>
+                              <item translatable="yes">Multiply</item>
+                              <item translatable="yes">Gate</item>
+                            </items>
+                            <signal name="changed" handler="on_curve_chain_audio_changed" swapped="no"/>
+                          </object>
+                          <packing>
+                            <property name="expand">False</property>
+                            <property name="fill">False</property>
+                            <property name="position">1</property>
+                          </packing>
+                        </child>
+                        <child>
+                          <object class="GtkComboBoxText" id="curve_chain_audio_source">
+                            <property name="visible">True</property>
+                            <property name="can-focus">False</property>
+                            <property name="tooltip-text" translatable="yes">Audio beat detector signal that drives the FX Opacity response</property>
+                            <property name="active">0</property>
+                            <items>
+                              <item translatable="yes">Level</item>
+                              <item translatable="yes">Envelope</item>
+                              <item translatable="yes">Transient</item>
+                              <item translatable="yes">Flux</item>
+                              <item translatable="yes">Pulse</item>
+                              <item translatable="yes">Gate</item>
+                            </items>
+                            <signal name="changed" handler="on_curve_chain_audio_changed" swapped="no"/>
+                          </object>
+                          <packing>
+                            <property name="expand">False</property>
+                            <property name="fill">False</property>
+                            <property name="position">2</property>
+                          </packing>
+                        </child>
+                        <child>
+                          <object class="GtkSpinButton" id="curve_chain_audio_amount">
+                            <property name="width-request">54</property>
+                            <property name="visible">True</property>
+                            <property name="can-focus">True</property>
+                            <property name="tooltip-text" translatable="yes">Strength of the audio response (0-255)</property>
+                            <property name="adjustment">curve_chain_audio_amount_adj</property>
+                            <property name="snap-to-ticks">True</property>
+                            <property name="numeric">True</property>
+                            <property name="value">128</property>
+                            <signal name="value-changed" handler="on_curve_chain_audio_changed" swapped="no"/>
+                          </object>
+                          <packing>
+                            <property name="expand">False</property>
+                            <property name="fill">False</property>
+                            <property name="position">3</property>
+                          </packing>
+                        </child>
+                      </object>
+                      <packing>
+                        <property name="expand">False</property>
+                        <property name="fill">True</property>
+                        <property name="position">5</property>
                       </packing>
                     </child>
                   </object>
@@ -22965,169 +22994,6 @@
                                     <property name="expand">False</property>
                                     <property name="fill">False</property>
                                     <property name="position">0</property>
-                                  </packing>
-                                </child>
-                                <child>
-                                  <object class="GtkFrame" id="frame299">
-                                    <property name="visible">False</property>
-                                    <property name="no-show-all">True</property>
-                                    <property name="can-focus">False</property>
-                                    <property name="label-xalign">0</property>
-                                    <child>
-                                      <object class="GtkAlignment" id="alignment505">
-                                        <property name="visible">True</property>
-                                        <property name="can-focus">False</property>
-                                        <property name="left-padding">0</property>
-                                        <child>
-                                          <object class="GtkBox" id="hbox840">
-                                            <property name="visible">False</property>
-                                            <property name="can-focus">False</property>
-                                            <property name="spacing">2</property>
-                                            <property name="valign">center</property>
-                                            <property name="vexpand">False</property>
-                                            <property name="halign">start</property>
-                                            <property name="hexpand">False</property>
-                                            <child>
-                                              <object class="GtkRadioButton" id="macrostop">
-                                                <property name="visible">False</property>
-                                                <property name="no-show-all">True</property>
-                                                <property name="can-focus">True</property>
-                                                <property name="receives-default">False</property>
-                                                <property name="tooltip-text" translatable="yes">Stop macro record or playback</property>
-                                                <property name="active">True</property>
-                                                <property name="draw-indicator">True</property>
-                                                <property name="valign">center</property>
-                                                <property name="vexpand">False</property>
-                                                <signal name="toggled" handler="on_macrostop_toggled" swapped="no"/>
-                                                <child>
-                                                  <object class="GtkImage" id="image2623">
-                                                    <property name="visible">True</property>
-                                                    <property name="can-focus">False</property>
-                                                    <property name="pixbuf">icon_macropause.png</property>
-                                                  </object>
-                                                </child>
-                                              </object>
-                                              <packing>
-                                                <property name="expand">False</property>
-                                                <property name="fill">False</property>
-                                                <property name="position">0</property>
-                                              </packing>
-                                            </child>
-                                            <child>
-                                              <object class="GtkRadioButton" id="macrorecord">
-                                                <property name="visible">False</property>
-                                                <property name="no-show-all">True</property>
-                                                <property name="can-focus">True</property>
-                                                <property name="receives-default">False</property>
-                                                <property name="tooltip-text" translatable="yes">Start recording events to macro bank</property>
-                                                <property name="draw-indicator">True</property>
-                                                <property name="group">macrostop</property>
-                                                <property name="valign">center</property>
-                                                <property name="vexpand">False</property>
-                                                <signal name="toggled" handler="on_macrorecord_toggled" swapped="no"/>
-                                                <child>
-                                                  <object class="GtkImage" id="image3022">
-                                                    <property name="visible">True</property>
-                                                    <property name="can-focus">False</property>
-                                                    <property name="pixbuf">icon_macrorec.png</property>
-                                                  </object>
-                                                </child>
-                                              </object>
-                                              <packing>
-                                                <property name="expand">False</property>
-                                                <property name="fill">False</property>
-                                                <property name="position">1</property>
-                                              </packing>
-                                            </child>
-                                            <child>
-                                              <object class="GtkRadioButton" id="macroplay">
-                                                <property name="visible">False</property>
-                                                <property name="no-show-all">True</property>
-                                                <property name="can-focus">True</property>
-                                                <property name="receives-default">False</property>
-                                                <property name="tooltip-text" translatable="yes">Start playback of VIMS events in this macro bank</property>
-                                                <property name="draw-indicator">True</property>
-                                                <property name="group">macrostop</property>
-                                                <property name="valign">center</property>
-                                                <property name="vexpand">False</property>
-                                                <signal name="toggled" handler="on_macroplay_toggled" swapped="no"/>
-                                                <child>
-                                                  <object class="GtkImage" id="image2622">
-                                                    <property name="visible">True</property>
-                                                    <property name="can-focus">False</property>
-                                                    <property name="pixbuf">icon_macroplay.png</property>
-                                                  </object>
-                                                </child>
-                                              </object>
-                                              <packing>
-                                                <property name="expand">False</property>
-                                                <property name="fill">False</property>
-                                                <property name="position">2</property>
-                                              </packing>
-                                            </child>
-                                            <child>
-                                              <object class="GtkButton" id="macroclear">
-                                                <property name="visible">False</property>
-                                                <property name="no-show-all">True</property>
-                                                <property name="can-focus">True</property>
-                                                <property name="receives-default">False</property>
-                                                <property name="tooltip-text" translatable="yes">Clear this macro bank</property>
-                                                <signal name="clicked" handler="on_macroclear_clicked" swapped="no"/>
-                                                <child>
-                                                  <object class="GtkAlignment" id="alignment486">
-                                                    <property name="visible">True</property>
-                                                    <property name="can-focus">False</property>
-                                                    <property name="xscale">0</property>
-                                                    <property name="yscale">0</property>
-                                                    <child>
-                                                      <object class="GtkBox" id="hbox839">
-                                                        <property name="visible">True</property>
-                                                        <property name="can-focus">False</property>
-                                                        <property name="spacing">2</property>
-                                                        <child>
-                                                          <object class="GtkImage" id="image2621">
-                                                            <property name="visible">True</property>
-                                                            <property name="can-focus">False</property>
-                                                            <property name="pixbuf">icon_macroclear.png</property>
-                                                          </object>
-                                                          <packing>
-                                                            <property name="expand">False</property>
-                                                            <property name="fill">False</property>
-                                                            <property name="position">0</property>
-                                                          </packing>
-                                                        </child>
-                                                        <child>
-                                                          <object class="GtkLabel" id="label875">
-                                                            <property name="visible">True</property>
-                                                            <property name="can-focus">False</property>
-                                                            <property name="use-underline">True</property>
-                                                          </object>
-                                                          <packing>
-                                                            <property name="expand">False</property>
-                                                            <property name="fill">False</property>
-                                                            <property name="position">1</property>
-                                                          </packing>
-                                                        </child>
-                                                      </object>
-                                                    </child>
-                                                  </object>
-                                                </child>
-                                              </object>
-                                              <packing>
-                                                <property name="expand">False</property>
-                                                <property name="fill">False</property>
-                                                <property name="position">3</property>
-                                              </packing>
-                                            </child>
-                                          </object>
-                                        </child>
-                                      </object>
-                                    </child>
-                                  </object>
-                                  <packing>
-                                    <property name="expand">False</property>
-                                    <property name="fill">False</property>
-                                    <property name="position">1</property>
                                   </packing>
                                 </child>
                               </object>
