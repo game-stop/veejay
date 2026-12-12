@@ -285,12 +285,13 @@
 #include "./effects/livingsignalcolony.h"
 #include "./effects/chronotesselation.h"
 #include "./effects/volumetrictelemetry.h"
+#include "./effects/shatter.h"
 
 #define VJ_IMAGE_EFFECT_MIN 1
-#define VJ_IMAGE_EFFECT_MAX 198
+#define VJ_IMAGE_EFFECT_MAX 199
 
 #define VJ_VIDEO_EFFECT_MIN 200
-#define VJ_VIDEO_EFFECT_MAX 263 // + 1
+#define VJ_VIDEO_EFFECT_MAX 264 // + 1
 
 #define VJ_VIDEO_COUNT (VJ_VIDEO_EFFECT_MAX - VJ_VIDEO_EFFECT_MIN + 1)
 
@@ -403,6 +404,7 @@ enum {
     VJ_VIDEO_EFFECT_DARKREPLACEMIX = 260,
     VJ_VIDEO_EFFECT_MORPHOLOGY = 261,
     VJ_VIDEO_EFFECT_LIVINGSIGNALCOLONY = 262,
+    VJ_VIDEO_EFFECT_SHATTERMIX = 263,
 };
 
 enum {
@@ -506,6 +508,7 @@ enum {
     VJ_IMAGE_EFFECT_ALPHAFLATTEN = 196,
     VJ_IMAGE_EFFECT_ALPHAFEATHERMASK = 197,
     VJ_IMAGE_EFFECT_ALPHASELECT = 198,
+    VJ_IMAGE_EFFECT_SHATTER = 199,
 
     VJ_IMAGE_EFFECT_ALPHANEGATE = 99,
     VJ_IMAGE_EFFECT_CHOKEMATTE = 98,

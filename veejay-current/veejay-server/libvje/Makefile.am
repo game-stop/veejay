@@ -277,6 +277,7 @@ libvje_la_SOURCES =	libvje.c vjert.c \
     effects/xraysolarization.c \
     effects/livingsignalcolony.c \
     effects/chronotesselation.c \
-    effects/volumetrictelemetry.c
+    effects/volumetrictelemetry.c \
+    effects/shatter.c
 
 
