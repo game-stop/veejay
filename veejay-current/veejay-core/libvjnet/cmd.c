@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -146,7 +147,6 @@ static int sock_connect_timeout(const char *name, int port, int timeout_ms)
         if(connected) {
             if(fcntl(sock_fd, F_SETFL, flags) == 0)
                 break;
-            connected = 0;
         }
 
         close(sock_fd);
@@ -305,7 +305,8 @@ int			sock_t_recv( vj_sock_t *s, void *dst, int len )
 
 			if(errno == EAGAIN || errno == EWOULDBLOCK) {
 				veejay_msg(VEEJAY_MSG_ERROR, "Strange things happen: EAGAIN with MSG_WAITALL");
-				usleep(1000);
+				const struct timespec backoff = { 0, 1000000L };
+				nanosleep(&backoff, NULL);
 				continue;
 			}
 
@@ -360,7 +361,8 @@ int sock_t_send_fd(int fd, int send_size, unsigned char *buf, int len) {
                 continue;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                usleep(1000);
+                const struct timespec backoff = { 0, 1000000L };
+                nanosleep(&backoff, NULL);
                 continue;
             }
             if (errno == EPIPE) {

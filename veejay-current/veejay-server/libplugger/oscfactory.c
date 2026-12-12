@@ -10,10 +10,6 @@ int	describe_plug(void *info, void *fx_instance, void *in_values)
 	plug_get_defaults( fx_instance, in_values );
 
 	int n_channels = vevo_property_num_elements( fx_instance, "in_channels" );
-	
-	if( n_channels == 0 ) {
-
-	}
 
 	for( i = 0; i  < n_channels; i ++ ) {
 		//@ find input channels

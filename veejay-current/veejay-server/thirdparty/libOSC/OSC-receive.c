@@ -913,6 +913,8 @@ Boolean NetworkStartUDPServer(OSCPacketBuffer packet, int port_id) {
 		int err= 0;
 		memset( &mcast_req, 0, sizeof(mcast_req));
 		packet->returnAddr->sockfd = socket( AF_INET, SOCK_DGRAM, 0);
+		if( packet->returnAddr->sockfd < 0 )
+			return FALSE;
 #ifdef SO_REUSEADDR
 		setsockopt( packet->returnAddr->sockfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
 #endif
@@ -931,6 +933,8 @@ Boolean NetworkStartUDPServer(OSCPacketBuffer packet, int port_id) {
 	else
 	{
 		packet->returnAddr->sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+		if( packet->returnAddr->sockfd < 0 )
+			return FALSE;
 		if( bind( packet->returnAddr->sockfd,
 			  (struct sockaddr*) &my_addr,
 			  sizeof(struct sockaddr)) == -1) return FALSE;

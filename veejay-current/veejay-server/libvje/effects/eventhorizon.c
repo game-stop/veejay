@@ -1165,7 +1165,7 @@ void *eventhorizon_malloc(int w, int h)
     e->flow_xi = (uint16_t *) (base + off); off += sizeof(uint16_t) * (size_t) w;
     e->flow_yi = (uint16_t *) (base + off); off += sizeof(uint16_t) * (size_t) h;
     e->force_xi = (uint16_t *) (base + off); off += sizeof(uint16_t) * (size_t) w;
-    e->force_yi = (uint16_t *) (base + off); off += sizeof(uint16_t) * (size_t) h;
+    e->force_yi = (uint16_t *) (base + off);
 
     veejay_memset(e->src_y, 0, len);
     veejay_memset(e->paint_y, 0, len);

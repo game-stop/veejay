@@ -225,7 +225,7 @@ static void timeline_init(TimelineSelection *te);
 static gboolean timeline_draw(GtkWidget *widget, cairo_t *cr);
 static void timeline_style_updated(GtkWidget *widget);
 
-static GObjectClass *parent_class = NULL;
+static GObjectClass *timeline_parent_class = NULL;
 static gint timeline_signals[LAST_SIGNAL] = { 0 };
 
 static GtkWidgetClass *timeline_parent_widget_class = NULL;
@@ -837,7 +837,7 @@ static void get_property(GObject *object,
 
 static void finalize(GObject *object)
 {
-  parent_class->finalize(object);
+  timeline_parent_class->finalize(object);
 }
 
 static void timeline_class_init(TimelineSelectionClass *class)
@@ -848,7 +848,7 @@ static void timeline_class_init(TimelineSelectionClass *class)
   widget_class->style_updated = timeline_style_updated;
 
   GObjectClass *gobject_class = G_OBJECT_CLASS(class);
-  parent_class = G_OBJECT_CLASS(g_type_class_peek(GTK_TYPE_DRAWING_AREA));
+  timeline_parent_class = G_OBJECT_CLASS(g_type_class_peek(GTK_TYPE_DRAWING_AREA));
   gobject_class->finalize = finalize;
   gobject_class->get_property = get_property;
   gobject_class->set_property = set_property;

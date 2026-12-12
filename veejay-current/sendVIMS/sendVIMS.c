@@ -208,6 +208,11 @@ static void setup_selectors(void)
 #undef SELECTOR
 }
 
+#if defined(__GNUC__)
+static int sendVIMS_append(char **dst, char *end, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+#endif
+
 static int sendVIMS_append(char **dst, char *end, const char *fmt, ...)
 {
     va_list ap;

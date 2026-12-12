@@ -219,6 +219,7 @@ static void lumamagick_process(VJFrame *frame, VJFrame *frame2, int mode, int op
                 break;
 
             case VJ_EFFECT_BLEND_SUBDISTORT:
+            case VJ_EFFECT_BLEND_SUBSTRACTIVE2:
                 oy = lm_u8(a - b);
                 ou = lm_c8(ua - ub);
                 ov = lm_c8(va - vb);
@@ -238,6 +239,7 @@ static void lumamagick_process(VJFrame *frame, VJFrame *frame2, int mode, int op
             }
 
             case VJ_EFFECT_BLEND_ADDITIVE:
+            case VJ_EFFECT_BLEND_ADDTEST6:
                 oy = lm_u8(a + b);
                 ou = lm_c8(ua + ub);
                 ov = lm_c8(va + vb);
@@ -396,12 +398,6 @@ static void lumamagick_process(VJFrame *frame, VJFrame *frame2, int mode, int op
                 break;
             }
 
-            case VJ_EFFECT_BLEND_ADDTEST6:
-                oy = lm_u8(a + b);
-                ou = lm_c8(ua + ub);
-                ov = lm_c8(va + vb);
-                break;
-
             case VJ_EFFECT_BLEND_FREEZE:
                 oy = lm_u8(ty + (((255 - ty) * sy + 128) >> 8));
                 if(oy < pixel_Y_lo_)
@@ -437,12 +433,6 @@ static void lumamagick_process(VJFrame *frame, VJFrame *frame2, int mode, int op
                 oy = lm_u8(((lm_screen(sy, ty) * qa_mix) + (sy * (256 - qa_mix)) + 128) >> 8);
                 ou = lm_u8(((su * (256 - qa_mix)) + (tu * qa_mix) + 128) >> 8);
                 ov = lm_u8(((sv * (256 - qa_mix)) + (tv * qa_mix) + 128) >> 8);
-                break;
-
-            case VJ_EFFECT_BLEND_SUBSTRACTIVE2:
-                oy = lm_u8(a - b);
-                ou = lm_c8(ua - ub);
-                ov = lm_c8(va - vb);
                 break;
 
             case VJ_EFFECT_BLEND_SWAP:

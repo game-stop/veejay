@@ -507,7 +507,7 @@ void videoplay_apply(void *ptr, VJFrame *frame, VJFrame *B, int *args)
 
     /* Tiles may overlap (stagger / slide), so threads partition the output by
        row; each row composites the tiles in index order, the last one wins. */
-    const int draw_count = vw->draw_count;
+    const int draw_count = vw->video_list ? vw->draw_count : 0;
     const int boost_y = vw->boost_y;
     const int *restrict place = vw->place;
     const int box_w = draw_count > 0 ? vw->video_list[0]->w : 0;

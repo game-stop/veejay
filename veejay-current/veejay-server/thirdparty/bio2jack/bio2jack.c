@@ -68,9 +68,9 @@
 #define VJ_JACK_RESAMPLE_SLACK_FRAMES 64
 #endif
 
-#define WARN(format, args...) veejay_msg(1, "[AUDIO] " format, ##args);
+#define WARN(format, args...) veejay_msg(1, "[AUDIO] " format, ##args)
 
-#define ERR(format, args...) veejay_msg(0, "[AUDIO] " format, ##args);
+#define ERR(format, args...) veejay_msg(0, "[AUDIO] " format, ##args)
 
 #define min(a, b) ({      \
   __typeof__(a) _a = (a); \
@@ -2257,11 +2257,6 @@ JACK_CloseDevice(jack_driver_t *drv)
   else
   {
     drv->in_use = FALSE;
-
-    if (!drv->client)
-    {
-
-    }
   }
 #endif
 }

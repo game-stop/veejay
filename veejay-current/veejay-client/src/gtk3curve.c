@@ -2711,7 +2711,6 @@ gtk3_curve_draw_labels(GtkWidget *widget,
         if (lx >= last_label_right + 6.0) {
           cairo_move_to(cr, lx, label_y);
           cairo_show_text(cr, text);
-          last_label_right = lx + extents.width;
         }
       }
     }
@@ -2835,7 +2834,7 @@ gtk3_curve_curve_value_at_x(Gtk3CurvePrivate *priv,
       if (priv->frame_vector && priv->frame_vector_len > 0) {
         gfloat src_min = priv->frame_vector_min_x;
         gfloat src_max = priv->frame_vector_max_x;
-        gfloat src_span = src_max - src_min;
+        gfloat src_span;
         gfloat src_pos;
         gint idx0;
         gint idx1;
@@ -4203,7 +4202,7 @@ gtk3_curve_motion_notify(GtkWidget *widget, GdkEventMotion *event)
 {
   Gtk3CurvePrivate *priv = GTK3_CURVE(widget)->priv;
   GtkAllocation allocation;
-  GdkCursorType new_type = priv->cursor_type;
+  GdkCursorType new_type;
   gint tx, ty;
   gint x, y;
   gint width, height;
@@ -5378,8 +5377,6 @@ gtk3_curve_set_x_view(GtkWidget *widget, gfloat min_x, gfloat max_x)
     if (gtk3_curve_live_trace_use_local_axis(priv)) {
         gfloat domain_min = priv->live_trace_local_min_x;
         gfloat domain_max = priv->live_trace_local_max_x;
-        gfloat span;
-        gfloat domain_span;
 
         if (!isfinite(domain_min))
             domain_min = 0.0f;
@@ -5781,7 +5778,7 @@ gtk3_curve_get_vector(GtkWidget *widget, int veclen, gfloat vector[])
 
     case GTK3_CURVE_TYPE_LINEAR:
     {
-      gfloat *mem = g_malloc0(2 * num_active_ctlpoints * sizeof(gfloat));
+      mem = g_malloc0(2 * num_active_ctlpoints * sizeof(gfloat));
 
       if (!mem) {
         for (x = 0; x < veclen; ++x)
@@ -5789,8 +5786,8 @@ gtk3_curve_get_vector(GtkWidget *widget, int veclen, gfloat vector[])
         return;
       }
 
-      gfloat *xv = mem;
-      gfloat *yv = mem + num_active_ctlpoints;
+      xv = mem;
+      yv = mem + num_active_ctlpoints;
 
       prev = min_x - 1.0f;
 
@@ -6251,7 +6248,7 @@ gtk3_curve_reset(GtkWidget *widget)
 
 void
 gtk3_curve_save(Gtk3CurveData *data, gchar *filename) {
-
+  /* Saving curve data to a file is not supported by this widget. */
 }
 
 
@@ -6263,6 +6260,7 @@ gtk3_curve_load(gchar *filename) {
 }
 
 static void gtk3_curve_create_layouts (GtkWidget *widget) {
+  /* Labels are rendered with cairo at draw time; there are no cached layouts to rebuild. */
 }
 
 static void

@@ -4373,11 +4373,11 @@ int veejay_set_speed(veejay_t *info, int speed, int force_seek)
 
         case VJ_PLAYBACK_MODE_TAG:
             if(vj_tag_buffer_active(info->uc->sample_id)) {
-                int len = vj_tag_get_buffer_duration(info->uc->sample_id);
-                if(len <= 0)
-                    len = 1;
-                if(abs(speed) > len)
-                    speed = (speed < 0) ? -len : len;
+                int buf_len = vj_tag_get_buffer_duration(info->uc->sample_id);
+                if(buf_len <= 0)
+                    buf_len = 1;
+                if(abs(speed) > buf_len)
+                    speed = (speed < 0) ? -buf_len : buf_len;
                 atomic_store_int(&settings->current_playback_speed, speed);
                 vj_tag_buffer_set_speed(info->uc->sample_id, speed);
                 max_sfd = vj_tag_get_buffer_slow(info->uc->sample_id);
@@ -4739,14 +4739,14 @@ int veejay_free(veejay_t * info)
     }
     free( info->seq );
     free(info->status_what);
-	free(info->homedir);  
+    free(info->homedir);
     free(info->uc);
-	free(info->status_line);	
-	if(info->cpumask) free(info->cpumask);
-	if(info->mask) free(info->mask);
-	if(info->rlinks) free(info->rlinks);
+    free(info->status_line);
+    if(info->cpumask) free(info->cpumask);
+    if(info->mask) free(info->mask);
+    if(info->rlinks) free(info->rlinks);
     if(info->rmodes) free(info->rmodes );
-	if(info->splitted_screens) free(info->splitted_screens);
+    if(info->splitted_screens) free(info->splitted_screens);
     if(info->recording) {
         int i;
         for(i = 0; i < 4; i++) {
@@ -10009,11 +10009,11 @@ static void Welcome(veejay_t *info)
 			info->current_edit_list->video_fps, 
 			info->current_edit_list->video_inter==0 ? "Not interlaced" : "Interlaced" );
 	if(info->audio==AUDIO_PLAY && info->edit_list->has_audio)
-	veejay_msg(VEEJAY_MSG_INFO, "                        %ldHz %d Channels %dBps (%d Bit)",
-			info->current_edit_list->audio_rate,
-			info->current_edit_list->audio_chans,
-			info->current_edit_list->audio_bps,
-			info->current_edit_list->audio_bits);
+		veejay_msg(VEEJAY_MSG_INFO, "                        %ldHz %d Channels %dBps (%d Bit)",
+				info->current_edit_list->audio_rate,
+				info->current_edit_list->audio_chans,
+				info->current_edit_list->audio_bps,
+				info->current_edit_list->audio_bits);
 
 	veejay_msg(VEEJAY_MSG_INFO, "Bezeker: %s", (info->bezerk == 1 ? "Sample restart when switching mixing channels" : 
 		"No sample restart when switching mixing channels" ));
@@ -11712,10 +11712,8 @@ static inline double vj_audio_pace_direct_jack_monitor_block(
     start_s = monotonic_now_s();
     while(atomic_load_int(&settings->state) != LAVPLAY_STATE_STOP) {
         unsigned long long cur = (unsigned long long)vj_jack_get_played_frames();
-        if(cur >= target) {
-            now_hw = cur;
+        if(cur >= target)
             break;
-        }
 
         unsigned long long remain = target - cur;
         long sleep_us = (long)((remain * 1000000ULL) / (unsigned long long)jack_rate);
@@ -12071,8 +12069,10 @@ void *veejay_audio_producer_thread(void *arg)
            JACK to report played frames, and never publish 0 */
         const double jack_rate = (JACK_RATE > 0) ? (double) JACK_RATE : 48000.0;
         for (int w = 0; w < 500 && vj_jack_get_played_frames() == 0 &&
-                        atomic_load_int(&settings->state) != LAVPLAY_STATE_STOP; w++)
-            usleep(1000);
+                        atomic_load_int(&settings->state) != LAVPLAY_STATE_STOP; w++) {
+            const struct timespec poll_wait = { 0, 1000000L };
+            nanosleep(&poll_wait, NULL);
+        }
         anchor_s = (double) vj_jack_get_played_frames() / jack_rate;
         if (anchor_s <= 0.0)
             anchor_s = 1.0 / jack_rate;

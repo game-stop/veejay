@@ -172,6 +172,7 @@ void vj_dv_free_decoder(vj_dv_decoder *d) {
 
 void    vj_dv_decoder_set_audio(vj_dv_decoder *d, int audio)
 {
+    /* no-op: the audio flag is fixed when the decoder is created */
 }
 
 void       vj_dv_decoder_get_audio(vj_dv_decoder *d, uint8_t *audio_buf)

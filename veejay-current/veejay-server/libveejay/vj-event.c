@@ -1799,17 +1799,15 @@ static void vj_event_stream_buffer_sync_current(veejay_t *v, int stream_id)
     veejay_set_frame(v, vj_tag_get_buffer_position(stream_id));
 }
 
-#define SAMPLE_DEFAULTS(args) {\
-\
+#define SAMPLE_DEFAULTS(args) do {\
  if(args == -1) args = sample_highest_valid_id();\
  if(args == 0) args = (v->remote_id > 0 ? v->remote_id : v->uc->sample_id);\
-}
+} while(0)
 
-#define STREAM_DEFAULTS(args) {\
-\
+#define STREAM_DEFAULTS(args) do {\
  if(args == -1) args = vj_tag_highest_valid_id();\
  if(args == 0) args = (v->remote_id > 0 ? v->remote_id : v->uc->sample_id);\
-}
+} while(0)
 
 
 static inline void P_A(int *args, size_t argsize, char *str, size_t strsize, const char *format, va_list ap)
@@ -2100,7 +2098,6 @@ void vj_format_keycombo(char *out, size_t out_size, int key, KEYMod mod, int is_
         if (p != out && p[-1] == '+')
         {
             p[-1] = '\0';
-            remaining += 1;
         }
     }
 
@@ -2846,9 +2843,9 @@ static int vj_parse_and_queue_to_master(
     veejay_t *v,
     const char *buf,
     int len,
-    char **to_master_buf,
-    int *to_master_size,
-    int *to_master_capacity)
+    char **out_buf,
+    int *out_size,
+    int *out_capacity)
 {
     if(!v || !buf || len <= 0)
         return 0;
@@ -2938,26 +2935,26 @@ static int vj_parse_and_queue_to_master(
     }
 
     int new_msg_len = prefix_len + inject_len + payload_len;
-    int required_total = *to_master_size + new_msg_len + 2;
+    int required_total = *out_size + new_msg_len + 2;
 
-    if(required_total > *to_master_capacity)
+    if(required_total > *out_capacity)
     {
-        int new_cap = (*to_master_capacity <= 0) ? 256 : *to_master_capacity;
+        int new_cap = (*out_capacity <= 0) ? 256 : *out_capacity;
 
         while(new_cap < required_total)
             new_cap = (new_cap * 2) + 64;
 
-        char *tmp = realloc(*to_master_buf, new_cap);
+        char *tmp = realloc(*out_buf, new_cap);
         if(!tmp) {
             free(fwd_copy);
             return 0;
         }
 
-        *to_master_buf = tmp;
-        *to_master_capacity = new_cap;
+        *out_buf = tmp;
+        *out_capacity = new_cap;
     }
 
-    char *dst = *to_master_buf + *to_master_size;
+    char *dst = *out_buf + *out_size;
 
     memcpy(dst, fwd_copy, prefix_len);
     dst += prefix_len;
@@ -2974,8 +2971,8 @@ static int vj_parse_and_queue_to_master(
     *dst = ';';
     dst++;
 
-    *to_master_size += new_msg_len + 1;
-    (*to_master_buf)[*to_master_size] = '\0';
+    *out_size += new_msg_len + 1;
+    (*out_buf)[*out_size] = '\0';
 
     to_master_n_queued++;
 
@@ -4084,6 +4081,7 @@ void vj_event_quit(void *ptr, const char format[], va_list ap)
 
 void  vj_event_sample_mode(void *ptr,   const char format[],    va_list ap)
 {
+    /* not implemented: kept so the event table entry remains valid */
 }
 
 void    vj_event_set_framerate( void *ptr, const char format[] , va_list ap )
@@ -8633,7 +8631,7 @@ void    vj_event_chain_fade_alpha(void *ptr, const char format[], va_list ap)
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)) )
     {
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
     }
 
     if( SAMPLE_PLAYING(v) && sample_exists(args[0])) 
@@ -8654,7 +8652,7 @@ void    vj_event_chain_fade_method(void *ptr, const char format[], va_list ap)
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)) )
     {
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
     }
 
     if( SAMPLE_PLAYING(v) && sample_exists(args[0])) 
@@ -8676,7 +8674,7 @@ void    vj_event_chain_fade_entry(void *ptr, const char format[], va_list ap)
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)) )
     {
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
     }
 
     if( SAMPLE_PLAYING(v) && sample_exists(args[0])) 
@@ -8696,7 +8694,7 @@ void vj_event_chain_fade_kf_status(void *ptr, const char format[], va_list ap)
     P_A(args,sizeof(args),NULL,0,format,ap);
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)))
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
 
     if(args[1] < 0) args[1] = 0;
     if(args[1] > 1) args[1] = 1;
@@ -8722,7 +8720,7 @@ void vj_event_chain_fade_kf_clear(void *ptr, const char format[], va_list ap)
     P_A(args,sizeof(args),NULL,0,format,ap);
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)))
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
 
     if(SAMPLE_PLAYING(v) && sample_exists(args[0])) {
         sample_chain_fade_clear_kf(args[0]);
@@ -8741,7 +8739,7 @@ void vj_event_chain_fade_kf_audio(void *ptr, const char format[], va_list ap)
     P_A(args,sizeof(args),NULL,0,format,ap);
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)))
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
 
     if(SAMPLE_PLAYING(v) && sample_exists(args[0])) {
         sample_chain_fade_audio(args[0], args[1], args[2], args[3]);
@@ -8795,7 +8793,7 @@ void vj_event_fx_transport(void *ptr, const char format[], va_list ap)
     P_A(args,sizeof(args),NULL,0,format,ap);
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)))
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
 
     if(SAMPLE_PLAYING(v) && sample_exists(args[0])) {
         t = sample_get_fx_transport(args[0]);
@@ -8834,7 +8832,7 @@ void vj_event_chain_fade_in(void *ptr, const char format[], va_list ap)
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)) )
     {
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
     }
 
     if( args[1] == 0 ) 
@@ -8866,7 +8864,7 @@ void vj_event_chain_fade_out(void *ptr, const char format[], va_list ap)
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)) )
     {
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
     }
 
     if( args[1] == 0 ) //@backward
@@ -8898,7 +8896,7 @@ void vj_event_chain_clear(void *ptr, const char format[], va_list ap)
 
     if(args[0] == 0 && (SAMPLE_PLAYING(v) || STREAM_PLAYING(v)) )
     {
-        SAMPLE_DEFAULTS(args[0])
+        SAMPLE_DEFAULTS(args[0]);
     }
 
     if( SAMPLE_PLAYING(v) && sample_exists(args[0])) 
@@ -8990,7 +8988,7 @@ void vj_event_chain_entry_del(void *ptr, const char format[], va_list ap)
 
 void vj_event_chain_entry_set_defaults(void *ptr, const char format[], va_list ap) 
 {
-
+    /* not implemented: kept so the event table entry remains valid */
 }
 
 void vj_event_chain_entry_set(void *ptr, const char format[], va_list ap)
@@ -9736,7 +9734,7 @@ void vj_event_chain_entry_channel_dec(void *ptr, const char format[], va_list ap
 
         vj_tag_set_chain_channel( v->uc->sample_id, entry, cha );
         vj_tag_get_descriptive( cha, description);
-		if( src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( cha, -1 );
+        if( src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( cha, -1 );
         veejay_msg(VEEJAY_MSG_INFO, "Chain entry %d uses Stream %d (%s)",entry,cha,description);
     }
 
@@ -9786,7 +9784,7 @@ void vj_event_chain_entry_channel_inc(void *ptr, const char format[], va_list ap
         }
     
         sample_set_chain_channel( v->uc->sample_id, entry, cha );
-		if( src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( cha, -1 );
+        if( src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( cha, -1 );
         veejay_msg(VEEJAY_MSG_INFO, "Chain entry %d uses %s %d",entry,
             (src==VJ_TAG_TYPE_NONE ? "Sample" : "Stream"),cha);
     }
@@ -9831,7 +9829,7 @@ void vj_event_chain_entry_channel_inc(void *ptr, const char format[], va_list ap
 
         vj_tag_set_chain_channel( v->uc->sample_id, entry, cha );
         vj_tag_get_descriptive( cha, description);
-	    if( src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( cha, -1 );
+        if( src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( cha, -1 );
         veejay_msg(VEEJAY_MSG_INFO, "Chain entry %d uses %s %d (%s)",entry, (src == VJ_TAG_TYPE_NONE ? "Sample" : "Stream" ),
             vj_tag_get_chain_channel(v->uc->sample_id,entry),description);
     }
@@ -9868,7 +9866,7 @@ void vj_event_chain_entry_channel(void *ptr, const char format[], va_list ap)
             }   
             if(err == 0 && sample_set_chain_channel(args[0],args[1], args[2])>= 0)  
             {
-				if(src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( args[2], -1 );
+                if(src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( args[2], -1 );
                 veejay_msg(VEEJAY_MSG_INFO, "Selected input channel (%s %d)",
                   (src == VJ_TAG_TYPE_NONE ? "sample" : "stream"),args[2]);
             }
@@ -9902,7 +9900,7 @@ void vj_event_chain_entry_channel(void *ptr, const char format[], va_list ap)
 
             if( err == 0 && vj_tag_set_chain_channel(args[0],args[1],args[2])>=0)
             {
-				if( src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( args[2], -1 );
+                if( src == VJ_TAG_TYPE_NONE && v->bezerk ) sample_set_resume_override( args[2], -1 );
                 veejay_msg(VEEJAY_MSG_INFO, "Selected input channel (%s %d)",
                 (src==VJ_TAG_TYPE_NONE ? "sample" : "stream"), args[2]);
             }
@@ -11254,6 +11252,7 @@ void    vj_event_toggle_transitions( void *ptr, const char format[], va_list ap 
 
 void    vj_event_toggle_osl( void *ptr, const char format[], va_list ap )
 {
+    /* not implemented: kept so the event table entry remains valid */
 }
 
 void    vj_event_toggle_osd( void *ptr, const char format[], va_list ap )
@@ -16479,7 +16478,9 @@ void    vj_event_get_srt_list(  void *ptr,  const char format[],    va_list ap  
         return;
     }
 
-    for ( i = 0; list[i] != NULL; i ++ ) { }
+    for ( i = 0; list[i] != NULL; i ++ ) {
+        /* count the entries */
+    }
 
     str = vj_calloc( len + (i*2) + 7 );
     if(!str)

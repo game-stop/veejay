@@ -88,7 +88,7 @@ static void usage(void)
 
 void vj_gui_startup (GApplication *application, gpointer user_data)
 {
-
+    /* All interface setup happens in the "activate" handler. */
 }
 
 typedef struct {

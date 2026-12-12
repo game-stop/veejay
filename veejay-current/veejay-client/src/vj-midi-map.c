@@ -39,6 +39,8 @@ static int midi_clampi(int value, int lo, int hi)
     return value < lo ? lo : (value > hi ? hi : value);
 }
 
+static void midi_set_error(char *dst, size_t dst_size, const char *fmt, ...) G_GNUC_PRINTF(3, 4);
+
 static void midi_set_error(char *dst, size_t dst_size, const char *fmt, ...)
 {
     if(!dst || dst_size == 0)
@@ -515,13 +517,9 @@ static double midi_absolute_normalized(const VjMidiMapping *mapping, int raw)
         n = 1.0 - n;
 
     if(mapping->deadzone > 0) {
-        int range_lo = MIN(mapping->input_min, mapping->input_max);
-        int range_hi = MAX(mapping->input_min, mapping->input_max);
-        int center = range_lo + (range_hi - range_lo) / 2;
-
         if(mapping->input_min < 0 && mapping->input_max > 0) {
-            center = 0;
-            if(ABS(raw - center) <= mapping->deadzone)
+            /* bipolar input: the deadzone is centred on zero */
+            if(ABS(raw) <= mapping->deadzone)
                 n = 0.5;
         } else if(ABS(raw - mapping->input_min) <= mapping->deadzone) {
             n = mapping->invert ? 1.0 : 0.0;

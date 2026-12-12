@@ -119,7 +119,9 @@ static void	*reader_thread(void *data)
 				break;
 			case STATE_RUNNING:	
 				{
-					while( (result = avhelper_recv_frame_packet(t->decoder))== 2) {}
+					while( (result = avhelper_recv_frame_packet(t->decoder))== 2) {
+						/* 2: packet was discarded, fetch the next one */
+					}
 					if( result < 0 ) {
 						veejay_msg(0, "[%s] There was an error retrieving the frame", tag->source_name);
 						lock(t);

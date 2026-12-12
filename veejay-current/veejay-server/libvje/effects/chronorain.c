@@ -1550,8 +1550,6 @@ void chronorain_apply(void *ptr, VJFrame *frame, int *args)
         use_storm = (storm_span_hint > 0);
     }
 
-    render_gain_q8 = 256;
-
     if(use_conduct) {
         if(use_storm)
             cf_compute_rain_full(c, frame, gravity, polarity_split, storm);

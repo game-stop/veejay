@@ -1640,6 +1640,7 @@ static void ab_sleep_us(long usec)
                               &deadline,
                               NULL) == EINTR)
         {
+            /* interrupted by a signal: resume sleeping until the absolute deadline */
         }
 
         errno = saved_errno;
@@ -4262,14 +4263,8 @@ static int ab_analyse_block(vj_audio_beat_shared_t *s, vj_audio_beat_thread_t *t
     {
         scratch_turn_edge = 0;
         t->last_scratch_turn_edge = 0;
-        scratch_candidate_raw = 0;
         scratch_candidate = 0;
-        scratch_dominant = 0;
-        scratch_reject = AB_SCRATCH_REJECT_RAW;
         dense_body_onset = 0;
-        kick_onset = 0;
-        snare_onset = 0;
-        groove_onset = 0;
     }
 
     if(tempo_known)
@@ -4507,7 +4502,6 @@ static long ab_effective_cooldown_ms(vj_audio_beat_shared_t *s, const vj_audio_b
     if(ab_action_is_breakbeat(action))
     {
         long user_bias = configured;
-        long musical = user_bias;
         int hit_kind = t ? t->last_hit_kind : AB_HIT_NONE;
         double hit_confidence = 0.0;
 
@@ -4553,7 +4547,7 @@ static long ab_effective_cooldown_ms(vj_audio_beat_shared_t *s, const vj_audio_b
             else if(hit_confidence < 0.36)
                 frac += 0.045;
 
-            musical = (long)(period * frac + 0.5);
+            long musical = (long)(period * frac + 0.5);
 
             if(hit_kind == AB_HIT_HAT)
             {
@@ -5720,15 +5714,9 @@ static void ab_process_detector_hit(vj_audio_beat_shared_t *s,
 
     ab_breakbeat_detector_promote_scratch_gesture(t, &d);
 
-    if(!d.body_gate.keep)
-    {
-    }
-    else if(d.candidate_since_ms >= d.cooldown_ms)
+    if(d.body_gate.keep && d.candidate_since_ms >= d.cooldown_ms)
     {
         ab_breakbeat_detector_accept(s, t, &d, now_ms);
-    }
-    else
-    {
     }
 }
 
@@ -7753,7 +7741,6 @@ static inline void ab_breakbeat_update_music_state(const vj_audio_beat_snapshot_
         float accent = 0.0f;
         float accel = 0.0f;
         float density = 0.0f;
-        float regularity = ab_breakbeat_state.rhythm_regularity;
         float sync;
         float expression;
 
@@ -7815,7 +7802,7 @@ static inline void ab_breakbeat_update_music_state(const vj_audio_beat_snapshot_
                 }
             }
 
-            regularity = 1.0f - rel_err * (1.0f / ab_breakbeat_policy.regular_rel_err);
+            float regularity = 1.0f - rel_err * (1.0f / ab_breakbeat_policy.regular_rel_err);
             regularity = ab_breakbeat_clampf(regularity);
 
             if(ab_breakbeat_state.tempo_prev_interval_ms > 0)
@@ -7841,7 +7828,6 @@ static inline void ab_breakbeat_update_music_state(const vj_audio_beat_snapshot_
             else
                 ab_breakbeat_state.rhythm_accel += (accel - ab_breakbeat_state.rhythm_accel) * (0.26f + relock * 0.16f);
 
-            sync = ab_breakbeat_syncopation_drive();
             expression = ab_breakbeat_expression_drive();
 
             {
@@ -7866,11 +7852,6 @@ static inline void ab_breakbeat_update_music_state(const vj_audio_beat_snapshot_
                 ab_breakbeat_state.tempo_drive += 0.006f;
 
             ab_breakbeat_state.tempo_prev_interval_ms = hit_interval;
-        }
-        else
-        {
-            sync = ab_breakbeat_syncopation_drive();
-            expression = ab_breakbeat_expression_drive();
         }
 
         ab_breakbeat_state.tempo_last_hit_ms = now;
@@ -16053,20 +16034,7 @@ int vj_audio_beat_auto_apply_chain_ex(
                     current = value;
                     t->last_change_ms = now;
                 }
-                else
-                {
-                }
             }
-            else if(!hold_ok)
-            {
-            }
-            else if(!deadband_ok)
-            {
-            }
-            else if(!valid_value)
-            {
-            }
-
         }
 
         t->last_value = current;

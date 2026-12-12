@@ -151,6 +151,9 @@ mjpeg_default_handler_identifier(const char *new_id)
 }
 
 static void
+mjpeg_logv(log_level_t level, const char format[], va_list args) GNUC_PRINTF(2, 0);
+
+static void
 mjpeg_logv(log_level_t level, const char format[], va_list args)
 {
   char buf[1024] = { 0, };

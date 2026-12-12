@@ -60,7 +60,6 @@ typedef struct {
     int n__;
     int N__;
     int mode__;
-    int ns__;
     int motion__;
     int interpolate__;
 
@@ -427,13 +426,11 @@ void sinoids_apply(void *ptr, VJFrame *frame, int *args)
         s->phase_accum += 1.0f;
 
     s->mode__ = mode;
-    s->ns__ = ns;
     s->motion__ = motion;
     s->interpolate__ = interpolate;
     }
 
     mode = s->mode__;
-    ns = s->ns__;
     motion = s->motion__;
     interpolate = s->interpolate__;
 

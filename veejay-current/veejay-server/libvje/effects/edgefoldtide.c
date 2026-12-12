@@ -597,7 +597,7 @@ void *edgefoldtide_malloc(int w, int h)
     e->grid_capacity = (int) gridcap;
     e->force_x = (float *) (base + off); off += sizeof(float) * gridcap;
     e->force_y = (float *) (base + off); off += sizeof(float) * gridcap;
-    e->force_m = (float *) (base + off); off += sizeof(float) * gridcap;
+    e->force_m = (float *) (base + off);
 
     veejay_memset(e->src_y, 0, len);
     veejay_memset(e->paint_y, 0, len);

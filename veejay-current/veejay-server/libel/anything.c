@@ -69,15 +69,10 @@ void *raw_io_open(const char *filename, int w, int h, int fmt) {
     ctx->h = h;
     switch(fmt) {
         case PIX_FMT_YUVJ422P:
-            ctx->uvlen = ctx->len/2;
-            break;
-        case PIX_FMT_YUVJ420P:
-            ctx->uvlen = ctx->len/4;
-            ctx->is420 = 1;
-            break;
         case PIX_FMT_YUV422P:
             ctx->uvlen = ctx->len/2;
             break;
+        case PIX_FMT_YUVJ420P:
         case PIX_FMT_YUV420P:
             ctx->uvlen = ctx->len/4;
             ctx->is420 = 1;

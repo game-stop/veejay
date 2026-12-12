@@ -351,7 +351,7 @@ static gint cue_register_ref(const gchar *text)
     else
         return -2;
     const gchar *rest = text + 2;
-    while(g_ascii_isspace(*rest))
+    while(*rest != '\0' && g_ascii_isspace(*rest))
         rest++;
     return *rest ? -2 : index;
 }
@@ -808,7 +808,7 @@ static gboolean cue_eval(DirectorCuePlayer *player, const gchar *text, gint *val
         *value = player->event_value;
         return TRUE;
     }
-    if(ref >= 0) {
+    if(ref >= 0 && ref < DIRECTOR_CUE_REGISTERS) {
         *value = player->regs[ref];
         return TRUE;
     }

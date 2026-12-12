@@ -1037,6 +1037,11 @@ static int vje_summary_beat_hint_len(const vj_beat_param_hint_t *h)
                     h->priority);
 }
 
+#if defined(__GNUC__)
+static int vje_summary_write(char **ptr, size_t *rem, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+#endif
+
 static int vje_summary_write(char **ptr, size_t *rem, const char *fmt, ...)
 {
     va_list ap;

@@ -89,7 +89,7 @@ gboolean vj_gui_tooltip_set_markup(GtkWidget *widget, GtkTooltip *tooltip, const
 void vj_gui_plain_sample_attention_start(void);
 void vj_gui_sync_preview_toggle(int enabled);
 void vj_gui_apply_multitrack_preview(GdkPixbuf *pixbuf);
-void vj_gui_vims_observe_external(int id, const char format[], ...);
+void vj_gui_vims_observe_external(int id, const char format[], ...) G_GNUC_PRINTF(2, 3);
 int vj_gui_switch_cached_track(int old_track, int new_track, const char *hostname, int port_num);
 gboolean vj_gui_sequence_insert_source_at(int bank, int slot, int sample_id, int sample_type);
 void vj_gui_sequence_clear_all_local(void);

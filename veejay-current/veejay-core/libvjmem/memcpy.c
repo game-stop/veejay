@@ -1443,44 +1443,48 @@ static void *fast_memcpy(void *restrict to, const void *restrict from, size_t le
         */
 #ifdef HAVE_ASM_SSE /* Only P3 (may be Cyrix3) */
 		if(((intptr_t)from) & 15)
-		/* if SRC is misaligned */
-		for(; i>0; i--)
 		{
-			__asm__ volatile (
-			PREFETCH" 320(%0)\n"
-			"movups (%0), %%xmm0\n"
-			"movups 16(%0), %%xmm1\n"
-			"movups 32(%0), %%xmm2\n"
-			"movups 48(%0), %%xmm3\n"
-			"movntps %%xmm0, (%1)\n"
-			"movntps %%xmm1, 16(%1)\n"
-			"movntps %%xmm2, 32(%1)\n"
-			"movntps %%xmm3, 48(%1)\n"
-			:: "r" (from), "r" (to) : "memory");
-			from=((const unsigned char *) from)+64;
-			to=((unsigned char *)to)+64;
+			/* if SRC is misaligned */
+			for(; i>0; i--)
+			{
+				__asm__ volatile (
+				PREFETCH" 320(%0)\n"
+				"movups (%0), %%xmm0\n"
+				"movups 16(%0), %%xmm1\n"
+				"movups 32(%0), %%xmm2\n"
+				"movups 48(%0), %%xmm3\n"
+				"movntps %%xmm0, (%1)\n"
+				"movntps %%xmm1, 16(%1)\n"
+				"movntps %%xmm2, 32(%1)\n"
+				"movntps %%xmm3, 48(%1)\n"
+				:: "r" (from), "r" (to) : "memory");
+				from=((const unsigned char *) from)+64;
+				to=((unsigned char *)to)+64;
+			}
 		}
 		else
-		/*
-		   Only if SRC is aligned on 16-byte boundary.
-		   It allows to use movaps instead of movups, which required data
-		   to be aligned or a general-protection exception (#GP) is generated.
-		*/
-		for(; i>0; i--)
 		{
-			__asm__ volatile (
-			PREFETCH" 320(%0)\n"
-			"movaps (%0), %%xmm0\n"
-			"movaps 16(%0), %%xmm1\n"
-			"movaps 32(%0), %%xmm2\n"
-			"movaps 48(%0), %%xmm3\n"
-			"movntps %%xmm0, (%1)\n"
-			"movntps %%xmm1, 16(%1)\n"
-			"movntps %%xmm2, 32(%1)\n"
-			"movntps %%xmm3, 48(%1)\n"
-			:: "r" (from), "r" (to) : "memory");
-			from=((const unsigned char *)from)+64;
-			to=((unsigned char *)to)+64;
+			/*
+			   Only if SRC is aligned on 16-byte boundary.
+			   It allows to use movaps instead of movups, which required data
+			   to be aligned or a general-protection exception (#GP) is generated.
+			*/
+			for(; i>0; i--)
+			{
+				__asm__ volatile (
+				PREFETCH" 320(%0)\n"
+				"movaps (%0), %%xmm0\n"
+				"movaps 16(%0), %%xmm1\n"
+				"movaps 32(%0), %%xmm2\n"
+				"movaps 48(%0), %%xmm3\n"
+				"movntps %%xmm0, (%1)\n"
+				"movntps %%xmm1, 16(%1)\n"
+				"movntps %%xmm2, 32(%1)\n"
+				"movntps %%xmm3, 48(%1)\n"
+				:: "r" (from), "r" (to) : "memory");
+				from=((const unsigned char *)from)+64;
+				to=((unsigned char *)to)+64;
+			}
 		}
 #else
 		// Align destination at BLOCK_SIZE boundary
@@ -2327,10 +2331,7 @@ void find_best_memcpy(void)
   double best_time = 0.0;
   for (i = 1; memcpy_method[i].name != NULL; i++) {
       if (memcpy_method[i].t <= 0.0) continue;
-      if (best == 0) {
-          best = i;
-          best_time = memcpy_method[i].t;
-      } else if (memcpy_method[i].t + (best_time * TIMING_TOLERANCE) < best_time) {
+      if (best == 0 || memcpy_method[i].t + (best_time * TIMING_TOLERANCE) < best_time) {
           best = i;
           best_time = memcpy_method[i].t;
       }
@@ -2434,10 +2435,7 @@ void find_best_memset(void)
   for (i = 1; memset_method[i].name != NULL; i++) {
       if (memset_method[i].t <= 0.0) continue;
 
-      if (best == 0) {
-          best = i;
-          best_time = memset_method[i].t;
-      } else if (memset_method[i].t + (best_time * TIMING_TOLERANCE) < best_time) {
+      if (best == 0 || memset_method[i].t + (best_time * TIMING_TOLERANCE) < best_time) {
           best = i;
           best_time = memset_method[i].t;
       }

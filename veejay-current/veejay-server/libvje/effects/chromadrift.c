@@ -645,7 +645,7 @@ void *chromadrift_malloc(int w, int h)
     off = eh_align_size(off, sizeof(float));
     e->force_x = (float *) (base + off); off += sizeof(float) * gridcap;
     e->force_y = (float *) (base + off); off += sizeof(float) * gridcap;
-    e->force_m = (float *) (base + off); off += sizeof(float) * gridcap;
+    e->force_m = (float *) (base + off);
 
     e->grid_capacity = (int) gridcap;
     e->grid_w = 0;

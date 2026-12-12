@@ -548,7 +548,6 @@ static void afm_build_axis_map(mirrormadness_t *m,
         int flip;
 
         if (spread <= 0.0f) {
-            shaped = 0.0f;
             width = min_w;
         }
         else {
@@ -2493,19 +2492,13 @@ static void afm_build_contact_sheet_layout(mirrormadness_t *m,
     float min_dim = (float) (w < h ? w : h);
     float min_px = afm_width_from_param((int) min_dim, min_width_t);
     float max_px = afm_width_from_param((int) min_dim, max_width_t);
-    float gap = 4.0f + min_px * 0.055f;
+    float gap = 4.0f + (max_px < min_px ? max_px : min_px) * 0.055f;
     float drift_x = offset_t * (float) w * 0.035f;
     float drift_y = afm_lut_sin(m, time * 0.83f) * (float) h * 0.018f;
     int cols = 4;
     int rows = 3;
     int r;
     int c;
-
-    if (max_px < min_px) {
-        float t = max_px;
-        max_px = min_px;
-        min_px = t;
-    }
 
     m->panel_count = 0;
 
@@ -3839,8 +3832,8 @@ static void afm_render_voronoi_plates(mirrormadness_t *m,
                 float dx = px - best_cx;
                 float dy = py - best_cy;
                 int axis = (int) ((best_hash >> 3) & 3U);
-                float sx = px;
-                float syf = py;
+                float sx;
+                float syf;
                 float edge = 1.0f - afm_smooth01(afm_clampf((second_d - best_d) / (cell * cell * (0.08f + seam_t * 0.16f)), 0.0f, 1.0f));
                 int shade = (int) (afm_hash01(best_hash ^ 0xa53c91U) * 22.0f * seam_t);
                 if (axis == 0) {
@@ -4496,7 +4489,7 @@ void *hyperfold_malloc(int w, int h)
     m->x_edge = b; b += (size_t) w;
     m->y_edge = b; b += (size_t) h;
     m->x_w    = b; b += (size_t) w;
-    m->y_w    = b; b += (size_t) h;
+    m->y_w    = b;
 
     f = m->x_src;
 
@@ -4510,7 +4503,7 @@ void *hyperfold_malloc(int w, int h)
     m->y_i0 = ip; ip += (size_t) h;
     m->y_i1 = ip; ip += (size_t) h;
     m->x_n  = ip; ip += (size_t) w;
-    m->y_n  = ip; ip += (size_t) h;
+    m->y_n  = ip;
 
     veejay_memset(m->region, 0, byte_size);
     veejay_memset(m->src_u, 128, len);

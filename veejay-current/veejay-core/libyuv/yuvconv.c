@@ -574,10 +574,6 @@ size_t yuv_frame_bytes(VJFrame *f)
         case PIX_FMT_YUV420P:
         case PIX_FMT_YUVJ420P:
         case PIX_FMT_YUVA420P:
-            total += f->stride[0] * f->height;
-            total += f->stride[1] * f->uv_height;
-            total += f->stride[2] * f->uv_height;
-            break;
         case PIX_FMT_YUV422P:
         case PIX_FMT_YUVJ422P:
         case PIX_FMT_YUVA422P:
@@ -759,7 +755,7 @@ static mmx_t mmx_00ffw =   { 0x00ff00ff00ff00ffLL };
                          MOVQ_R2M(mm7, *(dst+8));
 
 
-#define YUY2_TO_YUV_PLANAR movq_m2r(*src,mm0);\
+#define YUY2_TO_YUV_PLANAR do { movq_m2r(*src,mm0);\
                            movq_m2r(*(src+8),mm1);\
                            movq_r2r(mm0,mm2);/*       mm2: V2 Y3 U2 Y2 V0 Y1 U0 Y0 */\
                            pand_m2r(mmx_00ffw,mm2);/* mm2: 00 Y3 00 Y2 00 Y1 00 Y0 */\
@@ -780,7 +776,7 @@ static mmx_t mmx_00ffw =   { 0x00ff00ff00ff00ffLL };
                            packuswb_r2r(mm4,mm1);/*   mm1: 00 00 00 00 V6 V4 V2 V0 */\
                            MOVQ_R2M(mm6, *dst_y);\
                            movd_r2m(mm0, *dst_u);\
-                           movd_r2m(mm1, *dst_v);
+                           movd_r2m(mm1, *dst_v); } while(0)
 /*
 #define MMX_YUV422_YUYV "                                                 \n\
 movq       (%1), %%mm0  # Load 8 Y            y7 y6 y5 y4 y3 y2 y1 y0     \n\

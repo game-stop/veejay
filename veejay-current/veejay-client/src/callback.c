@@ -3665,7 +3665,7 @@ void	on_vimsmessage_activate(GtkWidget *widget, gpointer user_data)
 
 void	on_button_fadedur_value_changed(GtkWidget *widget, gpointer user_data)
 {
-
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 void	on_toggle_fademethod_toggled(GtkWidget *w, gpointer user_data)
@@ -4684,7 +4684,7 @@ void	on_dec_g10_clicked(GtkWidget *w, gpointer user_data)
 
 void    on_button_stoplaunch_clicked(GtkWidget *widget, gpointer user_data)
 {
-
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 void	on_button_sample_play_clicked(GtkWidget *widget, gpointer user_data)
@@ -5581,9 +5581,6 @@ void	on_sample_markerloop_clicked(GtkWidget *w, gpointer user_data)
 }
 
 
-void	on_spin_mudplay_value_changed(GtkWidget *widget, gpointer user_data)
-{
-}
 
 void on_check_samplefx_toggled(GtkWidget *widget, gpointer user_data)
 {
@@ -5789,9 +5786,6 @@ void	on_button_clearmarker_clicked(GtkWidget *widget, gpointer user_data)
 }
 
 
-void	on_check_audio_mute_clicked(GtkWidget *widget, gpointer user_data)
-{
-}
 void	on_button_samplelist_open_clicked(GtkWidget *widget, gpointer user_data)
 {
 	if(info->status_tokens[TOTAL_SLOTS] > 0 )
@@ -5818,6 +5812,7 @@ void	on_button_samplelist_append_clicked(GtkWidget *widget, gpointer user_data)
 }
 void	on_veejay_expander_activate(GtkWidget *exp, gpointer user_data)
 {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 void	on_new_colorstream_clicked(GtkWidget *widget, gpointer user_data)
 {
@@ -5843,15 +5838,17 @@ info->uc.priout_lock=0;\
 }
 void	on_priout_width_value_changed(GtkWidget *widget, gpointer user_data)
 {
-	if(!info->status_lock && !info->uc.priout_lock)
-	if( is_button_toggled( "priout_ratio" ))
-		atom_aspect_ratio( "priout_height", 1 );
+	if(!info->status_lock && !info->uc.priout_lock) {
+		if( is_button_toggled( "priout_ratio" ))
+			atom_aspect_ratio( "priout_height", 1 );
+	}
 }
 void	on_priout_height_value_changed(GtkWidget *widget, gpointer user_data)
 {
-	if(!info->status_lock && !info->uc.priout_lock)
-	if( is_button_toggled( "priout_ratio" ))
-		atom_aspect_ratio( "priout_width", 0 );
+	if(!info->status_lock && !info->uc.priout_lock) {
+		if( is_button_toggled( "priout_ratio" ))
+			atom_aspect_ratio( "priout_width", 0 );
+	}
 }
 static void request_sdl_window_geometry(void)
 {
@@ -7027,10 +7024,12 @@ void on_report_a_bug_activate(GtkWidget *w, gpointer user_data )
 }
 
 void on_donate_activate( GtkWidget *w, gpointer user_data ) {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 void	on_curve_togglerun_toggled(GtkWidget *widget , gpointer user_data)
 {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 void	on_stream_length_value_changed( GtkWidget *widget, gpointer user_data)
@@ -8371,7 +8370,6 @@ static void set_marker_span_centered(GtkWidget *tl, gint new_span)
 	gint nframes = (gint) llround(len);
 	gint in_f;
 	gint out_f;
-	gint old_span;
 	gint center2;
 	gint new_in;
 	gint new_out;
@@ -8387,10 +8385,6 @@ static void set_marker_span_centered(GtkWidget *tl, gint new_span)
 		in_f = out_f;
 		out_f = tmp;
 	}
-
-	old_span = out_f - in_f + 1;
-	if (old_span < 1)
-		old_span = 1;
 
 	if (new_span < 1)
 		new_span = 1;
@@ -8626,8 +8620,7 @@ void 	on_button_sdlclose_clicked(GtkWidget *w, gpointer user_data)
 
 void	on_quicklaunch_clicked(GtkWidget *widget, gpointer user_data)
 {
-
-
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 gboolean on_inputstream_window_delete_event(GtkWidget *w, GdkEvent *event, gpointer user_data)
@@ -8860,6 +8853,7 @@ void	on_image_effects_toggled(GtkWidget *w, gpointer user_data)
 
 void	on_filter_effects_activate(GtkWidget *widget, gpointer user_data)
 {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 void	on_filter_effects_changed( GtkWidget *w, effectlist_data *user_data)
@@ -8880,7 +8874,7 @@ void	on_filter_effects_changed( GtkWidget *w, effectlist_data *user_data)
 			}
 			user_data->filter_string = NULL;
 		} else {
-			vj_msg(VEEJAY_MSG_DEBUG, "");
+			vj_msg(VEEJAY_MSG_DEBUG, "%s", "");
 
 			gtk_tree_model_filter_refilter (user_data->stores[0].filtered);
 			gtk_tree_model_filter_refilter (user_data->stores[1].filtered);
@@ -8936,17 +8930,17 @@ void		on_previewtoggle_toggled(GtkWidget *w, gpointer user_data)
 
 void		on_previewspeed_value_changed( GtkWidget *widget, gpointer user_data)
 {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
-void		on_previewscale_value_changed( GtkWidget *widget, gpointer user_data)
-{
-}
 
 void		on_preview_width_value_changed( GtkWidget *w, gpointer user_data)
 {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 void		on_preview_height_value_changed( GtkWidget *w, gpointer user_data)
 {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 void	on_mt_new_activate( GtkWidget *w, gpointer user_data)
@@ -9009,15 +9003,6 @@ void	on_mt_sync_next_clicked( GtkWidget *w, gpointer user_data)
 	multitrack_sync_simple_cmd( info->mt, VIMS_VIDEO_SKIP_FRAME, 0 );
 }
 
-void	on_delete1_activate(GtkWidget *w, gpointer user_data)
-{
-}
-void	on_new_source1_activate( GtkWidget *w , gpointer data )
-{
-}
-void	on_add_file1_activate(GtkWidget *w, gpointer user_data)
-{
-}
 
 
 void curve_toggleentry_activate(int selected_chain_entry, int active);
@@ -9450,15 +9435,6 @@ void	on_button_fx_copy_clicked(GtkWidget *w, gpointer user_data)
 
 	last_clipboard = c;
 }
-void	on_copy1_activate( GtkWidget *w, gpointer user_data)
-{
-}
-void	on_new_color1_activate(GtkWidget *w , gpointer user_data)
-{
-}
-void	on_delete2_activate( GtkWidget *w, gpointer user_data)
-{
-}
 void
 on_spin_samplebank_select_value_changed
                                         (GtkSpinButton   *spinbutton,
@@ -9863,10 +9839,12 @@ void on_button_offline_start_sample_clicked(GtkWidget *widget, gpointer user_dat
 
 void on_spin_bufferedstreamid_value_changed(GtkWidget *widget, gpointer user_data)
 {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 void on_spin_bufferedstreamlength_value_changed(GtkWidget *widget, gpointer user_data)
 {
+	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
 static int record_audio_source_enable_external_provider(void)

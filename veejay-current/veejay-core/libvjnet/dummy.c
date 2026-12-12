@@ -24,6 +24,7 @@
 */
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "vj-server.h"
 
 int main( int argc, char *argv[] )
@@ -85,7 +86,8 @@ int main( int argc, char *argv[] )
 			
 	}
 
-	usleep(40000);
+	const struct timespec frame_wait = { 0, 40000000L };
+	nanosleep(&frame_wait, NULL);
 	}  
 	vj_server_shutdown( s );
 

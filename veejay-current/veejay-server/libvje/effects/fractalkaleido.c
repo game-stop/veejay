@@ -314,9 +314,6 @@ static inline int fk_wrap_index(float tx, float ty, float inv_w, float inv_h, in
     int sx;
     int sy;
 
-    tilex -= negx;
-    tiley -= negy;
-
     fx += (float)negx;
     fy += (float)negy;
 
@@ -423,9 +420,6 @@ static void fractalkaleido_apply1_twistinversion(void *ptr, VJFrame *frame, int 
 
             int negx = (u_wrap < 0.0f) & (fx != 0.0f);
             int negy = (v_wrap < 0.0f) & (fy != 0.0f);
-
-            tilex -= negx;
-            tiley -= negy;
 
             fx += (float)negx;
             fy += (float)negy;
@@ -544,9 +538,6 @@ static void fractalkaleido_apply1(void *ptr, VJFrame *frame, int *args, float ba
 
             int negx = (u_wrap < 0.0f) & (fx != 0.0f);
             int negy = (v_wrap < 0.0f) & (fy != 0.0f);
-
-            tilex -= negx;
-            tiley -= negy;
 
             fx += (float)negx;
             fy += (float)negy;
@@ -677,9 +668,6 @@ static void fractalkaleido_apply1_segcouple(void *ptr, VJFrame *frame, int *args
             int negx = (u_wrap < 0.0f) & (fx != 0.0f);
             int negy = (v_wrap < 0.0f) & (fy != 0.0f);
 
-            tilex -= negx;
-            tiley -= negy;
-
             fx += (float)negx;
             fy += (float)negy;
 
@@ -801,9 +789,6 @@ static void fractalkaleido_apply1_vortex(void *ptr, VJFrame *frame, int *args, f
             int negx = (u_wrap < 0.0f) & (fx != 0.0f);
             int negy = (v_wrap < 0.0f) & (fy != 0.0f);
 
-            tilex -= negx;
-            tiley -= negy;
-
             fx += (float)negx;
             fy += (float)negy;
 
@@ -922,9 +907,6 @@ static void fractalkaleido_apply1_wave(void *ptr, VJFrame *frame, int *args, flo
 
             int negx = (u_wrap < 0.0f) & (fx != 0.0f);
             int negy = (v_wrap < 0.0f) & (fy != 0.0f);
-
-            tilex -= negx;
-            tiley -= negy;
 
             fx += (float)negx;
             fy += (float)negy;

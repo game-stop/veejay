@@ -453,14 +453,12 @@ static int vevo_property_exists( vevo_port_t *p, const char *key)
 
     ukey_t hash_key = hash_key_code(key);
 	if (!port->table) {
-		vevo_property_t *node = NULL;
-		if ((node = prop_node_get(port, hash_key)) != NULL) 
+		if (prop_node_get(port, hash_key) != NULL)
 			return 1;
-    	} else {
-		hnode_t *node = NULL;
-		if ((node = property_exists(port, hash_key)) != NULL) 
+	} else {
+		if (property_exists(port, hash_key) != NULL)
 			return 1;
-	}    	
+	}
 	return 0;
 }
 
@@ -1586,7 +1584,7 @@ int	vevo_union_ports( void *port_a, void *port_b, int filter_type )
    __vevo_port_t *B = (__vevo_port_t *) port_b;
 
    if(!A || !B )
-  	return 1;
+      return 1;
 
    char **Ea = vevo_list_properties( port_a );
    int i;
@@ -1620,7 +1618,7 @@ int	vevo_special_union_ports( void *port_a, void *port_b )
    __vevo_port_t *B = (__vevo_port_t *) port_b;
 
    if(!A || !B )
-  	return 0;
+      return 0;
 
 	// port_a contains only slots
    
@@ -2045,21 +2043,23 @@ int	vevo_sscanf_property( vevo_port_t *port, const char *s)
 
 	void *ptr = NULL;
 	if( n > 0 )
-	switch( format[0] )
 	{
-		case 'd':
-			ptr = &(i32_val[0]);
-			break;
-		case 'D':
-			ptr = &(i64_val[0]);
-			break;
-		case 'g':
-			ptr = &(dbl_val[0]);
-			break;
-		case 's':
-			ptr = &(str_val[0]);
-			break;
-	}	
+		switch( format[0] )
+		{
+			case 'd':
+				ptr = &(i32_val[0]);
+				break;
+			case 'D':
+				ptr = &(i64_val[0]);
+				break;
+			case 'g':
+				ptr = &(dbl_val[0]);
+				break;
+			case 's':
+				ptr = &(str_val[0]);
+				break;
+		}
+	}
 	
 	int error = 0;
 

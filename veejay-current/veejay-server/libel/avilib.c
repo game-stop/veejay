@@ -442,8 +442,9 @@ static int avi_add_odml_index_entry(avi_t *AVI, unsigned char *tag, long flags, 
     if (video) {
 
 	if (!AVI->video_superindex) {
-	    if (avi_init_super_index(AVI, (unsigned char*) "ix00", &AVI->video_superindex) < 0) return -1;
-             AVI->video_superindex->nEntriesInUse++;
+	    if (avi_init_super_index(AVI, (unsigned char*) "ix00", &AVI->video_superindex) < 0)
+		return -1;
+	    AVI->video_superindex->nEntriesInUse++;
 	    cur_std_idx = AVI->video_superindex->nEntriesInUse-1;
 
 	    if (avi_add_std_index (AVI, (unsigned char*) "ix00", (unsigned char*) "00db", AVI->video_superindex->stdindex[ cur_std_idx ]) < 0) 
@@ -1947,7 +1948,7 @@ int AVI_close(avi_t *AVI)
 
    /* Even if there happened an error, we first clean up */
    if( AVI->mmap_region )
-	  mmap_free( AVI->mmap_region );
+      mmap_free( AVI->mmap_region );
 
    if (AVI->comment_fd>0)
        close(AVI->comment_fd);
@@ -3545,7 +3546,6 @@ long AVI_read_audio(avi_t *AVI,unsigned char *audbuf, long bytes)
    }
    while(bytes>0)
    {
-       off_t ret;
       left = AVI->track[AVI->aptr].audio_index[AVI->track[AVI->aptr].audio_posc].len - AVI->track[AVI->aptr].audio_posb;
       if(left==0)
       {
@@ -3571,7 +3571,7 @@ long AVI_read_audio(avi_t *AVI,unsigned char *audbuf, long bytes)
 		AVI_errno = AVI_ERR_READ;
 		return -1;
 	}
-      if ( (ret = avi_read(AVI->fdes,audbuf+nr,todo)) != todo)
+      if ( avi_read(AVI->fdes,audbuf+nr,todo) != todo)
       {
          AVI_errno = AVI_ERR_READ;
          return -1;

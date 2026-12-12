@@ -223,6 +223,8 @@ static void multitrack_sync_main_preview_toggle(multitracker_t *mt,
     vj_gui_sync_preview_toggle(enabled);
 }
 
+static void status_print(multitracker_t *mt, const char format[], ...) G_GNUC_PRINTF(2, 3);
+
 static void status_print(multitracker_t *mt, const char format[], ...)
 {
     char buf[1024];

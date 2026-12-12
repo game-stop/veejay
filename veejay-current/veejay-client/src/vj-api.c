@@ -2203,10 +2203,10 @@ static int edit_list_attached_source_id = -1;
 static int get_slider_val(const char *name);
 static int fx_slider_param_value(GtkWidget *w);
 static int get_slider_val2(GtkWidget *w);
-void vj_msg(int type, const char format[], ...);
+void vj_msg(int type, const char format[], ...) G_GNUC_PRINTF(2, 3);
 
 void msg_vims(char *message);
-static void multi_vims(int id, const char format[],...);
+static void multi_vims(int id, const char format[],...) G_GNUC_PRINTF(2, 3);
 static void single_vims(int id);
 static int vj_kf_timeline_length(void);
 static int vj_kf_timeline_position(void);
@@ -4590,7 +4590,7 @@ static void scan_devices( const char *name)
     {
         char tmp[4];
 
-        gchar *name = NULL;
+        gchar *dev_name = NULL;
         gdouble gchannel = 1.0;
         gchar *loca = NULL;
 
@@ -4606,12 +4606,12 @@ static void scan_devices( const char *name)
             veejay_msg(VEEJAY_MSG_ERROR, "Reading name of capture device" );
             break;
         }
-        name = strndup( ptr + offset, name_len );
+        dev_name = strndup( ptr + offset, name_len );
         offset += name_len;
         if( offset + 3 > len )
         {
             veejay_msg(VEEJAY_MSG_ERROR, "Reading location of capture device");
-            free(name);
+            free(dev_name);
             break;
         }
         memcpy( tmp, ptr + offset, 3 );
@@ -4622,12 +4622,12 @@ static void scan_devices( const char *name)
         if( loc_len <= 0 || loc_len > len - offset )
         {
             veejay_msg(VEEJAY_MSG_ERROR, "Reading location of capture device");
-            free(name);
+            free(dev_name);
             break;
         }
         loca = strndup( ptr + offset, loc_len );
         offset += loc_len;
-        gchar *thename = _utf8str( name );
+        gchar *thename = _utf8str( dev_name );
         gchar *theloca = _utf8str( loca );
 
         gtk_list_store_append( store, &iter);
@@ -4642,7 +4642,7 @@ static void scan_devices( const char *name)
         g_free(theloca);
 
         free(loca);
-        free(name);
+        free(dev_name);
         i ++;
     }
     free(text);
@@ -4677,7 +4677,7 @@ static void scan_generators( const char *name)
     {
         char tmp[4];
 
-        gchar *name = NULL;
+        gchar *gen_name = NULL;
         gint name_len=0;
 
         strncpy(tmp,ptr+offset,3);
@@ -4689,16 +4689,16 @@ static void scan_generators( const char *name)
             veejay_msg(VEEJAY_MSG_ERROR, "Reading name of generator: '%s'",ptr+offset );
             return;
         }
-        name = strndup( ptr + offset, name_len );
+        gen_name = strndup( ptr + offset, name_len );
         offset += name_len;
-        gchar *thename = _utf8str( name );
+        gchar *thename = _utf8str( gen_name );
 
         gtk_list_store_append( store, &iter);
         gtk_list_store_set(store, &iter,0,thename,-1);
 
         g_free(thename);
 
-        free(name);
+        free(gen_name);
         i ++;
     }
     free(text);
@@ -5614,18 +5614,18 @@ effect_constr* _effect_new( char *effect_line )
 
     for(p=0; p < ec->num_arg; p++)
     {
-        int len = 0;
+        int param_len = 0;
         int n = sscanf(effect_line+offset,"%06d%06d%06d%03d",
-            &(ec->min[p]), &(ec->max[p]),&(ec->defaults[p]),&len );
+            &(ec->min[p]), &(ec->max[p]),&(ec->defaults[p]),&param_len );
         if( n != 4 )
         {
             veejay_msg(VEEJAY_MSG_ERROR,"Parse error in FX '%s' arguments", ec->description);
             free(ec);
             return NULL;
         }
-        ec->param_description[p] = (char*) vj_calloc(sizeof(char) * (len+1) );
-        strncpy( ec->param_description[p], effect_line + offset + 6 + 6 + 6 + 3, len );
-        offset += 21 + len;
+        ec->param_description[p] = (char*) vj_calloc(sizeof(char) * (param_len+1) );
+        strncpy( ec->param_description[p], effect_line + offset + 6 + 6 + 6 + 3, param_len );
+        offset += 21 + param_len;
 
         if(ec->summary_version >= UI_VJE_SUMMARY_VERSION_WITH_BEAT_HINTS)
         {
@@ -9482,7 +9482,7 @@ static Gtk3CurveType vj_kf_selected_curve_type_from_ui(void)
 
 static void vj_kf_set_curve_type_button_locked(Gtk3CurveType curve_type)
 {
-    GtkWidget *button = widget_cache[WIDGET_CURVE_TYPELINEAR];
+    GtkWidget *button;
     int old_lock = info->status_lock;
 
     switch(curve_type) {
@@ -11019,11 +11019,7 @@ static void update_current_slot(int *history, int pm, int last_pm) {
 
         if (update)
         {
-            const gint sample_start = info->status_tokens[SAMPLE_START];
-            const gint sample_end   = info->status_tokens[SAMPLE_END];
-            const gint sample_len   = MAX(1, sample_end - sample_start + 1);
-
-            gint speed = info->status_tokens[SAMPLE_SPEED];
+            speed = info->status_tokens[SAMPLE_SPEED];
 
             if(speed < 0) info->play_direction = -1;
             else if(speed > 0) info->play_direction = 1;
@@ -15559,6 +15555,7 @@ void vj_gui_vims_execute_selected(void)
     }
     else if(vims_action_selection_get(&event_id, NULL, NULL, &args, &bundle, NULL))
     {
+        /* event_id, args and bundle are filled in by the action selection. */
     }
     else if(vims_namespace_selection_get(&event_id, NULL, &params))
     {
@@ -15707,9 +15704,9 @@ void on_stream_color_changed(GtkColorSelection *colorsel, gpointer user_data)
     if(!info->status_lock && info->selected_slot)
     {
         GdkColor current_color;
-        GtkWidget *colorsel = glade_xml_get_widget_(info->main_window,
-                                                    "colorselection" );
-        gtk_color_selection_get_current_color(GTK_COLOR_SELECTION( colorsel ),
+        GtkWidget *sel_widget = glade_xml_get_widget_(info->main_window,
+                                                      "colorselection" );
+        gtk_color_selection_get_current_color(GTK_COLOR_SELECTION( sel_widget ),
                                               &current_color );
 
         gint red = current_color.red / 255.0;
@@ -15738,9 +15735,9 @@ void on_rgbkey_color_changed(GtkColorSelection *colorsel, gpointer user_data)
     if(!info->entry_lock)
     {
         GdkColor current_color;
-        GtkWidget *colorsel = glade_xml_get_widget_(info->main_window,
-                                                    "rgbkey" );
-        gtk_color_selection_get_current_color(GTK_COLOR_SELECTION( colorsel ),
+        GtkWidget *sel_widget = glade_xml_get_widget_(info->main_window,
+                                                      "rgbkey" );
+        gtk_color_selection_get_current_color(GTK_COLOR_SELECTION( sel_widget ),
                                               &current_color );
 
 
@@ -25818,11 +25815,7 @@ static void init_window_configuration_menu(void)
     }
 
     layout_menu = GTK_IS_MENU_ITEM(layout_item) ? gtk_menu_item_get_submenu(GTK_MENU_ITEM(layout_item)) : NULL;
-    if(!layout_menu) {
-        layout_menu = gtk_menu_new();
-        gtk_menu_item_set_submenu(GTK_MENU_ITEM(layout_item), layout_menu);
-    }
-    else if(!GTK_IS_MENU_SHELL(layout_menu)) {
+    if(!layout_menu || !GTK_IS_MENU_SHELL(layout_menu)) {
         layout_menu = gtk_menu_new();
         gtk_menu_item_set_submenu(GTK_MENU_ITEM(layout_item), layout_menu);
     }
@@ -26168,10 +26161,10 @@ void vj_gui_init(const char *glade_file,
     }
     gui->sample_banks = vj_calloc(sizeof(sample_bank_t*) * NUM_BANKS);
 
-    for(int i = 0; i < NUM_BANKS; i++)
+    for(int bank = 0; bank < NUM_BANKS; bank++)
     {
-        gui->sample_banks[i] = vj_calloc(sizeof(sample_bank_t));
-        init_sample_bank(gui->sample_banks[i], i);
+        gui->sample_banks[bank] = vj_calloc(sizeof(sample_bank_t));
+        init_sample_bank(gui->sample_banks[bank], bank);
     }
     samplebank_update_offline_recorder_gadget();
 
@@ -26294,8 +26287,8 @@ void vj_gui_init(const char *glade_file,
                          NULL);
     }
 
-    for(int i = 0; preview_allocate_widgets[i] != NULL; i++) {
-        GtkWidget *w = glade_xml_get_widget_(info->main_window, preview_allocate_widgets[i]);
+    for(int pw_idx = 0; preview_allocate_widgets[pw_idx] != NULL; pw_idx++) {
+        GtkWidget *w = glade_xml_get_widget_(info->main_window, preview_allocate_widgets[pw_idx]);
         if(w)
             g_signal_connect(G_OBJECT(w), "size-allocate", G_CALLBACK(preview_area_size_allocate), NULL);
     }
@@ -26344,9 +26337,9 @@ void vj_gui_init(const char *glade_file,
 
     GtkWidget *shape_combo = widget_cache[WIDGET_CURVE_COMBO_ANIMATION];
 
-    for (int i = 0; i < FX_ANIM_SHAPE_MAX; i++)
+    for (int shape = 0; shape < FX_ANIM_SHAPE_MAX; shape++)
     {
-        gtk_combo_box_text_insert_text (GTK_COMBO_BOX_TEXT(shape_combo),i ,fx_anim_shape_map[i].description);
+        gtk_combo_box_text_insert_text (GTK_COMBO_BOX_TEXT(shape_combo),shape ,fx_anim_shape_map[shape].description);
     }
 
     if(GTK_IS_COMBO_BOX(shape_combo)) {

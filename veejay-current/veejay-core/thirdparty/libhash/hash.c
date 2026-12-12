@@ -27,10 +27,6 @@
 #define HASH_IMPLEMENTATION
 #include "hash.h"
 
-#ifdef KAZLIB_RCSID
-static const char rcsid[] = "$Id: hash.c,v 1.36.2.11 2000/11/13 01:36:45 kaz Exp $";
-#endif
-
 #define INIT_BITS	6
 #define INIT_SIZE	(1UL << (INIT_BITS))	/* must be power of two		*/
 #define INIT_MASK	((INIT_SIZE) - 1)
@@ -947,6 +943,7 @@ static hnode_t *new_node(void *c)
 
 static void del_node(hnode_t *n, void *c)
 {
+    /* nodes come from the static pool in new_node(); nothing to free */
 }
 
 int main(void)

@@ -7760,7 +7760,6 @@ void gvr_vims_pattern_view_update_playback(GtkWidget *widget,
     max_linear_delta = MAX(1, max_linear_delta);
 
     if(state->paused) {
-        source_delta = source_frame - state->source_frame;
         mapped_delta = frame - state->frame;
 
         if(state->seeked_while_paused) {

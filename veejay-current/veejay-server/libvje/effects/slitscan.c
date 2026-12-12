@@ -1587,7 +1587,6 @@ void slitscan_apply(void *ptr, VJFrame *frame, int *args)
     }
 
     amount = ss_clampi((int)(s->sm_amount + 0.5f), 0, 100);
-    depth = ss_clampi((int)(s->sm_depth + 0.5f), 1, s->history_capacity);
     source_gain = ss_clampi((int)(s->sm_source_gain + 0.5f), 0, 100);
     motion = ss_clampi((int)(s->sm_motion + 0.5f), 0, 100);
     time_offset = ss_clampi((int)(s->sm_time_offset + 0.5f), 0, 1000);

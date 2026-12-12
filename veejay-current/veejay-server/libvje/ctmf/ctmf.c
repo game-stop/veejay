@@ -111,12 +111,16 @@ typedef struct align(16)
  * histogram \a h for pixel value \a x. It takes care of handling both levels.
  */
 #define HOP(h,x,op) \
-    h.coarse[x>>4] op; \
-    *((uint16_t*) h.fine + x) op;
+    do { \
+        h.coarse[x>>4] op; \
+        *((uint16_t*) h.fine + x) op; \
+    } while(0)
 
 #define COP(c,j,x,op) \
-    h_coarse[ 16*(n*c+j) + (x>>4) ] op; \
-    h_fine[ 16 * (n*(16*c+(x>>4)) + j) + (x & 0xF) ] op;
+    do { \
+        h_coarse[ 16*(n*c+j) + (x>>4) ] op; \
+        h_fine[ 16 * (n*(16*c+(x>>4)) + j) + (x & 0xF) ] op; \
+    } while(0)
 
 /**
  * Adds histograms \a x and \a y and stores the result in \a y. Makes use of

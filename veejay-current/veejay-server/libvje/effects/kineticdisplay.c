@@ -771,7 +771,7 @@ static void kd_render_cells(kinetic_t *k, VJFrame *frame, int cell_size, int amo
                             const int right = left + open;
 
                             if(open > 0 && lx >= left && lx < right) {
-                                int shade = lit;
+                                int shade;
 
                                 if(lx == left || lx == right - 1) {
                                     shade = dark;

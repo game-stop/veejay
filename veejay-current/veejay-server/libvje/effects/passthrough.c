@@ -35,7 +35,8 @@ vj_effect *passthrough_init(int width, int height)
 
 void passthrough_apply( VJFrame *frame, VJFrame *frame2 )
 {
-
+    /* Intentionally empty: this effect only exposes channel B to the
+     * chain fader; the frame is passed through unchanged. */
 }
 
 

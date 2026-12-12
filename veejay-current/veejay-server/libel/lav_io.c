@@ -923,7 +923,7 @@ int lav_read_frame(lav_file_t *lav_file, uint8_t *vidbuf)
     //}
 #ifdef USE_GDK_PIXBUF
     if(lav_file->format == 'x')
-    return -1;
+        return -1;
 #endif
 #ifdef HAVE_LIBQUICKTIME
     if(lav_file->format == 'q'|| lav_file->format == 'Q')
@@ -1029,24 +1029,22 @@ int lav_read_audio(lav_file_t *lav_file, uint8_t *audbuf, long samps)
            goto out;
         /* Interleave the channels of audio into the one buffer provided */
         for (i =0; i < res; i++)
-            {
-                for (j = 0; j < channels; j++)
+        {
+            for (j = 0; j < channels; j++)
                 qt_audio[(channels*i) + j] = qt_audion[j][i];
-            }
+        }
 
-            if (lav_detect_endian())
+        if (lav_detect_endian())
+        {
+            i= 0;
+            while (i < (2*res) )
             {
-                i= 0;
-                while (i < (2*res) )
-                {
-                    b0 = 0;
-                        b1 = 0; 
-                        b0 = (qt_audio[i] & 0x00FF);
-                        b1 =  (qt_audio[i] & 0xFF00) >> 8;
-                        qt_audio[i] = (b0 <<8) + b1;
-                        i = i +1;
-                    } 
-                }
+                b0 = (qt_audio[i] & 0x00FF);
+                b1 =  (qt_audio[i] & 0xFF00) >> 8;
+                qt_audio[i] = (b0 <<8) + b1;
+                i = i +1;
+            }
+        }
 out:
         for (j = 0; j < channels; j++)
                     free(qt_audion[j]);

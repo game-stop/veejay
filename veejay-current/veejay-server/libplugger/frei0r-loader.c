@@ -899,6 +899,7 @@ void	frei0r_plug_deinit( void *plugin )
 
 void	frei0r_destroy(void)
 {
+	/* nothing global to release: plugin instances are freed in frei0r_plug_deinit / frei0r_plug_free */
 }
 
 static void *frei0r_get_scaler(VJFrame *src, VJFrame *dst) {

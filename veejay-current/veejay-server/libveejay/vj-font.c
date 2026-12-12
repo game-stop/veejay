@@ -625,12 +625,12 @@ void    vj_font_xml_unpack( xmlDocPtr doc, xmlNodePtr node, void *font )
 void    vj_font_xml_pack( xmlNodePtr node, void *font )
 {
     vj_font_t *ff = (vj_font_t*) font;
-        if(ff == NULL )
+    if(ff == NULL )
         return;
 
     char **items = vevo_list_properties ( ff->dictionary );
-        if(!items)
-                return;
+    if(!items)
+        return;
 
     char buf[100];
     int i;
@@ -2110,7 +2110,6 @@ static void vj_font_text_osd_render(vj_font_t *f, void *_picture, int x, int y)
             if (cur_x > max_line_width) max_line_width = cur_x;
             cur_x = 0;
             line_count++;
-            prev_c = 0;
         }
 
         cur_x += adv;

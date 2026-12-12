@@ -165,18 +165,6 @@ vj_effect *picinpic_init(int width, int height)
         "Y offset"
     );
 
-    int w_hi = width >> 1;
-    int h_hi = height >> 1;
-
-    if(w_hi < 8)
-        w_hi = 8;
-    if(h_hi < 8)
-        h_hi = 8;
-    if(w_hi > 360)
-        w_hi = 360;
-    if(h_hi > 288)
-        h_hi = 288;
-
     {
         const vj_beat_param_hint_t beat_hints[] = {
             VJ_BEAT_HINT_V2(VJ_BEAT_WINDOW_RADIUS, VJ_BEAT_F_REJECT | VJ_BEAT_F_STRUCTURAL | VJ_BEAT_F_REBUILDS_STATE, VJ_BEAT_SRC_NONE, VJ_BEAT_OP_NONE, VJ_BEAT_POLARITY_POSITIVE, VJ_BEAT_CURVE_LINEAR, VJ_BEAT_SOFT_UNSET, VJ_BEAT_SOFT_UNSET, 0, 0, 0, 0, 0, 0, 0, VJ_BEAT_COST_STRUCTURAL, -1000, 0, 0, VJ_BEAT_GROUP_NONE, 0),

@@ -155,13 +155,6 @@ int deinit_instance(livido_port_t *my_instance)
     return LIVIDO_NO_ERROR;
 }
 
-static inline int wrap_fast(int v, int max)
-{
-    if (v >= max) return v - max;
-    if (v < 0)    return v + max;
-    return v;
-}
-
 int process_instance(livido_port_t *my_instance, double timecode)
 {
     uint8_t *A[4] = {0};

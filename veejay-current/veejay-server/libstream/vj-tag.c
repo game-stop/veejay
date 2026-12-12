@@ -1123,6 +1123,7 @@ int vj_tag_init(int width, int height, int pix_fmt, int video_driver)
 
 void vj_tag_record_init(int w, int h)
 {
+    /* stream recorders are set up per stream when recording starts; nothing to prepare here */
 }
 
 static vj_tag *vj_tag_clone_root(int which_id)
@@ -1263,11 +1264,11 @@ static int _vj_tag_new_picture( vj_tag *tag, int stream_nr, int width, int heigh
 int _vj_tag_new_yuv4mpeg(vj_tag * tag, int stream_nr, int w, int h, float fps)
 {
     if (stream_nr < 0 || stream_nr > VJ_TAG_MAX_STREAM_IN)
-    return 0;
+        return 0;
     vj_tag_input->stream[stream_nr] = vj_yuv4mpeg_alloc(w, h, fps, _tag_info->pixel_format);
 
     if(vj_tag_input->stream[stream_nr] == NULL) 
-    return 0;
+        return 0;
 
     if(vj_yuv_stream_start_read(vj_tag_input->stream[stream_nr],tag->source_name,w,h ) != 0 )
     {
@@ -1456,7 +1457,7 @@ int vj_tag_set_stream_color(int t1, int r, int g, int b)
 {
     vj_tag *tag = vj_tag_get(t1);
     if(!tag)
-    return 0;
+        return 0;
     
     tag->color_r = r;
     tag->color_g = g;
@@ -1475,9 +1476,9 @@ int vj_tag_get_stream_color(int t1, int *r, int *g, int *b )
 {
     vj_tag *tag = vj_tag_get(t1);
     if(!tag)
-    return 0;
+        return 0;
     if(tag->source_type != VJ_TAG_TYPE_COLOR)
-    return 0;
+        return 0;
 
     *r = tag->color_r;
     *g = tag->color_g;
@@ -2324,9 +2325,9 @@ void *vj_tag_get_plugin(int t1, int position, void *instance)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return NULL;
+        return NULL;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return NULL;
+        return NULL;
 
     if( instance != NULL )
         tag->effect_chain[position]->fx_instance = instance;
@@ -3071,49 +3072,49 @@ int vj_tag_chain_free(int t1, int global)
 
 int vj_tag_chain_reset_kf( int s1, int entry )
 {
-   vj_tag *tag = vj_tag_get(s1);
-   if (!tag) return -1;
+    vj_tag *tag = vj_tag_get(s1);
+    if (!tag) return -1;
     if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
         return -1;
-   tag->effect_chain[entry]->kf_status = 0;
-   tag->effect_chain[entry]->kf_type = 0;
-   if(tag->effect_chain[entry]->kf)
-     vpf( tag->effect_chain[entry]->kf);
-   tag->effect_chain[entry]->kf = vpn( VEVO_ANONYMOUS_PORT );
-   return 1;    
+    tag->effect_chain[entry]->kf_status = 0;
+    tag->effect_chain[entry]->kf_type = 0;
+    if(tag->effect_chain[entry]->kf)
+        vpf( tag->effect_chain[entry]->kf);
+    tag->effect_chain[entry]->kf = vpn( VEVO_ANONYMOUS_PORT );
+    return 1;
 }
 
 int vj_tag_get_kf_status(int s1, int entry, int *type )
 {
-   vj_tag *tag = vj_tag_get(s1);
-   if (!tag)
-    return 0;
+    vj_tag *tag = vj_tag_get(s1);
+    if (!tag)
+        return 0;
     if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
         return 0;
-   if(type != NULL)
-       *type = tag->effect_chain[entry]->kf_type;
+    if(type != NULL)
+        *type = tag->effect_chain[entry]->kf_type;
 
    return tag->effect_chain[entry]->kf_status;
 }
 
 void    vj_tag_set_kf_type(int s1, int entry, int type )
 {
-   vj_tag *tag = vj_tag_get(s1);
-   if (!tag)
-    return;
+    vj_tag *tag = vj_tag_get(s1);
+    if (!tag)
+        return;
     if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
         return;
-   tag->effect_chain[entry]->kf_type = type;
+    tag->effect_chain[entry]->kf_type = type;
 }
 
 int vj_tag_chain_set_kf_status( int s1, int entry, int status )
 {
-   vj_tag *tag = vj_tag_get(s1);
-   if (!tag) return -1;
+    vj_tag *tag = vj_tag_get(s1);
+    if (!tag) return -1;
     if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
         return -1;
-   tag->effect_chain[entry]->kf_status = status;
-   return 1;    
+    tag->effect_chain[entry]->kf_status = status;
+    return 1;
 }
 
 unsigned char *vj_tag_chain_get_kfs( int s1, int entry, int parameter_id, int *len )
@@ -3140,7 +3141,7 @@ void    *vj_tag_get_kf_port( int s1, int entry )
     if(!tag) return NULL;
     if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
         return NULL;
-        return tag->effect_chain[entry]->kf;
+    return tag->effect_chain[entry]->kf;
 }
 
 
@@ -3215,18 +3216,19 @@ int vj_tag_get_chain_status(int t1, int position)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     return tag->effect_chain[position]->e_flag;
 }
 
 int vj_tag_set_chain_status(int t1, int position, int status)
 {
     vj_tag *tag = vj_tag_get(t1);
-    
+    if (!tag)
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     tag->effect_chain[position]->e_flag = status;
     return 1;
 }
@@ -3265,11 +3267,11 @@ int vj_tag_get_effect_arg(int t1, int position, int argnr)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     if (argnr < 0 || argnr >= SAMPLE_MAX_PARAMETERS)
-    return -1;
+        return -1;
 
     return tag->effect_chain[position]->arg[argnr];
 }
@@ -3278,11 +3280,11 @@ int vj_tag_set_effect_arg(int t1, int position, int argnr, int value)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     if (argnr < 0 || argnr >= SAMPLE_MAX_PARAMETERS)
-    return -1;
+        return -1;
 
     tag->effect_chain[position]->arg[argnr] = value;
     return 1;
@@ -3292,7 +3294,7 @@ int vj_tag_get_type(int t1)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     return tag->source_type;
 }
 
@@ -3300,7 +3302,7 @@ int vj_tag_get_logical_index(int t1)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     return tag->index;
 }
 
@@ -3308,7 +3310,7 @@ int vj_tag_set_logical_index(int t1, int stream_nr)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     tag->index = stream_nr;
     return 1;
 }
@@ -3317,7 +3319,7 @@ int vj_tag_get_depth(int t1)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     return tag->index;
 }
 
@@ -3444,7 +3446,7 @@ int vj_tag_set_depth(int t1, int depth)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     tag->depth = depth;
     return 1;
 }
@@ -3455,7 +3457,7 @@ int vj_tag_set_active(int t1, int active)
     vj_tag *tag;
     tag  = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
 
     if(active == tag->active)
         return 1;
@@ -3501,7 +3503,7 @@ int vj_tag_get_active(int t1)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     return tag->active;
 }
 
@@ -3550,9 +3552,9 @@ int vj_tag_set_chain_channel(int t1, int position, int channel)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
 
     if( tag->effect_chain[position]->source_type == 1 && 
     vj_tag_get_active( tag->effect_chain[position]->channel ) && 
@@ -3571,9 +3573,9 @@ int vj_tag_get_chain_channel(int t1, int position)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     return tag->effect_chain[position]->channel;
 }
 int vj_tag_set_chain_source(int t1, int position, int source)
@@ -3599,9 +3601,9 @@ int vj_tag_get_chain_source(int t1, int position)
 {
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     return tag->effect_chain[position]->source_type;
 }
 
@@ -3610,7 +3612,7 @@ int vj_tag_chain_size(int t1)
     int i;
     vj_tag *tag = vj_tag_get(t1);
     if (!tag)
-    return -1;
+        return -1;
     for (i = SAMPLE_MAX_EFFECTS - 1; i != 0; i--) {
     if (tag->effect_chain[i]->effect_id != -1)
         return i;
@@ -4199,7 +4201,7 @@ int vj_tag_sprint_status( int tag_id,int tag_count, int samples,int cache,int sa
     vj_tag *tag;
     tag = vj_tag_get(tag_id);
     if(!tag)
-    return 0;
+        return 0;
 
     int e_a, e_d, e_s;
     //@ issue #60
@@ -4438,6 +4440,7 @@ static void tagParseEffects(xmlDocPtr doc, xmlNodePtr cur, vj_tag *tag, int iden
 
 static void tagParseCalibration( xmlDocPtr doc, xmlNodePtr cur, int dst_sample , void *vp)
 {
+    /* calibration data is not restored from stream lists; the element is accepted and ignored */
 }
 static void tag_copy_rec_info(vj_tag *target, vj_tag *source) {
     target->encoder_active = source->encoder_active;

@@ -239,8 +239,9 @@ static void buffer_store_slot_data(buffer_slot_t *slot, VJFrame *frame)
         }
 #pragma omp section
         {
-            if(has_alpha)
-            veejay_memcpy(slot->frame.data[3], frame->data[3], frame->len);
+            if(has_alpha) {
+                veejay_memcpy(slot->frame.data[3], frame->data[3], frame->len);
+            }
         }
     }
 }
@@ -317,8 +318,9 @@ static void buffer_copy_slot(buffer_slot_t *slot, VJFrame *dst)
         }
 #pragma omp section
         {
-            if(dst->data[3] && src->data[3])
-            veejay_memcpy(dst->data[3], src->data[3], src->len);
+            if(dst->data[3] && src->data[3]) {
+                veejay_memcpy(dst->data[3], src->data[3], src->len);
+            }
         }
     }
 }
@@ -407,8 +409,9 @@ static void buffer_black(VJFrame *frame)
             }
 #pragma omp section
             {
-                if(frame->data[3])
-                veejay_memset(frame->data[3], 0, frame->len);
+                if(frame->data[3]) {
+                    veejay_memset(frame->data[3], 0, frame->len);
+                }
             }
         }
 }

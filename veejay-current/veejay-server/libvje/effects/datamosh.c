@@ -693,7 +693,7 @@ void datamosh_apply(void *ptr, VJFrame *frame, int *args)
 
     const int w = frame->width;
     const int h = frame->height;
-    const int len = w * h;;
+    const int len = w * h;
 
     uint8_t * restrict frame_y = frame->data[0];
     uint8_t * restrict frame_u = frame->data[1];

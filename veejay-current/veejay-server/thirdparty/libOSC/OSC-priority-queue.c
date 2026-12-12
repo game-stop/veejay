@@ -142,4 +142,5 @@ void OSCQueueRemoveCurrentScanItem(OSCQueue q) {
 }
 
 void CheckWholeQueue(void) {
+    /* debugging hook from the original libOSC; queue consistency checks are not compiled in */
 }

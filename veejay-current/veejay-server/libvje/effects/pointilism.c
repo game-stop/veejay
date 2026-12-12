@@ -101,7 +101,6 @@ vj_effect *pointilism_init(int w, int h)
     vje_build_value_hint_list(ve->hints, ve->limits[1][P_LOOP], P_LOOP, "Off", "On");
     vje_build_value_hint_list(ve->hints, ve->limits[1][P_KEEP_ORIG], P_KEEP_ORIG, "Off", "On");
 
-;
     {
         const vj_beat_param_hint_t beat_hints[] = {
             VJ_BEAT_HINT_V2(VJ_BEAT_WINDOW_RADIUS, VJ_BEAT_F_CONTINUOUS | VJ_BEAT_F_DISCRETE | VJ_BEAT_F_NO_ZERO_CROSS, VJ_BEAT_SRC_SCRATCH_VELOCITY, VJ_BEAT_OP_MAP_RANGE, VJ_BEAT_POLARITY_POSITIVE, VJ_BEAT_CURVE_EASE_OUT, 1, 8, 72, 94, 16, 520, 0, 1, 120, VJ_BEAT_COST_MODERATE, 80, 1, 0, VJ_BEAT_GROUP_ASCENDING, 1),

@@ -3505,8 +3505,8 @@ void vj_perform_setup_transition(veejay_t *info,
             transition_length = max_seq_transition;
     }
 
-    long long start_tx = start;
-    long long end_tx   = end;
+    long long start_tx;
+    long long end_tx;
 
     if (speed < 0) {
         start_tx = start + transition_length;
@@ -6685,8 +6685,6 @@ int perform_slow_motion(
                                                      slice_count, cur_slice, cur_dir);
 
     double target_vel = nominal_target_vel;
-    double sync_bias = 0.0;
-    double sync_bias_raw = 0.0;
 
     int reset_head = 0;
     if (!posdata->scratch_initialized) {
@@ -6745,8 +6743,6 @@ int perform_slow_motion(
             if (fabs(posdata->scratch_sync_bias) < 0.000001)
                 posdata->scratch_sync_bias = 0.0;
 
-            sync_bias = 0.0;
-            sync_bias_raw = 0.0;
             target_vel = nominal_target_vel;
         } else {
             if (posdata->scratch_stable_blocks < 1000000)
@@ -6757,8 +6753,6 @@ int perform_slow_motion(
                 if (fabs(posdata->scratch_sync_bias) < 0.000001)
                     posdata->scratch_sync_bias = 0.0;
 
-                sync_bias = 0.0;
-                sync_bias_raw = 0.0;
                 target_vel = nominal_target_vel;
             } else {
                 const double abs_err = fabs(sync_err_now);
@@ -6789,21 +6783,18 @@ int perform_slow_motion(
                         max_bias = 0.0030;
                 }
 
-                sync_bias_raw = sync_err_now / leash_den;
-                sync_bias_raw = slow_motion_clampd(sync_bias_raw, -max_bias, max_bias);
+                const double sync_bias_raw =
+                    slow_motion_clampd(sync_err_now / leash_den, -max_bias, max_bias);
 
                 posdata->scratch_sync_bias +=
                     (sync_bias_raw - posdata->scratch_sync_bias) * leash_smooth;
-                sync_bias = posdata->scratch_sync_bias;
-                target_vel = nominal_target_vel + sync_bias;
+                target_vel = nominal_target_vel + posdata->scratch_sync_bias;
             }
         }
     } else {
         posdata->scratch_sync_bias = 0.0;
         posdata->scratch_sync_hold_blocks = 0;
         posdata->scratch_stable_blocks = 0;
-        sync_bias = 0.0;
-        sync_bias_raw = 0.0;
         target_vel = nominal_target_vel;
     }
 
@@ -9760,11 +9751,6 @@ static void vj_perform_track_align_observe_sync_epoch(veejay_t *info,
        p->track_align_last_sync_target_mode == target_mode &&
        p->track_align_last_sync_reset_seq == reset_seq)
         return;
-
-    if(p->track_align_last_sync_mode != -999 ||
-       p->track_align_last_sync_reset_seq != -1)
-    {
-    }
 
     p->track_align_last_sync_mode = sync_mode;
     p->track_align_last_sync_target_mode = target_mode;
@@ -13394,10 +13380,6 @@ static int vj_perform_runtime_slow_audio_chunk(veejay_t *info,
         return dst_samples;
     }
 
-    int target_frame_samples = slow_motion_frame_len_exact(el, target_frame, pred_len);
-    if (target_frame_samples < 1)
-        target_frame_samples = pred_len;
-
     int slice_count = vj_perform_runtime_sfd(info);
     int cur_slice = atomic_load_int(&settings->audio_slice);
     cur_slice = (cur_slice < 0) ? 0 : cur_slice;
@@ -14877,7 +14859,7 @@ static void vj_perform_track_align_wide_search(veejay_t *info,
                 retry_age = 0;
             p->track_align_last_wide_search_ms = now_ms - retry_age;
             if(p->track_align_last_wide_search_ms == 0)
-            (void)vj_perform_track_align_try_live_snap(info, p, el, &snap, now_ms, fps, "source-not-ready");
+                (void)vj_perform_track_align_try_live_snap(info, p, el, &snap, now_ms, fps, "source-not-ready");
             return;
         }
     }
@@ -14932,9 +14914,6 @@ static void vj_perform_track_align_wide_search(veejay_t *info,
         if(hint_delta != 0)
             hint_have = 1;
     }
-
-    if(hint_have || snap.track_align_locked)
-
 
     if(hint_have) {
         int hint_radius = (int)((fps * (double)VJ_TRACK_ALIGN_WIDE_HINT_RADIUS_MS / 1000.0) + 0.5);
@@ -15506,7 +15485,7 @@ static void vj_perform_track_align_wide_search(veejay_t *info,
                (bucket_score - runner_score) < VJ_TRACK_ALIGN_WIDE_BUCKET_DOMINANCE_SCORE)
             {
                 if(acquisition_live_far_conflict)
-                (void)vj_perform_track_align_try_live_snap(info, p, el, &snap, now_ms, fps, "wide-bucket-hold");
+                    (void)vj_perform_track_align_try_live_snap(info, p, el, &snap, now_ms, fps, "wide-bucket-hold");
                 return;
             }
 

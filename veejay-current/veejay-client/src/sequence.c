@@ -41,7 +41,7 @@
 #include "common.h"
 
 extern void reloaded_schedule_restart();
-extern void vj_msg(int type, const char format[], ...);
+extern void vj_msg(int type, const char format[], ...) G_GNUC_PRINTF(2, 3);
 extern void multitrack_cleanup_track( void *data, int track );
 extern void vj_gui_process_pattern_status(const int *tokens);
 
@@ -117,7 +117,7 @@ typedef struct
 #endif
 } veejay_preview_t;
 
-static int sendvims( vj_client *client, int vims_id, const char format[], ... );
+static int sendvims( vj_client *client, int vims_id, const char format[], ... ) G_GNUC_PRINTF(3, 4);
 static int recvvims( vj_client *client, gint header_len, gint *payload, guchar *buffer, size_t buffer_size, int *full_range );
 static int veejay_get_image_data(veejay_track_t *v, int width, int height, int alpha_only );
 static int track_find(  veejay_preview_t *vp );

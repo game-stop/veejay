@@ -203,12 +203,6 @@ static int midi_normalize_event(VjMidiEngine *engine,
                 out->type = VJ_MIDI_EVENT_NOTE_OFF;
             break;
         case SND_SEQ_EVENT_NOTEOFF:
-            out->channel = ev->data.note.channel;
-            out->control = ev->data.note.note;
-            out->value = ev->data.note.velocity;
-            out->value_min = 0;
-            out->value_max = 127;
-            break;
         case SND_SEQ_EVENT_KEYPRESS:
             out->channel = ev->data.note.channel;
             out->control = ev->data.note.note;

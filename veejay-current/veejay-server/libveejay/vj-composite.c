@@ -339,11 +339,7 @@ void	composite_process_divert( void *compiz,uint8_t *in[4], VJFrame *out, void *
 	if( vp1_active && which_vp == 2 ) {
 		vj_split_process( splitter, out );
 	}
-	else if( which_vp == 2 ) {
-		viewport_produce_full_img(c->vp1,c->proj_plane,out->data);
-		vj_split_process( splitter, out );
-	}
-	else if ( which_vp == 1 && !vp1_active ) {
+	else if( which_vp == 2 || ( which_vp == 1 && !vp1_active ) ) {
 		viewport_produce_full_img(c->vp1,c->proj_plane,out->data);
 		vj_split_process( splitter, out );
 	}

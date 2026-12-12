@@ -52,6 +52,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <math.h>
 #include <ctype.h>
 #include <errno.h>
 #include <libOSC/libosc.h>
@@ -704,8 +705,8 @@ static int vj_osc_decode_args(int arglen, const void *vargs, osc_val *vals, int 
 
 static int vj_osc_double_to_int(double d, int *out)
 {
-	if(d != d)
-		return 0; /* NaN */
+	if(isnan(d))
+		return 0;
 	if(d >= (double) INT_MAX)
 		*out = INT_MAX;
 	else if(d <= (double) INT_MIN)

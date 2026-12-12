@@ -957,7 +957,7 @@ static void chromamagic_divide(VJFrame *frame, VJFrame *frame2, int op_a) {
 		if( b > pixel_U_lo_ )
 			Cb[i] = CLAMP_UV( a / b );
 
-		a = Cr[i] * Cr[i];;
+		a = Cr[i] * Cr[i];
 		b = 255 - Cr2[i];
 		if( b > pixel_U_lo_ )
 			Cr[i] = CLAMP_UV( a / b );
@@ -1447,8 +1447,7 @@ static void chromamagic_reflect(VJFrame *frame, VJFrame *frame2, int op_a) {
 		int b = Y2[i];
         int c;
 
-		if ( b > op_a ) c = b;
-		else {
+		if ( b <= op_a ) {
 			Y[i] = CLAMP_Y((a * a) / (256 - b));
 
 			a = Cb[i] - 128;

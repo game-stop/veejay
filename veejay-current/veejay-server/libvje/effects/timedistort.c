@@ -419,7 +419,6 @@ void timedistort_apply(void *ptr, VJFrame *frame, int *args)
         diff_gain_q8 = clampi(256 + ((scratch_s * 560) / 1000) + ((musical_depth * 540) / 1000), 256, 1536);
         depth_q = clampi(time_depth_s + ((musical_depth * 360 + 500) / 1000), 0, 1000);
         hold_q = clampi(trail_hold_s + ((musical_depth * 130 + 500) / 1000), 0, 1000);
-        interpolate = 0;
         motion = 0;
         update_internal_diff = 0;
         seed_frame = 0;

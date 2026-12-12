@@ -234,7 +234,7 @@ void pencilsketch2_apply(void *ptr, VJFrame *frame, int *args)
     const int strength = args[P_STRENGTH];
     const int contrast = args[P_CONTRAST];
     const int levels = args[P_LEVELS];
-    const int grayscale = args[P_GRAYSCALE];;
+    const int grayscale = args[P_GRAYSCALE];
 
     if(radius > w)
         radius = w;

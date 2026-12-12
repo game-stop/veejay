@@ -529,10 +529,6 @@ void *qoi_decode(const void *data, int size, qoi_desc *desc, int channels, unsig
 		return NULL;
 	}
 
-	if (channels == 0) {
-		channels = desc->channels;
-	}
-
 	QOI_ZEROARR(index);
 	px.rgba.r = 0;
 	px.rgba.g = 0;

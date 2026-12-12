@@ -42,65 +42,6 @@ static inline int myround(float n)
         if( v > 0xff ) v = 0xff ; else if ( v < 0 ) v = 0;\
  }
 
-
-#ifdef USE_MATRIX_PLACEMENT
-typedef struct
-{
-        int w;
-        int h;
-} matrix_t;
-
-typedef matrix_t (*matrix_f)(int i, int s, int w, int h);
-static matrix_t matrix_placementA(int photoindex, int size, int w , int h);
-static matrix_t matrix_placementB(int photoindex, int size, int w , int h);
-static matrix_f        get_matrix_func(int type);
-
-static matrix_t matrix_placementA(int photoindex, int size, int w , int h)
-{
-        matrix_t m;
-        m.w = (photoindex % size) * (w/size);
-        m.h = (photoindex / size) * (h/size);
-        return m;
-}
-
-static matrix_t matrix_placementB(int photoindex, int size, int w , int h)
-{
-        matrix_t m;
-        m.w = (photoindex/size) * (w/size);
-        m.h = (photoindex % size) * (h/size);
-        return m;
-}
-
-static matrix_t matrix_placementC(int photoindex, int size, int w , int h)
-{
-        matrix_t m;
-        int n = size*size-1;
-        m.w = ((n-photoindex) % size) * (w/size);
-        m.h = ((n-photoindex) / size) * (h/size);
-        return m;
-}
-
-static matrix_t matrix_placementD(int photoindex, int size, int w , int h)
-{
-        matrix_t m;
-        int n = size*size-1;
-        m.w = ((n-photoindex) / size) * (w/size);
-        m.h = ((n-photoindex) % size) * (h/size);
-        return m;
-}
-
-static matrix_f        get_matrix_func(int type)
-{
-        if(type==0)
-                return &matrix_placementA;
-        if(type==1)
-                return &matrix_placementB;
-        if(type==2)
-                return &matrix_placementC;
-        return &matrix_placementD;              
-}
-#endif
-
 static	int	lvd_extract_param_index( livido_port_t *instance, const char *pname, int n )
 {
 	int pn = 0;

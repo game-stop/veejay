@@ -40,6 +40,7 @@ int sample_record_init(int len)
 
 void	sample_record_free(void)
 {
+	/* sample_record_init() allocates nothing, so there is nothing to free */
 }
 
 int sample_get_encoded_file(int sample_id, char *description)

@@ -1049,7 +1049,7 @@ void vj_sdl_preroll(void *ptr, int frame_count)
 
 void vj_sdl_convert_and_update_screen(void *ptr, uint8_t ** yuv420)
 {
-
+    /* no-op: frames are converted and presented by vj_sdl_present_frame() */
 }
 
 static int vj_sdl_convert_frame(vj_sdl *vjsdl, VJFrame *frame, uint8_t *pixels)

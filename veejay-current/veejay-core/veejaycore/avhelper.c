@@ -718,7 +718,7 @@ further:
 	}
 
 	if ((ret = avcodec_parameters_to_context(dec_ctx, st->codecpar)) < 0) {
-		veejay_msg(VEEJAY_MSG_ERROR, "[FFMPEG] Failed to copy %s codec parameters to decoder context");
+		veejay_msg(VEEJAY_MSG_ERROR, "[FFMPEG] Failed to copy codec parameters to decoder context (error %d)", ret);
 		avhelper_codec_close(&dec_ctx);
 		avhelper_close_input_file( x->avformat_ctx );
 		free(x);
@@ -768,7 +768,7 @@ further:
 	if ((ret = avcodec_open( x->codec_ctx, x->codec )) < 0 ) 
 #endif
 	{
-		veejay_msg(VEEJAY_MSG_ERROR, "[FFMPEG] Unable to open codec");
+		veejay_msg(VEEJAY_MSG_ERROR, "[FFMPEG] Unable to open codec (error %d)", ret);
 		avhelper_close_input_file( x->avformat_ctx );
 		free(x);
 		return NULL;

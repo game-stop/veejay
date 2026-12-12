@@ -1608,7 +1608,7 @@ void			viewport_destroy( void *data )
 		if( v->m ) free( v->m );
 		if( v->T ) free( v->T );
 		if( v->map ) free( v->map );
-        if( v->mesh ) vj_output_mesh_destroy(v->mesh);
+		if( v->mesh ) vj_output_mesh_destroy(v->mesh);
 		if( v->help ) free( v->help );
 		if( v->ui ) {
 			if( v->ui->scaler )
@@ -2870,7 +2870,7 @@ static	void	viewport_draw_grid(viewport_t *v, int width, int height, uint8_t *pl
 	int x,y;
 	grid_t *grid = v->grid;
 	int k = 0;
-	int n = v->grid_width * v->grid_height; 
+	int n;
 	int j = 0;
 	if( !grid || v->grid_width <= 0 || v->grid_height <= 0 )
 		return;
@@ -2883,7 +2883,6 @@ static	void	viewport_draw_grid(viewport_t *v, int width, int height, uint8_t *pl
 						170);
 	}
 
-	k = 0;
 	n = (v->grid_height-1) * v->grid_width;
 	for( x = 0; x < v->grid_width; x ++ )
 	{

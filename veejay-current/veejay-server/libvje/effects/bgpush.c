@@ -96,6 +96,8 @@ int bgpush_prepare(void *ptr, VJFrame *frame)
 
 void bgpush_apply( void *ptr, VJFrame *frame, int *args )
 {
+    /* Intentionally empty: bgpush only captures a background frame
+     * (see bgpush_prepare); the frame itself passes through unchanged. */
 }
 
 uint8_t *bgpush_get_bg_frame( void *ptr, unsigned int plane )

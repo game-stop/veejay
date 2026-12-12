@@ -63,6 +63,12 @@
 #define V_STATUS 1
 #endif
 
+#if defined(__GNUC__)
+#define AVJ_PRINTF(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#else
+#define AVJ_PRINTF(fmt_idx, arg_idx)
+#endif
+
 #define AVJ_MAX_CHAIN       19
 #define AVJ_MIN_CHAIN       0
 #define AVJ_DEFAULT_MIN_CHAIN 1
@@ -301,9 +307,9 @@ typedef enum {
     AVJ_GESTURE_ORIGIN_SELF
 } avj_gesture_origin_t;
 
-static void avj_ui_printf(const char *fmt, ...);
-static void avj_ui_vprintf(const char *fmt, va_list ap);
-static void avj_ui_log_vprintf(const char *fmt, va_list ap);
+static void avj_ui_printf(const char *fmt, ...) AVJ_PRINTF(1, 2);
+static void avj_ui_vprintf(const char *fmt, va_list ap) AVJ_PRINTF(1, 0);
+static void avj_ui_log_vprintf(const char *fmt, va_list ap) AVJ_PRINTF(1, 0);
 static void avj_ui_stop(void);
 
 typedef struct {
@@ -2821,7 +2827,9 @@ static void avj_sleep_ms(int ms)
         struct timespec ts;
         ts.tv_sec = chunk / 1000;
         ts.tv_nsec = (long)(chunk % 1000) * 1000000L;
-        while (nanosleep(&ts, &ts) != 0 && errno == EINTR && !avj_stop_requested) {}
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR && !avj_stop_requested) {
+            /* interrupted by a signal: sleep for the remaining time */
+        }
         ms -= chunk;
     }
 }
@@ -4832,6 +4840,8 @@ static int avj_send_raw(avj_t *a, const char *msg)
     return 1;
 }
 
+static int avj_send(avj_t *a, int selector, const char *fmt, ...) AVJ_PRINTF(3, 4);
+
 static int avj_send(avj_t *a, int selector, const char *fmt, ...)
 {
     char msg[AVJ_LINE];
@@ -4859,6 +4869,8 @@ static int avj_client_send_raw(vj_client *client, const char *msg, int verbose)
     if (verbose) avj_ui_printf(">> %s\n", msg);
     return vj_client_send(client, V_CMD, (unsigned char *)msg) > 0;
 }
+
+static int avj_client_send_vims(vj_client *client, int selector, int verbose, const char *fmt, ...) AVJ_PRINTF(4, 5);
 
 static int avj_client_send_vims(vj_client *client, int selector, int verbose, const char *fmt, ...)
 {
@@ -7464,7 +7476,9 @@ static int avj_load_state(avj_t *a, const char *path)
         } else if (!strcmp(key, "nn1")) {
             char *sp = line;
             int h, k;
-            sp = strchr(sp, ' '); if (!sp) continue; while (*sp == ' ') sp++;
+            sp = strchr(sp, ' ');
+            if (!sp) continue;
+            while (*sp == ' ') sp++;
             h = (int)strtol(sp, &sp, 10);
             if (h < 0 || h >= AVJ_NN_HIDDEN) continue;
             a->nn_b1[h] = strtod(sp, &sp);
@@ -7473,7 +7487,9 @@ static int avj_load_state(avj_t *a, const char *path)
         } else if (!strcmp(key, "nn2")) {
             char *sp = line;
             int fxid, dbi, h;
-            sp = strchr(sp, ' '); if (!sp) continue; while (*sp == ' ') sp++;
+            sp = strchr(sp, ' ');
+            if (!sp) continue;
+            while (*sp == ' ') sp++;
             fxid = (int)strtol(sp, &sp, 10);
             if (!avj_fx_by_id(fxid, &dbi)) continue;
             a->nn_b2[dbi] = strtod(sp, &sp);
@@ -7486,7 +7502,9 @@ static int avj_load_state(avj_t *a, const char *path)
             if (a->corpus_len >= AVJ_CORPUS) continue;
             t = &a->corpus[a->corpus_len];
             memset(t, 0, sizeof(*t));
-            sp = strchr(sp, ' '); if (!sp) continue; while (*sp == ' ') sp++;
+            sp = strchr(sp, ' ');
+            if (!sp) continue;
+            while (*sp == ' ') sp++;
             {
                 int token_count = avj_count_numeric_tokens(sp);
                 int stored_fx_slots = token_count - 3 - AVJ_STATUS_FEATURES;
@@ -7582,7 +7600,9 @@ static int avj_load_state(avj_t *a, const char *path)
         } else if (!strcmp(key, "gene")) {
             char *s = line;
             int oi, gi, fxid, dbi, pc, p;
-            s = strchr(s, ' '); if (!s) continue; while (*s == ' ') s++;
+            s = strchr(s, ' ');
+            if (!s) continue;
+            while (*s == ' ') s++;
             oi = (int)strtol(s, &s, 10);
             gi = (int)strtol(s, &s, 10);
             fxid = (int)strtol(s, &s, 10);
@@ -8328,7 +8348,11 @@ static void avj_shell_line(avj_t *a, char *line)
     else if (!strcasecmp(cmd, "sample")) { avj_create_sample(a); avj_build_chain(a); }
     else if (!strcasecmp(cmd, "samples")) {
         if (!strncasecmp(arg, "off", 3)) a->make_samples = 0;
-        else { a->make_samples = 1; while (*arg && !isdigit((unsigned char)*arg)) arg++; if (*arg) a->sample_frames = atoi(arg); }
+        else {
+            a->make_samples = 1;
+            while (*arg && !isdigit((unsigned char)*arg)) arg++;
+            if (*arg) a->sample_frames = atoi(arg);
+        }
         avj_ui_printf( "samples %s frames=%d\n", a->make_samples ? "on" : "off", a->sample_frames);
     } else if (!strcasecmp(cmd, "ban") || !strcasecmp(cmd, "unban")) {
         int fxid = atoi(arg), dbi = -1;

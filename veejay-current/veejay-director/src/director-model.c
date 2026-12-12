@@ -1388,7 +1388,7 @@ static void key_file_set_projection_config(GKeyFile *file, const gchar *group,
     if(config->valid && config->point_count > 0 && config->point_count <= DIRECTOR_MAX_PROJECTION_POINTS) {
         const gsize value_count = (gsize)config->point_count * 2u;
         gdouble points[DIRECTOR_MAX_PROJECTION_POINTS * 2];
-        memcpy(points, config->points, value_count * sizeof(*points));
+        memcpy(points, config->points, value_count * sizeof(points[0]));
         g_key_file_set_double_list(file, group, "projection-points", points, value_count);
     }
 }

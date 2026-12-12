@@ -193,6 +193,7 @@ vj_effect *chronotesselation_init(int w, int h)
         
         VJ_BEAT_HINT_V2(VJ_BEAT_DENSITY, VJ_BEAT_F_CONTINUOUS | VJ_BEAT_F_NO_ZERO_CROSS, VJ_BEAT_SRC_ACTIVITY, VJ_BEAT_OP_MAP_RANGE, VJ_BEAT_POLARITY_NEGATIVE, VJ_BEAT_CURVE_SMOOTHSTEP, 1, 8, 68, 94, 120, 900, 0, 1, 0, VJ_BEAT_COST_CHEAP, 60, 0, 0, VJ_BEAT_GROUP_NONE, 0)
     };
+    ve->beat_hints = vje_build_beat_hint_list_v2(ve->num_params, beat_hints);
 
     return ve;
 }
@@ -222,12 +223,11 @@ void *chronotesselation_malloc(int w, int h)
         return NULL;
     }
 
-    uint8_t *p = c->prev_y;
-    c->height       = p += c->len;
-    c->height_next  = p += c->len;
-    c->trail_y      = p += c->len;
-    c->trail_u      = p += c->len;
-    c->trail_v      = p += c->len;
+    c->height       = c->prev_y + (size_t) c->len;
+    c->height_next  = c->prev_y + (size_t) c->len * 2;
+    c->trail_y      = c->prev_y + (size_t) c->len * 3;
+    c->trail_u      = c->prev_y + (size_t) c->len * 4;
+    c->trail_v      = c->prev_y + (size_t) c->len * 5;
 
     for (int i = 0; i < c->len; i++) {
         c->prev_y[i] = c->trail_y[i] = 16;

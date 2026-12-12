@@ -2151,6 +2151,7 @@ inline void grid_getbounds_from_orientation(int radius, vj_effect_orientation or
             *y_inf = 0;
             break;
         case VJ_EFFECT_ORIENTATION_NORTHEAST:
+        default:
             *x_inf = 0;
             *y_inf = 0;
             break;
@@ -2176,10 +2177,6 @@ inline void grid_getbounds_from_orientation(int radius, vj_effect_orientation or
             break;
         case VJ_EFFECT_ORIENTATION_NORTHWEST:
             *x_inf = w - grid_w;
-            *y_inf = 0;
-            break;
-        default:
-            *x_inf = 0;
             *y_inf = 0;
             break;
     }

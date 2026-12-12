@@ -54,15 +54,15 @@ static inline rgbkey_yuv_t rgbkey_rgb_to_yuv(int r, int g, int b)
 
     switch(vje_get_rgb_parameter_conversion_type()) {
         case CCIR601_RGB:
-            CCIR601_rgb2yuv(r, g, b, out.y, out.u, out.v);
+            CCIR601_rgb2yuv(r, g, b, out.y, out.u, out.v)
             break;
         case OLD_RGB:
-            COLOR_rgb2yuv(r, g, b, out.y, out.u, out.v);
+            COLOR_rgb2yuv(r, g, b, out.y, out.u, out.v)
             break;
         case GIMP_RGB:
         case JFIF_RGB:
         default:
-            GIMP_rgb2yuv(r, g, b, out.y, out.u, out.v);
+            GIMP_rgb2yuv(r, g, b, out.y, out.u, out.v)
             break;
     }
 

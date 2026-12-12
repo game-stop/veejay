@@ -178,15 +178,6 @@ vj_effect *smartblur_init(int w, int h)
         "Mix Drive"
     );
 
-    const int sw = (w > 0) ? ((w + 1) >> 1) : 320;
-    const int sh = (h > 0) ? ((h + 1) >> 1) : 240;
-    int radius_hi = ((sw < sh) ? sw : sh) - 1;
-
-    if(radius_hi > 100)
-        radius_hi = 100;
-    if(radius_hi < 2)
-        radius_hi = 2;
-
     {
         const vj_beat_param_hint_t beat_hints[] = {
             VJ_BEAT_HINT_V2(VJ_BEAT_WINDOW_RADIUS, VJ_BEAT_F_CONTINUOUS | VJ_BEAT_F_DISCRETE | VJ_BEAT_F_NO_ZERO_CROSS, VJ_BEAT_SRC_SCRATCH_VELOCITY, VJ_BEAT_OP_MAP_RANGE, VJ_BEAT_POLARITY_POSITIVE, VJ_BEAT_CURVE_EASE_OUT, 2, 24, 78, 100, 16, 620, 0, 1, 100, VJ_BEAT_COST_MODERATE, 82, 0, 0, VJ_BEAT_GROUP_NONE, 0),

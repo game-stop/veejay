@@ -242,13 +242,13 @@ static unsigned char *vimsAnswer(int len) {
     return data;
 }
 
-static int vimsMustReadReply(char *msg, int *vims_event_id) {
-    if (!msg || !vims_event_id) return 0;
+static int vimsMustReadReply(char *message, int *vims_event_id) {
+    if (!message || !vims_event_id) return 0;
 
     int vims_id = -1;
     int mustRead = 0;
 
-    if (sscanf(msg, "%d:", &vims_id) == 1) {
+    if (sscanf(message, "%d:", &vims_id) == 1) {
         *vims_event_id = vims_id;
         if (vims_id >= 400 && vims_id <= 499) mustRead = 1;
     } else {

@@ -71,6 +71,7 @@ static void vj_perf_update_max(volatile unsigned long long *value, uint64_t samp
     while(candidate > old &&
           !__atomic_compare_exchange_n(value, &old, candidate, 1,
                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        /* CAS failed: 'old' was refreshed, retry while the sample is still larger */
     }
 }
 

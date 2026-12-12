@@ -313,7 +313,6 @@ long		lzo_decompress_el( void *lzo, uint8_t *linbuf, int linbuf_len, uint8_t *ds
 {
 	lzo_uint len[4] = { 0,0,0,0};
 	lzo_uint expected_length = 0;
-	unsigned int sum = 0;
 	lzot *l = (lzot*) lzo;
 	lzo_uint result_len = 0;
 	lzo_uint offset = LZO_HEADER_LEN;
@@ -386,21 +385,17 @@ long		lzo_decompress_el( void *lzo, uint8_t *linbuf, int linbuf_len, uint8_t *ds
 		result_len = lzo_decompress_plane(l, linbuf + offset, len[1], is_direct, dst[0], l->in_frame->len);
 		if( result_len == 0 )
 			goto mlzo_decode_exit;
-    	sum += result_len;
 		offset += len[1];
 		result_len = lzo_decompress_plane(l, linbuf + offset, len[2], is_direct, dst[1], l->in_frame->uv_len);
 		if( result_len == 0 )
 			goto mlzo_decode_exit;
-    	sum += result_len;
 		offset += len[2];
 		result_len = lzo_decompress_plane(l, linbuf + offset, len[3], is_direct, dst[2], l->in_frame->uv_len);
 		if( result_len == 0 )
 			goto mlzo_decode_exit;
-    	sum += result_len;
 	}
 	else {
 		result_len = lzo_decompress_plane(l, linbuf + offset, len[1] + len[2] + len[3], is_direct, dst[0], expected_length);
-    	sum += result_len;
 	}
 
 mlzo_decode_exit:

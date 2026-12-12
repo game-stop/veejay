@@ -406,8 +406,8 @@ static void gvr_sample_bank_view_layout(GvrSampleBankView *view, int width, int 
     const int grid_w = width - outer * 2;
     const int grid_h = height - outer * 2;
     GvrSampleBankFontMetrics metrics;
-    int columns = base_columns;
-    int rows = base_rows;
+    int columns;
+    int rows;
     int target_cell;
     int cell;
     int total_w;
@@ -1008,7 +1008,7 @@ static gboolean gvr_sample_bank_view_key_press(GtkWidget *widget, GdkEventKey *e
     int old_page = view->current_page;
     int page = view->current_page;
     int slot = gvr_sample_bank_view_keyboard_slot(view);
-    int new_slot = slot;
+    int new_slot;
     int columns = gvr_clampi(view->columns, 1, GVR_SAMPLE_BANK_SLOTS);
 
     switch(event->keyval) {

@@ -236,7 +236,9 @@ static void sync_sleep_us(long usec)
         return;
     ts.tv_sec = usec / 1000000L;
     ts.tv_nsec = (usec % 1000000L) * 1000L;
-    while(nanosleep(&ts, &ts) == -1 && errno == EINTR) { }
+    while(nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+        /* interrupted by a signal: sleep for the remaining time */
+    }
 }
 
 static inline void sync_cpu_relax(void)
@@ -4131,12 +4133,9 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
         double max_end = (double)(newest - guard_frames);
         double min_end = (double)(oldest + guard_frames);
         double max_ratio = (max_end - read_pos) / (double)dst_frames;
-        double min_ratio = (min_end - read_pos) / (double)dst_frames;
 
         if(max_ratio < 0.25)
             max_ratio = 0.25;
-        if(min_ratio < 0.25)
-            min_ratio = 0.25;
 
         if(ratio > max_ratio) {
             ratio = max_ratio;

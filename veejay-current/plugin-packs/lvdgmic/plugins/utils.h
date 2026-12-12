@@ -42,86 +42,7 @@ static inline int myround(float n)
         if( v > 0xff ) v = 0xff ; else if ( v < 0 ) v = 0;\
  }
 
-
-#ifdef USE_MATRIX_PLACEMENT
-typedef struct
-{
-        int w;
-        int h;
-} matrix_t;
-
-typedef matrix_t (*matrix_f)(int i, int s, int w, int h);
-static matrix_t matrix_placementA(int photoindex, int size, int w , int h);
-static matrix_t matrix_placementB(int photoindex, int size, int w , int h);
-static matrix_f        get_matrix_func(int type);
-
-static matrix_t matrix_placementA(int photoindex, int size, int w , int h)
-{
-        matrix_t m;
-        m.w = (photoindex % size) * (w/size);
-        m.h = (photoindex / size) * (h/size);
-        return m;
-}
-
-static matrix_t matrix_placementB(int photoindex, int size, int w , int h)
-{
-        matrix_t m;
-        m.w = (photoindex/size) * (w/size);
-        m.h = (photoindex % size) * (h/size);
-        return m;
-}
-
-static matrix_t matrix_placementC(int photoindex, int size, int w , int h)
-{
-        matrix_t m;
-        int n = size*size-1;
-        m.w = ((n-photoindex) % size) * (w/size);
-        m.h = ((n-photoindex) / size) * (h/size);
-        return m;
-}
-
-static matrix_t matrix_placementD(int photoindex, int size, int w , int h)
-{
-        matrix_t m;
-        int n = size*size-1;
-        m.w = ((n-photoindex) / size) * (w/size);
-        m.h = ((n-photoindex) % size) * (h/size);
-        return m;
-}
-
-static matrix_f        get_matrix_func(int type)
-{
-        if(type==0)
-                return &matrix_placementA;
-        if(type==1)
-                return &matrix_placementB;
-        if(type==2)
-                return &matrix_placementC;
-        return &matrix_placementD;              
-}
-#endif
-
-static	double	lvd_extract_param_number( livido_port_t *instance, const char *pname, int n )
-{
-	double pn = 0.0;
-	livido_port_t *c = NULL;
-	int error = livido_property_get( instance, pname,n, &c );
-#ifdef STRICT_CHECKING
-	assert( error == LIVIDO_NO_ERROR );
-#endif
-
-	error = livido_property_get( c, "value", 0, &pn );
-	if( error != LIVIDO_NO_ERROR ) {
-		printf(" --> %s idx %d invalid\n", pname, n );
-	}
-#ifdef STRICT_CHECKING
-	assert( error == LIVIDO_NO_ERROR );
-#endif
-	return pn;	
-}
-
-
-static	int	lvd_extract_param_index( livido_port_t *instance, const char *pname, int n )
+static inline	int	lvd_extract_param_index( livido_port_t *instance, const char *pname, int n )
 {
 	int pn = 0;
 	livido_port_t *c = NULL;
@@ -130,25 +51,6 @@ static	int	lvd_extract_param_index( livido_port_t *instance, const char *pname, 
 		return 0;
 	livido_property_get( c, "value", 0, &pn );
 	return pn;	
-}
-
-static	int	lvd_extract_param_boolean( livido_port_t *instance, const char *pname, int n )
-{
-	int pn = 0;
-	livido_port_t *c = NULL;
-	int error = livido_property_get( instance, pname,n, &c );
-	if( error != LIVIDO_NO_ERROR )
-		return 0;
-	livido_property_get( c, "value", 0, &pn );
-	return pn;	
-}
-static	void	lvd_set_param_number( livido_port_t *instance, const char *pname,int id, double num )
-{
-	livido_port_t *c = NULL;
-	int error = livido_property_get( instance, pname,id, &c );
-	if(error!=LIVIDO_NO_ERROR)
-		return;
-	livido_property_set( c, "value",LIVIDO_ATOM_TYPE_DOUBLE, 1, &num );
 }
 
 static	int	lvd_extract_channel_values( livido_port_t *instance,
@@ -161,6 +63,8 @@ static	int	lvd_extract_channel_values( livido_port_t *instance,
 {
 	livido_port_t	*c = NULL;
 	int error = livido_property_get( instance, pname,n, &c );
+	if( error != LIVIDO_NO_ERROR )
+		return error;
 	error = livido_property_get( c, "width", 0,w );
 #ifdef STRICT_CHECKING
 	if(error!=LIVIDO_NO_ERROR) printf("%s: width not found\n",__FUNCTION__);

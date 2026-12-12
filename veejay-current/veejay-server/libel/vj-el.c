@@ -801,25 +801,20 @@ static el_cache_decision_t el_cache_prepare_request(global_raw_frame_cache_t *ca
             el_cache_owner_begin_streaming(cache, owner);
         }
 
-        if(direction == 0) {
+        if(direction == 0 || !contiguous) {
             owner->run_min = source_frame;
             owner->run_max = source_frame;
             owner->direction = 0;
         }
-        else if(contiguous && (old_direction == 0 || direction == old_direction)) {
+        else if(old_direction == 0 || direction == old_direction) {
             owner->run_min = old_run_min < source_frame ? old_run_min : source_frame;
             owner->run_max = old_run_max > source_frame ? old_run_max : source_frame;
             owner->direction = direction;
         }
-        else if(contiguous) {
+        else {
             owner->run_min = previous < source_frame ? previous : source_frame;
             owner->run_max = previous > source_frame ? previous : source_frame;
             owner->direction = direction;
-        }
-        else {
-            owner->run_min = source_frame;
-            owner->run_max = source_frame;
-            owner->direction = 0;
         }
         owner->last_frame = source_frame;
 
@@ -1630,7 +1625,7 @@ static vj_decoder *_el_new_decoder( void *ctx, int id , int width, int height, f
 		d->lzo_decoder = lzo_new( el_pixel_format_, el_width_, el_height_ , 1);
 	}
 	else if ( id == CODEC_ID_YUV422 || id == CODEC_ID_YUV420 || id == CODEC_ID_YUV420F || id == CODEC_ID_YUV422F || id == CODEC_ID_QOIY || id == CODEC_ID_ANYTHING ) {
-		
+		/* raw / QOI / anything frames are decoded in-house; no libavcodec context needed */
 	}
 	else if( ctx )
         {
@@ -2068,7 +2063,8 @@ static int open_video_file_legacy(char *filename, editlist * el, int preserve_pa
 	    if(el->video_file_list[n]) 
 		free(el->video_file_list[n]);
 	    el->video_file_list[n] = NULL;
-		if( el->ctx[n] ) avhelper_close_decoder( el->ctx[n] );
+	    if( el->ctx[n] )
+		avhelper_close_decoder( el->ctx[n] );
 	    return -1;
         }
     }

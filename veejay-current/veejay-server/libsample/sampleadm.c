@@ -66,6 +66,7 @@
 
 #include <sys/inotify.h>
 #include <pthread.h>
+#include <time.h>
 
 #define FOURCC(a,b,c,d) ( (d<<24) | ((c&0xff)<<16) | ((b&0xff)<<8) | (a&0xff) )
 
@@ -975,7 +976,7 @@ int sample_get_longest(int sample_id)
 						tmp = tmp / mix_speed;
 					}
 					if(tmp < 0) tmp *= -1;
-                    if(sample_get_looptype(_id)==2) tmp *= 2; //pingpong loop underlying sample
+					if(sample_get_looptype(_id)==2) tmp *= 2; //pingpong loop underlying sample
                 }
                 if(tmp > duration) duration = tmp; //which one is longer ...    
                 }
@@ -1007,7 +1008,7 @@ int sample_get_startFrame(int sample_id)
 int sample_has_cali_fx(int sample_id)
 {
     sample_info *si = sample_get(sample_id);
-        if(si == NULL)
+    if(si == NULL)
         return -1;
     int i;
     for( i =0;i < SAMPLE_MAX_EFFECTS; i ++ ) {
@@ -1089,16 +1090,16 @@ int sample_entry_is_rendering(int s1, int position) {
     sample_info *sample;
     sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position >= SAMPLE_MAX_EFFECTS || position < 0)
-    return -1;
+        return -1;
     return sample->effect_chain[position]->is_rendering;
 }
 
 int sample_entry_set_is_rendering(int s1, int position, int value) {
     sample_info *si = sample_get(s1);
     if (!si)
-    return -1;
+        return -1;
     if( position >= SAMPLE_MAX_EFFECTS || position < 0) return -1;
 
     si->effect_chain[position]->is_rendering = value;
@@ -1884,9 +1885,9 @@ int sample_get_chain_status(int s1, int position)
     sample_info *sample;
     sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     return sample->effect_chain[position]->e_flag;
 }
 int sample_set_resume_override(int s1, long position)
@@ -2004,9 +2005,9 @@ int sample_get_chain_volume(int s1, int position)
     sample_info *sample;
     sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     return sample->effect_chain[position]->volume; //FIXME drop or refactor
 }
 
@@ -2081,10 +2082,10 @@ int sample_set_chain_status(int s1, int position, int status)
 {
     sample_info *sample;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     sample->effect_chain[position]->e_flag = status;
     return 1;
 }
@@ -2180,11 +2181,11 @@ int sample_get_effect_arg(int s1, int position, int argnr)
     sample_info *sample;
     sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     if (argnr < 0 || argnr >= SAMPLE_MAX_PARAMETERS)
-    return -1;
+        return -1;
     return sample->effect_chain[position]->arg[argnr];
 }
 
@@ -2265,14 +2266,14 @@ int sample_has_extra_frame(int s1, int position)
     sample_info *sample;
     sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     if (sample->effect_chain[position]->effect_id == -1)
-    return -1;
+        return -1;
     if (vje_get_extra_frame
-    (sample->effect_chain[position]->effect_id) == 1)
-    return 1;
+        (sample->effect_chain[position]->effect_id) == 1)
+        return 1;
     return -1;
 }
 
@@ -2289,11 +2290,11 @@ int sample_set_effect_arg(int s1, int position, int argnr, int value)
 {
     sample_info *sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     if (argnr < 0 || argnr >= SAMPLE_MAX_PARAMETERS)
-    return -1;
+        return -1;
     sample->effect_chain[position]->arg[argnr] = value;
     return 1;
 }
@@ -2323,9 +2324,9 @@ int sample_set_chain_channel(int s1, int position, int input)
 {
     sample_info *sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
  
     //sample->effect_chain[position]->channel = input;
     int src_type =  sample->effect_chain[position]->source_type;
@@ -2476,14 +2477,14 @@ int sample_at_next_loop(int s1)
 
 #define DEFAULT_TRANSITION_LENGTH 25
 int sample_get_transition_shape(int s1) {
-	sample_info *sample = sample_get(s1);
-	if(!sample) return 0;
+    sample_info *sample = sample_get(s1);
+    if(!sample) return 0;
     return sample->transition_shape;
 }
 
 int sample_get_transition_length(int s1) {
     sample_info *sample = sample_get(s1);
-	if(!sample) return 0;
+    if(!sample) return 0;
     int transition_length = sample->transition_length;
     if (sample->marker_end > 0 && sample->marker_start >= 0) {
         if( transition_length > ( sample->marker_end - sample->marker_start ) )
@@ -2499,7 +2500,7 @@ int sample_get_transition_length(int s1) {
 
 void sample_set_transition_shape(int s1, int shape) {
     sample_info *sample = sample_get(s1);
-	if(!sample) return;
+    if(!sample) return;
     sample->transition_shape = shape;
 }
 
@@ -2531,7 +2532,7 @@ int sample_fx_transport_range(int s1, long long *start, long long *end)
 
 void sample_set_transition_length(int s1, int length) {
     sample_info *sample = sample_get(s1);
-	if(!sample) return;
+    if(!sample) return;
     int transition_length = length;
     
     if(transition_length <= 0) {
@@ -2614,9 +2615,9 @@ int sample_get_chain_channel(int s1, int position)
 {
     sample_info *sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     return sample->effect_chain[position]->channel;
 }
 
@@ -2624,9 +2625,9 @@ int sample_get_chain_source(int s1, int position)
 {
     sample_info *sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (position < 0 || position >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     return sample->effect_chain[position]->source_type;
 }
 
@@ -2747,7 +2748,7 @@ int sample_get_next(int s1)
 {
     sample_info *sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     return sample->next_sample_id;
 }
 
@@ -2782,8 +2783,8 @@ int sample_set_sub_audio(int s1, int audio)
 {
     sample_info *sample = sample_get(s1);
     if(!sample) return -1;
-    if (audio < 0 && audio > 1)
-    return -1;
+    if (audio < 0 || audio > 1)
+        return -1;
     sample->sub_audio = audio;
     return 1;
 }
@@ -2811,7 +2812,7 @@ int sample_set_next(int s1, int next_sample_id)
 {
     sample_info *sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     /* just add, do not verify 
        on module generation, next sample may not yet be created.
        checks in parameter set in libveejayvj.c
@@ -2901,13 +2902,13 @@ void    sample_set_kf_type(int s1, int entry, int type )
 
 int sample_chain_set_kf_status( int s1, int entry, int status )
 {
-   sample_info *sample = sample_get(s1);
-   if (!sample)
-    return -1;
+    sample_info *sample = sample_get(s1);
+    if (!sample)
+        return -1;
     if(entry < 0 || entry >= SAMPLE_MAX_EFFECTS)
         return -1;
-   sample->effect_chain[entry]->kf_status = status;
-   return 1;    
+    sample->effect_chain[entry]->kf_status = status;
+    return 1;
 }
 
 void sample_set_offline_recorder( int s1, int duration, int linked_id, int rec_format )
@@ -3089,9 +3090,9 @@ int sample_set_chain_audio(int s1, int chain_entry, int val)
 {
     sample_info *sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     if (chain_entry < 0 || chain_entry >= SAMPLE_MAX_EFFECTS)
-    return -1;
+        return -1;
     sample->effect_chain[chain_entry]->a_flag = val;
     return 1;
 }
@@ -3175,11 +3176,11 @@ int sample_chain_size(int s1)
     sample_info *sample;
     sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     e = 0;
     for (i = 0; i < SAMPLE_MAX_EFFECTS; i++)
-    if (sample->effect_chain[i]->effect_id != -1)
-        e++;
+        if (sample->effect_chain[i]->effect_id != -1)
+            e++;
     return e;
 }
 
@@ -3196,10 +3197,10 @@ int sample_chain_get_free_entry(int s1)
     sample_info *sample;
     sample = sample_get(s1);
     if (!sample)
-    return -1;
+        return -1;
     for (i = 0; i < SAMPLE_MAX_EFFECTS; i++)
-    if (sample->effect_chain[i]->effect_id == -1)
-        return i;
+        if (sample->effect_chain[i]->effect_id == -1)
+            return i;
     return -1;
 }
 
@@ -3297,7 +3298,7 @@ int sample_set_editlist(int s1, editlist *edl)
     return 1;
 }
 
-int sample_chain_sprint_status( int s1,int tags,int sample_count,int cache,int sa,int ca, 
+int sample_chain_sprint_status( int s1,int tags,int n_samples,int cache,int sa,int ca, 
     int pfps, int frame, int mode,int total_slots, int record_sample_id,int curfps,
     uint32_t lo, uint32_t hi,int macro,char *str, int feedback, int global_fx, int vims_mirror )
 {
@@ -3343,7 +3344,7 @@ int sample_chain_sprint_status( int s1,int tags,int sample_count,int cache,int s
     ptr = vj_sprintf( ptr, e_a);
     ptr = vj_sprintf( ptr, e_d );
     ptr = vj_sprintf( ptr, e_s );
-    ptr = vj_sprintf( ptr, sample_count ); // 12
+    ptr = vj_sprintf( ptr, n_samples ); // 12
     ptr = vj_sprintf( ptr, sample->marker_start );
     ptr = vj_sprintf( ptr, sample->marker_end );
     ptr = vj_sprintf( ptr, sample->selected_entry );
@@ -3375,6 +3376,12 @@ int sample_chain_sprint_status( int s1,int tags,int sample_count,int cache,int s
 
 
 #ifdef HAVE_XML2
+static void sample_sleep_us(long usec)
+{
+    const struct timespec ts = { usec / 1000000L, (usec % 1000000L) * 1000L };
+    nanosleep(&ts, NULL);
+}
+
 /*************************************************************************************************
  *
  * ParseArguments()
@@ -3386,7 +3393,7 @@ void ParseArguments(xmlDocPtr doc, xmlNodePtr cur, int *arg)
 {
     int argIndex = 0;
     if (cur == NULL)
-    return;
+        return;
 
     while (cur != NULL && argIndex < SAMPLE_MAX_PARAMETERS) {
     if (!xmlStrcmp(cur->name, (const xmlChar *) XMLTAG_ARGUMENT))
@@ -3599,6 +3606,7 @@ void ParseEffects(xmlDocPtr doc, xmlNodePtr cur, sample_info * skel, int start_a
 }
 static void ParseCalibration( xmlDocPtr doc, xmlNodePtr cur, sample_info *skel , void *vp)
 {
+    /* calibration data is not restored from sample lists; the element is accepted and ignored */
 }
 
 static void LoadCurrentPlaying( xmlDocPtr doc, xmlNodePtr cur , int *id, int *mode )
@@ -4144,7 +4152,7 @@ static xmlDocPtr read_xml_with_retry(const char *path)
             return doc;
         if (errno != EIO && errno != ENOENT && errno != EINTR) break;
 
-        usleep(XML_RETRY_DELAY_US);
+        sample_sleep_us(XML_RETRY_DELAY_US);
     }
 
     return NULL;
@@ -4913,7 +4921,7 @@ static void* watcher_thread_func(void* arg) {
         if (length < 0) {
             if(errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
                 break;
-            usleep(10000);
+            sample_sleep_us(10000);
             continue;
         }
 
@@ -4933,7 +4941,7 @@ static void* watcher_thread_func(void* arg) {
                     veejay_msg(VEEJAY_MSG_INFO,
                         "Suppressed self-generated event for %s", target_file);
                 } else {
-                    usleep(100000);
+                    sample_sleep_us(100000);
                     atomic_store_int(&needs_reload, 1);
                 }
             }
@@ -5047,7 +5055,7 @@ void sample_watch_list(void) {
                 }
                 return;
             }
-            usleep(200);
+            sample_sleep_us(200);
         }
     }
 }

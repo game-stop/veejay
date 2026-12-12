@@ -10170,18 +10170,13 @@ static GdkMonitor *director_find_saved_monitor(const DirectorInstance *instance,
             g_free(fallback_connector);
             return monitor;
         }
-        if(!fallback && instance->display_connector && *instance->display_connector &&
-           connector && g_strcmp0(instance->display_connector, connector) == 0) {
-            fallback = monitor;
-            fallback_index = i;
-            fallback_id = id;
-            fallback_connector = connector;
-            fallback_geometry = current;
-        }
-        else if(!fallback && current.x == instance->display_x &&
-                current.y == instance->display_y &&
-                current.width == instance->display_width &&
-                current.height == instance->display_height) {
+        if(!fallback &&
+           ((instance->display_connector && *instance->display_connector &&
+             connector && g_strcmp0(instance->display_connector, connector) == 0) ||
+            (current.x == instance->display_x &&
+             current.y == instance->display_y &&
+             current.width == instance->display_width &&
+             current.height == instance->display_height))) {
             fallback = monitor;
             fallback_index = i;
             fallback_id = id;
