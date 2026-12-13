@@ -5127,10 +5127,11 @@ static int vj_perform_format_changed_rgb(performer_t *p, VJFrame *frame) {
  *
  * Every move is logged here instead (frame, slow motion slice, the mapping
  * generation around the move and the auto-mux counters after it).  A render
- * of a sample presents the logged moves in order, as many as master ticks
- * passed since the render before (one in steady playback), so the picture
- * walks exactly the path the audio walks (loop edges, ping-pong, random,
- * speed, frame duplication) at the pace of the video clock.  The reader
+ * of a sample or stream presents the logged moves in order, as many as
+ * master ticks passed since the render before (one in steady playback), so
+ * the picture (of a stream: its FX timeline) walks exactly the path the
+ * audio walks (loop edges, ping-pong, random, speed, frame duplication) at
+ * the pace of the video clock.  The reader
  * stays as few moves behind the newest as the jitter allows: it holds a move
  * when the next one is not there yet, and drops one spare move after it had
  * one in hand for VJ_SCLOCK_TRIM_S, at the next jump of the path when one
@@ -5170,7 +5171,7 @@ static struct {
 
     /* video producer only */
     int valid;
-    int presenting;              /* this render presents a sample from the log */
+    int presenting;              /* this render presents a sample or stream from the log */
     int id;
     int mode;
     int epoch;                   /* mapping generation of the presented move */
@@ -20142,12 +20143,14 @@ int vj_perform_queue_video_frame(veejay_t *info, VJFrame *dst)
      * SAMPLE playback presents the cursor's moves from the sample clock
      * (vj_sclock_present), one per master tick, so loop modes, speed, frame
      * duplication and sequences keep the path the audio producer walks.
-     * TAG keeps the transport cursor.
+     * TAG takes its cursor from the same clock: a stream's picture comes
+     * from its source, the cursor drives the stream's FX timeline.
      */
     long long cur_frame;
     long long render_frame;
     vj_sclock.presenting = 0;
-    if(info->uc && info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE) {
+    if(info->uc && (info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE ||
+                    info->uc->playback_mode == VJ_PLAYBACK_MODE_TAG)) {
         cur_frame = vj_sclock_present(info,
                                       atomic_load_long_long(&info->settings->current_frame_num));
         render_frame = cur_frame;

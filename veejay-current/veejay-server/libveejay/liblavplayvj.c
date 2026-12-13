@@ -1567,6 +1567,26 @@ static void vj_runtime_reanchor_clock(veejay_t *info,
 
     anchor_frame = (master_frame >= 0) ? master_frame : requested_frame;
 
+    /*
+     * When the video clock is on time, it keeps its phase: the next tick
+     * keeps its time and the frames already queued stay valid.  Anchoring
+     * the next tick at 'now' instead would pull it forward by up to a frame
+     * period, so two ticks render back to back and the picture repeats a
+     * frame at every speed change (and at every ping-pong turn in the sync
+     * modes that re-anchor there).  A clock that is more than a frame off
+     * is still pulled to 'now'.
+     */
+    if(master_frame >= 0 && atomic_load_double(&settings->fps_epoch_s) > 0.0) {
+        const double spvf = vj_runtime_effective_spvf(settings);
+        const double tick_s = vj_runtime_target_time_s(settings, master_frame);
+
+        if(tick_s >= master_s - spvf && tick_s <= master_s + 1.5 * spvf) {
+            atomic_store_double(&settings->fps_epoch_s, tick_s);
+            atomic_store_long_long(&settings->fps_epoch_frame, master_frame);
+            return;
+        }
+    }
+
     atomic_store_double(&settings->fps_epoch_s, master_s);
     atomic_store_long_long(&settings->fps_epoch_frame, anchor_frame);
     __atomic_add_fetch(&settings->video_present_epoch, 1, __ATOMIC_RELEASE);
