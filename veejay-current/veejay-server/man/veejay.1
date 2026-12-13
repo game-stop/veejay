@@ -327,6 +327,16 @@ In dummy mode there is no source audio, so enabling or muting audio still result
 in silent output, but the master clock remains valid. If JACK output cannot be
 opened, the audio producer can still run and fall back to the monotonic clock.
 
+The audio producer moves the sample position once per block of audio it
+queues. When a sample plays, every video frame presents the next of these
+moves, in order, at the pace of the video clock: the picture walks the same
+frames as the audio (loop edges, ping-pong, random loop, speed, frame repeat)
+without repeating or skipping a frame when the audio producer waits for room
+in the JACK buffer. The picture stays as few moves behind the newest one as
+that waiting allows: when it has held a spare move for two seconds it drops
+one, at the next loop edge or jump when one comes soon. A seek or a sample
+change shows on the next video frame.
+
 The
 .BR -a/--audio
 option controls source/media playback audio. With

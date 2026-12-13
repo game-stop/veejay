@@ -4992,10 +4992,301 @@ static int vj_perform_format_changed_rgb(performer_t *p, VJFrame *frame) {
     return 1;
 }
 
+/*
+ * Sample presentation clock.
+ *
+ * The audio producer moves the transport cursor (current_frame_num) once per
+ * audio block in vj_perform_inc_frame.  It is paced by room in the JACK ring,
+ * so the moments it moves jitter by up to a JACK period against the video
+ * clock, and a render that reads the cursor whenever it wakes sees it move 0
+ * or 2 steps now and then: a repeated frame followed by a skipped one.
+ *
+ * Every move is logged here instead (frame, slow motion slice, the mapping
+ * generation around the move and the auto-mux counters after it).  A render
+ * of a sample presents the logged moves in order, as many as master ticks
+ * passed since the render before (one in steady playback), so the picture
+ * walks exactly the path the audio walks (loop edges, ping-pong, random,
+ * speed, frame duplication) at the pace of the video clock.  The reader
+ * stays as few moves behind the newest as the jitter allows: it holds a move
+ * when the next one is not there yet, and drops one spare move after it had
+ * one in hand for VJ_SCLOCK_TRIM_S, at the next jump of the path when one
+ * comes within twice that time.  A hold that follows such a drop shows
+ * the drop came too early: the time doubles, up to VJ_SCLOCK_TRIM_MAX_S.  A
+ * jump made outside the audio producer (seek, sample change) is presented
+ * at once.
+ *
+ * One writer (the audio producer), one reader (the video producer); the
+ * reader never waits for the writer.
+ */
+#define VJ_SCLOCK_RING 64        /* power of two */
+#define VJ_SCLOCK_LAG_MAX 4      /* moves behind the newest before catching up */
+#define VJ_SCLOCK_TRIM_S 2.0     /* a spare move held this long is dropped */
+#define VJ_SCLOCK_TRIM_MAX_S 16.0
+#define VJ_SCLOCK_MAX_TICKS 16   /* more master ticks than this restart the reader */
+
+typedef struct {
+    long long frame;
+    long long mux_tick;
+    long long mux_edge_tick;
+    long long mux_edge_frame;
+    int slice;
+    int slice_len;
+    int id;
+    int mode;
+    int epoch_before;
+    int epoch_after;
+    int reseat_seq;
+    int arm_seq;
+} vj_sclock_step_t;
+
+static struct {
+    vj_sclock_step_t ring[VJ_SCLOCK_RING];
+    volatile long long written;  /* moves logged; written by the audio producer */
+    volatile int busy;           /* odd while the audio producer is in a move */
+
+    /* video producer only */
+    int valid;
+    int presenting;              /* this render presents a sample from the log */
+    int id;
+    int mode;
+    int epoch;                   /* mapping generation of the presented move */
+    long long index;             /* log index of the presented move */
+    long long tick;              /* master tick of the render before */
+    int trim_ticks;
+    int trim_min;
+    int trimmed;                 /* the last correction dropped a move */
+    int trim_due;                /* renders left to drop a spare move at a jump */
+    double trim_s;               /* 0: VJ_SCLOCK_TRIM_S */
+    long long frame;
+    int slice;
+    int slice_len;
+    int phase_ok;                /* the presented move follows the one before */
+} vj_sclock;
+
+static int vj_sclock_mapping(video_playback_setup *settings, long long *frame, int fallback)
+{
+    for(int i = 0; i < 1024; i++) {
+        const int before = __atomic_load_n(&settings->video_mapping_epoch, __ATOMIC_ACQUIRE);
+        long long target;
+        if(before & 1)
+            continue;
+        target = atomic_load_long_long(&settings->video_mapping_frame);
+        if(__atomic_load_n(&settings->video_mapping_epoch, __ATOMIC_ACQUIRE) == before) {
+            if(frame)
+                *frame = target;
+            return before;
+        }
+    }
+    return fallback;
+}
+
+static int vj_sclock_read(long long index, vj_sclock_step_t *s)
+{
+    if(index < 0)
+        return 0;
+    *s = vj_sclock.ring[index & (VJ_SCLOCK_RING - 1)];
+    /* overwritten while copied */
+    return atomic_load_long_long(&vj_sclock.written) - index < VJ_SCLOCK_RING - 1;
+}
+
+/* audio producer: log the move vj_perform_inc_frame just made */
+static void vj_sclock_log(veejay_t *info, int epoch_before)
+{
+    video_playback_setup *settings = info->settings;
+    const long long w = vj_sclock.written;
+    vj_sclock_step_t *s = &vj_sclock.ring[w & (VJ_SCLOCK_RING - 1)];
+
+    s->frame = atomic_load_long_long(&settings->current_frame_num);
+    s->slice = atomic_load_int(&settings->audio_slice);
+    s->slice_len = atomic_load_int(&settings->audio_slice_len);
+    s->id = info->uc->sample_id;
+    s->mode = info->uc->playback_mode;
+    s->epoch_before = epoch_before;
+    s->epoch_after = vj_sclock_mapping(settings, NULL, epoch_before + 1);
+    s->reseat_seq = atomic_load_int(&settings->audio_wav_reseat_seq);
+    s->arm_seq = atomic_load_int(&settings->audio_wav_arm_seq);
+    vj_audio_mux_advance_state(&s->mux_tick, &s->mux_edge_tick, &s->mux_edge_frame);
+
+    atomic_store_long_long(&vj_sclock.written, w + 1);
+}
+
+static long long vj_sclock_restart(veejay_t *info, long long live, long long w, int epoch, long long tick)
+{
+    vj_sclock.valid = 1;
+    vj_sclock.id = info->uc->sample_id;
+    vj_sclock.mode = info->uc->playback_mode;
+    vj_sclock.epoch = epoch;
+    vj_sclock.index = w - 1;
+    vj_sclock.tick = tick;
+    vj_sclock.trim_ticks = 0;
+    vj_sclock.trim_min = INT_MAX;
+    vj_sclock.trim_due = 0;
+    vj_sclock.frame = live;
+    vj_sclock.slice = 0;
+    vj_sclock.slice_len = 0;
+    vj_sclock.phase_ok = 0;
+    vj_audio_mux_note_transport(info);
+    return live;
+}
+
+/* video producer: the frame this render of a sample presents */
+static long long vj_sclock_present(veejay_t *info, long long live)
+{
+    video_playback_setup *settings = info->settings;
+    const long long tick = atomic_load_long_long(&settings->master_frame_num);
+    long long mapping = live;
+    /* in this order: a generation the audio producer published in a move is
+       either still in that move (busy) or logged with it */
+    const int epoch = vj_sclock_mapping(settings, &mapping, vj_sclock.epoch);
+    const int busy = atomic_load_int(&vj_sclock.busy) & 1;
+    const long long w = atomic_load_long_long(&vj_sclock.written);
+    vj_sclock_step_t s;
+    long long ticks, next, slack;
+    int trim_len, jumped = 0;
+
+    vj_sclock.presenting = 1;
+
+    if(!vj_sclock.valid ||
+       vj_sclock.id != info->uc->sample_id ||
+       vj_sclock.mode != info->uc->playback_mode)
+        return vj_sclock_restart(info, live, w, epoch, tick);
+
+    ticks = tick - vj_sclock.tick;
+    if(ticks < 0 || ticks > VJ_SCLOCK_MAX_TICKS ||
+       w - 1 - vj_sclock.index >= VJ_SCLOCK_RING - 1)
+        return vj_sclock_restart(info, live, w, epoch, tick);
+    vj_sclock.tick = tick;
+
+    /* a jump the audio producer has not moved from yet: show its frame now */
+    if(epoch != vj_sclock.epoch && !busy &&
+       (w == 0 || !vj_sclock_read(w - 1, &s) || s.epoch_after != epoch))
+        return vj_sclock_restart(info, mapping, w, epoch, tick);
+
+    /* the log may hold moves of another source, or a jump made between two
+       moves: present from the first move after it */
+    {
+        int prev = vj_sclock.epoch;
+        for(long long i = vj_sclock.index + 1; i < w; i++) {
+            if(!vj_sclock_read(i, &s))
+                return vj_sclock_restart(info, live, w, epoch, tick);
+            if(s.id != vj_sclock.id || s.mode != vj_sclock.mode) {
+                vj_sclock.index = i;
+                jumped = 1;
+            }
+            else if(s.epoch_before != prev) {
+                vj_sclock.index = i - 1;
+                ticks = 1;
+                jumped = 1;
+            }
+            prev = s.epoch_after;
+        }
+    }
+
+    next = vj_sclock.index + ticks;
+    if(next > w - 1)
+        next = w - 1;
+    slack = (w - 1) - next;
+    if(slack > VJ_SCLOCK_LAG_MAX) {
+        next = w - 2;
+        slack = 1;
+    }
+
+    if(vj_sclock.trim_s < VJ_SCLOCK_TRIM_S)
+        vj_sclock.trim_s = VJ_SCLOCK_TRIM_S;
+    trim_len = (int)(vj_sclock.trim_s / (settings->spvf > 0.0 ? settings->spvf : 0.04) + 0.5);
+    if(slack < vj_sclock.trim_min)
+        vj_sclock.trim_min = (int)slack;
+    if(++vj_sclock.trim_ticks >= trim_len) {
+        if(vj_sclock.trim_min >= 1)
+            vj_sclock.trim_due = 2 * trim_len;
+        vj_sclock.trim_ticks = 0;
+        vj_sclock.trim_min = INT_MAX;
+    }
+
+    /* the spare move is dropped where the path jumps anyway (a loop edge, a
+       ping-pong turn, a random jump), or when none came within two trim
+       windows */
+    if(vj_sclock.trim_due > 0 && next > vj_sclock.index) {
+        int drop = (--vj_sclock.trim_due == 0);
+        if(next < w - 1) {
+            vj_sclock_step_t a, b;
+            if(!drop && vj_sclock_read(next, &a) && vj_sclock_read(next + 1, &b))
+                drop = (b.frame - a.frame) != (a.frame - vj_sclock.frame);
+            if(drop) {
+                next++;
+                vj_sclock.trimmed = 1;
+                vj_sclock.trim_due = 0;
+            }
+        }
+        else if(drop)
+            vj_sclock.trim_due = 0;
+    }
+
+    if(next <= vj_sclock.index) {
+        /* no new move: a stopped transport follows the cursor, a running one
+           holds the presented frame until the audio producer moves */
+        if(atomic_load_int(&settings->current_playback_speed) == 0) {
+            if(live != vj_sclock.frame) {
+                vj_sclock.frame = live;
+                vj_sclock.phase_ok = 0;
+                vj_audio_mux_note_transport(info);
+            }
+        }
+        else if(ticks > 0) {
+            vj_sclock.trim_due = 0;
+            if(vj_sclock.trimmed) {
+                vj_sclock.trimmed = 0;
+                vj_sclock.trim_s *= 2.0;
+                if(vj_sclock.trim_s > VJ_SCLOCK_TRIM_MAX_S)
+                    vj_sclock.trim_s = VJ_SCLOCK_TRIM_MAX_S;
+            }
+        }
+        return vj_sclock.frame;
+    }
+
+    if(!vj_sclock_read(next, &s))
+        return vj_sclock_restart(info, live, w, epoch, tick);
+
+    vj_sclock.phase_ok = !jumped && next == vj_sclock.index + 1;
+    vj_sclock.index = next;
+    vj_sclock.epoch = s.epoch_after;
+    vj_sclock.frame = s.frame;
+    vj_sclock.slice = s.slice;
+    vj_sclock.slice_len = s.slice_len;
+    vj_audio_mux_note_transport_at(info, s.reseat_seq, s.arm_seq,
+                                   s.mux_tick, s.mux_edge_tick, s.mux_edge_frame);
+    return s.frame;
+}
+
+/* the transport frame this render presents */
+static long long vj_perform_transport_frame(veejay_t *info)
+{
+    if(vj_sclock.presenting)
+        return vj_sclock.frame;
+    return atomic_load_long_long(&info->settings->current_frame_num);
+}
+
+/*
+ * The frame duplication (slow motion) phase of 'frame' of sample 'id' when
+ * this render presents it from the sample clock: the audio producer's slice
+ * of the move, 0 when the move does not follow the one presented before (the
+ * blend restarts from this frame).  -1 when the clock does not drive it.
+ */
+static int vj_perform_sample_clock_dup_phase(int id, long long frame, int max_sfd)
+{
+    if(!vj_sclock.presenting || vj_sclock.mode != VJ_PLAYBACK_MODE_SAMPLE ||
+       vj_sclock.id != id || vj_sclock.frame != frame ||
+       vj_sclock.slice_len != max_sfd)
+        return -1;
+    if(!vj_sclock.phase_ok || vj_sclock.slice < 0 || vj_sclock.slice >= max_sfd)
+        return 0;
+    return vj_sclock.slice;
+}
+
 /* frame at which the FX chain of sample/stream 'id' is evaluated */
 static long long vj_perform_fx_frame(veejay_t *info, int id, int mode)
 {
-    const long long n_frame = atomic_load_long_long(&info->settings->current_frame_num);
+    const long long n_frame = vj_perform_transport_frame(info);
 
     if(mode == VJ_PLAYBACK_MODE_SAMPLE)
         return sample_fx_frame(id, n_frame);
@@ -7180,7 +7471,10 @@ static  int vj_perform_get_frame_( veejay_t *info, int s1, long long nframe, VJF
         return res;
     }
 
-    int cur_sfd = (s1 ? sample_get_framedups(s1 ) : 0);
+    /* the slice of the sample clock's move when it presents this frame */
+    int cur_sfd = vj_perform_sample_clock_dup_phase(s1, nframe, max_sfd);
+    if(cur_sfd < 0)
+        cur_sfd = (s1 ? sample_get_framedups(s1 ) : 0);
     int speed = (s1 ? sample_get_speed(s1) :
                  atomic_load_int(&info->settings->current_playback_speed));
     if(speed == 0) {
@@ -18025,7 +18319,7 @@ void vj_perform_render_video_frames(veejay_t *info, performer_t *p, vjp_kf *effe
                     a->frame_num :
                     atomic_load_long_long(&settings->master_frame_num);
     else
-        cur_frame = atomic_load_long_long(&settings->current_frame_num);
+        cur_frame = vj_perform_transport_frame(info);
     long long max_frame = atomic_load_long_long(&settings->max_frame_num);
     long long min_frame = atomic_load_long_long(&settings->min_frame_num);
 
@@ -18589,17 +18883,29 @@ int vj_perform_queue_video_frame(veejay_t *info, VJFrame *dst)
      * dst->frame_num.  Honor that request for PLAIN playback so JACK period
      * quantisation cannot turn into repeated/skipped decoded frames.
      *
-     * SAMPLE/TAG keep the existing transport-owned cursor semantics here: loop
-     * modes, sequence transitions and trick-play have additional state tied to
-     * current_frame_num and are deliberately outside this first decoupling.
+     * SAMPLE playback presents the cursor's moves from the sample clock
+     * (vj_sclock_present), one per master tick, so loop modes, speed, frame
+     * duplication and sequences keep the path the audio producer walks.
+     * TAG keeps the transport cursor.
      */
-    vj_audio_mux_note_transport(info);
-    long long cur_frame = atomic_load_long_long(&info->settings->current_frame_num);
-    long long render_frame = cur_frame;
-    if(info->uc && info->uc->playback_mode == VJ_PLAYBACK_MODE_PLAIN)
-        render_frame = (dst && dst->frame_num >= 0) ?
-                       dst->frame_num :
-                       atomic_load_long_long(&info->settings->master_frame_num);
+    long long cur_frame;
+    long long render_frame;
+    vj_sclock.presenting = 0;
+    if(info->uc && info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE) {
+        cur_frame = vj_sclock_present(info,
+                                      atomic_load_long_long(&info->settings->current_frame_num));
+        render_frame = cur_frame;
+    }
+    else {
+        vj_sclock.valid = 0;
+        vj_audio_mux_note_transport(info);
+        cur_frame = atomic_load_long_long(&info->settings->current_frame_num);
+        render_frame = cur_frame;
+        if(info->uc && info->uc->playback_mode == VJ_PLAYBACK_MODE_PLAIN)
+            render_frame = (dst && dst->frame_num >= 0) ?
+                           dst->frame_num :
+                           atomic_load_long_long(&info->settings->master_frame_num);
+    }
     int trace = vj_perform_ssm_debug_enabled() && vj_perform_ssm_debug_periodic(render_frame);
 
     if(info->uc && (info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE ||
@@ -18782,7 +19088,7 @@ int vj_perform_queue_video_frame(veejay_t *info, VJFrame *dst)
     vj_perf_record((vj_perf_context*)info->perf, VJ_PERF_STAGE_QUEUE_COPY,
                    queue_copy_start, vj_perf_now_ns());
 
-    if(info->uc && info->uc->playback_mode == VJ_PLAYBACK_MODE_PLAIN)
+    if(info->uc && (info->uc->playback_mode == VJ_PLAYBACK_MODE_PLAIN || vj_sclock.presenting))
         dst->frame_num = render_frame;
 
     vj_perform_output_hold_update(info, p, dst);
@@ -18919,7 +19225,7 @@ static int vj_perform_maybe_publish_sequence_boundary(veejay_t *info,
     return playback_ended;
 }
 
-void vj_perform_inc_frame(veejay_t *info, int num)
+static int vj_perform_inc_frame_step(veejay_t *info, int num)
 {
     video_playback_setup *settings = info->settings;
     const int transport_epoch_before = veejay_transport_epoch_get(info);
@@ -18949,7 +19255,7 @@ void vj_perform_inc_frame(veejay_t *info, int num)
                                   &s_end,
                                   &s_loop,
                                   &s_speed) != 0)
-            return;
+            return 0;
 
         start = s_start;
         end = s_end;
@@ -18985,7 +19291,7 @@ void vj_perform_inc_frame(veejay_t *info, int num)
         atomic_store_int(&settings->current_playback_speed, 0);
         settings->sequence_random_id = 0;
         settings->sequence_random_ticks_left = 0;
-        return;
+        return 0;
     }
 
     long long cur_slice = atomic_load_int(&settings->audio_slice);
@@ -19061,7 +19367,7 @@ void vj_perform_inc_frame(veejay_t *info, int num)
                                              seq_transition_active,
                                              transport_epoch_before);
 
-        return;
+        return 1;
     }
 
     if (mode == VJ_PLAYBACK_MODE_SAMPLE && looptype == 3) {
@@ -19235,6 +19541,19 @@ void vj_perform_inc_frame(veejay_t *info, int num)
 
     if (mode == VJ_PLAYBACK_MODE_SAMPLE)
         vj_perform_rand_update(info);
+
+    return 1;
+}
+
+/* one move of the transport cursor, logged for the sample clock */
+void vj_perform_inc_frame(veejay_t *info, int num)
+{
+    const int epoch_before = vj_sclock_mapping(info->settings, NULL, -1);
+
+    atomic_add_fetch_old_int(&vj_sclock.busy, 1);
+    if(vj_perform_inc_frame_step(info, num))
+        vj_sclock_log(info, epoch_before);
+    atomic_add_fetch_old_int(&vj_sclock.busy, 1);
 }
 
 static int vj_perform_pick_random_sample(veejay_t *info)
