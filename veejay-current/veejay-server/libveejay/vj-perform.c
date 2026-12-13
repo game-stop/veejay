@@ -5131,11 +5131,14 @@ static int vj_perform_format_changed_rgb(performer_t *p, VJFrame *frame) {
  * master ticks passed since the render before (one in steady playback), so
  * the picture (of a stream: its FX timeline) walks exactly the path the
  * audio walks (loop edges, ping-pong, random, speed, frame duplication) at
- * the pace of the video clock.  The reader
- * stays as few moves behind the newest as the jitter allows: it holds a move
- * when the next one is not there yet, and drops one spare move after it had
- * one in hand for VJ_SCLOCK_TRIM_S, at the next jump of the path when one
- * comes within twice that time.  A hold that follows such a drop shows
+ * the pace of the video clock.  The reader stays as few moves behind the
+ * newest as the jitter allows: it holds a move when the next one is not
+ * there yet, and drops one spare move after it had one in hand for
+ * VJ_SCLOCK_TRIM_S, at the next jump of the path when one comes within twice
+ * that time.  With frame repeat it drops only a whole frame (all its
+ * slices), at a frame boundary, once it had that many spare moves in hand
+ * for VJ_SCLOCK_TRIM_S, so the slow motion shows every slice of the frames
+ * it shows.  A hold that follows such a drop shows
  * the drop came too early: the time doubles, up to VJ_SCLOCK_TRIM_MAX_S.  A
  * jump made outside the audio producer (seek, sample change) is presented
  * at once.
@@ -5254,6 +5257,22 @@ static long long vj_sclock_restart(veejay_t *info, long long live, long long w, 
     return live;
 }
 
+/* the moves from index on hold one whole frame of 'span' slices, and the
+   move after them starts the next frame */
+static int vj_sclock_whole_frame(long long index, int span)
+{
+    vj_sclock_step_t a, s;
+
+    if(!vj_sclock_read(index, &a) || a.slice != 0 || a.slice_len != span)
+        return 0;
+    for(int k = 1; k < span; k++) {
+        if(!vj_sclock_read(index + k, &s) || s.frame != a.frame ||
+           s.slice != k || s.slice_len != span)
+            return 0;
+    }
+    return vj_sclock_read(index + span, &s) && s.slice == 0;
+}
+
 /* video producer: the frame this render of a sample presents */
 static long long vj_sclock_present(veejay_t *info, long long live)
 {
@@ -5267,7 +5286,7 @@ static long long vj_sclock_present(veejay_t *info, long long live)
     const long long w = atomic_load_long_long(&vj_sclock.written);
     vj_sclock_step_t s;
     long long ticks, next, slack;
-    int trim_len, jumped = 0;
+    int trim_len, span, jumped = 0;
 
     vj_sclock.presenting = 1;
 
@@ -5319,10 +5338,13 @@ static long long vj_sclock_present(veejay_t *info, long long live)
     if(vj_sclock.trim_s < VJ_SCLOCK_TRIM_S)
         vj_sclock.trim_s = VJ_SCLOCK_TRIM_S;
     trim_len = (int)(vj_sclock.trim_s / (settings->spvf > 0.0 ? settings->spvf : 0.04) + 0.5);
+    /* with frame repeat a frame spans its slices' moves; only whole frames
+       are dropped */
+    span = vj_sclock.slice_len > 1 ? vj_sclock.slice_len : 1;
     if(slack < vj_sclock.trim_min)
         vj_sclock.trim_min = (int)slack;
     if(++vj_sclock.trim_ticks >= trim_len) {
-        if(vj_sclock.trim_min >= 1)
+        if(vj_sclock.trim_min >= span)
             vj_sclock.trim_due = 2 * trim_len;
         vj_sclock.trim_ticks = 0;
         vj_sclock.trim_min = INT_MAX;
@@ -5331,7 +5353,19 @@ static long long vj_sclock_present(veejay_t *info, long long live)
     /* the spare move is dropped where the path jumps anyway (a loop edge, a
        ping-pong turn, a random jump), or when none came within two trim
        windows */
-    if(vj_sclock.trim_due > 0 && next > vj_sclock.index) {
+    if(vj_sclock.trim_due > 0 && next > vj_sclock.index && span > 1) {
+        /* frame repeat: the slow motion shows every slice of the frames it
+           shows, so the spare frame is dropped whole, at a frame boundary */
+        int drop = (--vj_sclock.trim_due == 0);
+        if(next + span <= w - 1 && vj_sclock_whole_frame(next, span)) {
+            next += span;
+            vj_sclock.trimmed = 1;
+            vj_sclock.trim_due = 0;
+        }
+        else if(drop)
+            vj_sclock.trim_due = 0;
+    }
+    else if(vj_sclock.trim_due > 0 && next > vj_sclock.index) {
         int drop = (--vj_sclock.trim_due == 0);
         if(next < w - 1) {
             vj_sclock_step_t a, b;

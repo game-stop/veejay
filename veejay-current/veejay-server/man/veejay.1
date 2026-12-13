@@ -334,7 +334,10 @@ frames as the audio (loop edges, ping-pong, random loop, speed, frame repeat)
 without repeating or skipping a frame when the audio producer waits for room
 in the JACK buffer. The picture stays as few moves behind the newest one as
 that waiting allows: when it has held a spare move for two seconds it drops
-one, at the next loop edge or jump when one comes soon. A seek or a sample
+one, at the next loop edge or jump when one comes soon. With frame repeat it
+drops only a whole frame with all its repeats, at a frame boundary, and only
+when it has held that many spare moves for two seconds, so slow motion shows
+every step of the frames it shows. A seek or a sample
 change shows on the next video frame. A change of speed or direction,
 including a ping-pong turn in an audio sync mode that follows the transport,
 keeps the timing of the video clock, so it repeats no frame. A stream takes
