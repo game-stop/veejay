@@ -21,6 +21,7 @@
 #include <gtk/gtk.h>
 #include <pango/pangocairo.h>
 #include "gtkaudiosync.h"
+#include "common.h"
 
 #define AS_CANVAS_MIN_H      184
 #define AS_RULER_H            24.0
@@ -2107,17 +2108,23 @@ static void as_sync_buttons(GvrAudioSync *as)
     for(gint i = 0; i < 4; i++)
         gtk_widget_set_sensitive(as->nudge_buttons[i], wav);
     gtk_widget_set_sensitive(as->nudge_label, wav);
+    /* the engine folds a lock only where it applies one: Track Align
+     * with a confident lock */
+    const gboolean lock_live = wav && as->st.mode == SAMPLE_AUDIO_SYNC_TRACK_ALIGN &&
+                               as->st.lock_confidence > 0;
     gtk_widget_set_sensitive(as->apply_lock_button,
-                             as->valid && as->st.sample_id > 0 && as->st.lock_delta_frames != 0);
+                             as->valid && as->st.sample_id > 0 && as->st.lock_delta_frames != 0 && lock_live);
     gtk_widget_set_sensitive(as->fit_button, as->valid && as->st.sample_id > 0);
     gtk_widget_set_sensitive(as->zoom_in_button, as->valid && as->st.sample_id > 0);
     gtk_widget_set_sensitive(as->zoom_out_button, as->valid && as->st.sample_id > 0);
 
     if(as->st.lock_delta_frames != 0) {
-        gchar tip[160];
+        gchar tip[224];
         g_snprintf(tip, sizeof(tip),
                    "Fold the stored Track Align lock (%+d frames, %d%% confidence) into the anchor pair and clear it",
                    as->st.lock_delta_frames, CLAMP(as->st.lock_confidence, 0, 100));
+        if(!lock_live)
+            g_strlcat(tip, " (only in Track Align mode with a confident lock)", sizeof(tip));
         gtk_widget_set_tooltip_text(as->apply_lock_button, tip);
     }
     else {
