@@ -56,6 +56,8 @@ extern void vj_event_sample_audio_sync_apply_lock(void *ptr, const char format[]
 extern void vj_event_audio_sync_wav_slot_info(void *ptr, const char format[], va_list ap);
 extern void vj_event_audio_sync_wav_peaks(void *ptr, const char format[], va_list ap);
 extern void vj_event_sample_audio_peaks(void *ptr, const char format[], va_list ap);
+extern void vj_event_audio_mux_wav(void *ptr, const char format[], va_list ap);
+extern void vj_event_audio_mux_auto(void *ptr, const char format[], va_list ap);
 extern void vj_event_el_move_range(void *ptr, const char format[], va_list ap);
 static	vevo_port_t **index_map_ = NULL;
 static  int *requires_id_map_ = NULL;
@@ -2880,6 +2882,34 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
                 0,
                 "Number of buckets, 1-4096",
                 1024,
+                NULL );
+
+    index_map_[VIMS_AUDIO_MUX_WAV] = _new_event(
+                "%d %d %d %d",
+                VIMS_AUDIO_MUX_WAV,
+                "Mux a WAV slot into a new copy of the sample's clip, in the background; the copy is added as a new sample",
+                vj_event_audio_mux_wav,
+                4,
+                VIMS_ALLOW_ANY,
+                SAMPLE_ID_HELP,
+                0,
+                "WAV profile slot 1-4, 0 = the slot the sample is bound to",
+                0,
+                "WAV time in milliseconds at the first frame, -1 = from the sample's anchor pair",
+                -1,
+                "Mode: 0 = replace the audio, 1 = mix with the original audio",
+                0,
+                NULL );
+
+    index_map_[VIMS_AUDIO_MUX_AUTO] = _new_event(
+                "%d",
+                VIMS_AUDIO_MUX_AUTO,
+                "Mux finished recordings of a sample with an audible WAV route with that WAV",
+                vj_event_audio_mux_auto,
+                1,
+                VIMS_ALLOW_ANY,
+                "0 = off, 1 = on",
+                0,
                 NULL );
 
     index_map_[VIMS_AUDIO_SYNC_TARGET] = _new_event(

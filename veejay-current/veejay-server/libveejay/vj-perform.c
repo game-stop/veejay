@@ -59,6 +59,7 @@
 #include <veejaycore/lzo.h>
 #include <libveejay/vj-viewport.h>
 #include <libveejay/vj-composite.h>
+#include <libveejay/vj-audio-mux.h>
 #include <libveejay/vj-perf.h>
 #ifdef HAVE_FREETYPE
 #include <libveejay/vj-font.h>
@@ -9068,6 +9069,7 @@ void vj_perform_record_sample_frame(veejay_t *info, int sample, int type) {
         frame[3] = NULL;
     }
 
+    vj_audio_mux_record_frame(info, sample);
     res = vj_perform_render_sample_frame(info, p, frame, sample,type);
     if(info->recording)
         atomic_add_and_fetch_long_long(&info->recording->video_records, 1);
@@ -9078,7 +9080,7 @@ void vj_perform_record_sample_frame(veejay_t *info, int sample, int type) {
         long frames_left = sample_get_frames_left(sample);
 
         sample_stop_encoder(sample);
-        vj_perform_record_commit_single(info);
+        vj_audio_mux_record_committed(info, sample, vj_perform_record_commit_single(info));
         sample_reset_encoder(sample);
 
         if(frames_left > 0) {
@@ -9097,7 +9099,7 @@ void vj_perform_record_sample_frame(veejay_t *info, int sample, int type) {
     {
         sample_stop_encoder( sample );
 
-        vj_perform_record_commit_single( info );
+        vj_audio_mux_record_committed(info, sample, vj_perform_record_commit_single( info ));
         vj_perform_record_stop(info);
      }
 
@@ -18784,8 +18786,11 @@ int vj_perform_queue_video_frame(veejay_t *info, VJFrame *dst)
                    dst ? vj_perform_trace_ssm_name(dst->ssm) : "-",
                    vj_perform_trace_ssm_name(g->A->primary_buffer[0]->ssm));
 
-    if(vj_perform_record_presented_video_frame(info, dst))
+    if(vj_perform_record_presented_video_frame(info, dst)) {
+        /* the frame rendered above: the cursor may have moved on since */
+        atomic_store_long_long(&info->recording->video.source_frame, render_frame);
         vj_perform_record_video_frame(info);
+    }
 
     vj_perform_source_hold_tick(info);
 

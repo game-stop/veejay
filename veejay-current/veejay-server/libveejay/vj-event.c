@@ -98,6 +98,7 @@
 #include <libveejay/vj-misc.h>
 #include <libveejay/vj-audio-peaks.h>
 #include <libveejay/vj-audio-dynamics.h>
+#include <libveejay/vj-audio-mux.h>
 #include <libvjxml/vj-xml.h>
 /* Highest possible SDL Key identifier */
 #define MAX_SDL_KEY (3 * SDL_SCANCODE_LAST) + 1  
@@ -1247,6 +1248,8 @@ struct {
     { VIMS_AUDIO_SYNC_WAV_SLOT_INFO },
     { VIMS_AUDIO_SYNC_WAV_PEAKS },
     { VIMS_SAMPLE_AUDIO_PEAKS },
+    { VIMS_AUDIO_MUX_WAV },
+    { VIMS_AUDIO_MUX_AUTO },
     { VIMS_AUDIO_SYNC_TARGET },
     { VIMS_AUDIO_SYNC_CORRECTION },
     { VIMS_AUDIO_SYNC_PRINT },
@@ -7741,6 +7744,7 @@ void vj_event_sample_rec_stop(void *ptr, const char format[], va_list ap)
     else
     {
         ns = veejay_edit_addmovie_sample(v, avi_file, 0);
+        vj_audio_mux_record_committed(v, stop_sample, ns);
         if(ns > 0)
         {
             veejay_msg(VEEJAY_MSG_INFO, "Loaded file '%s' to new sample %d", avi_file, ns);
@@ -12564,6 +12568,29 @@ void vj_event_sample_audio_sync_apply_lock(void *ptr, const char format[], va_li
 #else
     (void)ptr; (void)format; (void)ap;
 #endif
+}
+
+void vj_event_audio_mux_wav(void *ptr, const char format[], va_list ap)
+{
+    veejay_t *v = (veejay_t*) ptr;
+    int args[4] = { 0, 0, -1, 0 };
+
+    P_A(args, sizeof(args), NULL, 0, format, ap);
+
+    if(args[0] == -1)
+        args[0] = sample_highest_valid_id();
+
+    vj_audio_mux_start(v, args[0], args[1], args[2], args[3]);
+}
+
+void vj_event_audio_mux_auto(void *ptr, const char format[], va_list ap)
+{
+    int args[1] = { 0 };
+
+    (void)ptr;
+    P_A(args, sizeof(args), NULL, 0, format, ap);
+
+    vj_audio_mux_set_auto(args[0] ? 1 : 0);
 }
 
 /* framed reply: 8 digit decimal length, then the payload */

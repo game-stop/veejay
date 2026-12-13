@@ -60,6 +60,7 @@ libveejay_la_SOURCES = \
     vj-audio-dynamics.c \
     vj-audio-wav.c \
     vj-audio-peaks.c \
+    vj-audio-mux.c \
     vj-share.c \
     vj-split.c \
     vj-output-mesh.c \

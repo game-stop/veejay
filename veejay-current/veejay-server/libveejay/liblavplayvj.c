@@ -92,6 +92,7 @@
 #include <libveejay/vj-audio-wav.h>
 #include <libveejay/vj-audio-peaks.h>
 #include <libveejay/vj-audio-dynamics.h>
+#include <libveejay/vj-audio-mux.h>
 #include <veejaycore/yuvconv.h>
 #include <libveejay/vj-composite.h>
 #include <libveejay/vj-viewport.h>
@@ -4739,7 +4740,8 @@ int veejay_free(veejay_t * info)
 
 	vj_event_destroy(info);
 
-	/* the peak scanner holds clones of sample edit lists */
+	/* the WAV mux and the peak scanner hold clones of sample edit lists */
+	vj_audio_mux_shutdown();
 	vj_audio_peaks_shutdown();
 
 	vj_tag_free();
@@ -6979,18 +6981,6 @@ static char *veejay_pipe_append_audio_dynamics_status(char *ptr)
     return ptr;
 }
 
-/*
- * VJ_STATUS_AUDIO_MUX_AUTO, _PROGRESS, _RESULT (196..198): no WAV mux in
- * this build: auto off, idle, no result.
- */
-static char *veejay_pipe_append_audio_mux_status(char *ptr)
-{
-    ptr = vj_sprintf(ptr, 0);
-    ptr = vj_sprintf(ptr, -1);
-    ptr = vj_sprintf(ptr, 0);
-    return ptr;
-}
-
 static char *veejay_pipe_append_audio_output_status(veejay_t *info, char *ptr)
 {
 #ifdef HAVE_JACK
@@ -7264,7 +7254,7 @@ static void veejay_pipe_write_status(veejay_t * info)
     ptr = veejay_pipe_append_geometry_status(ptr);
     ptr = veejay_pipe_append_audio_output_status(info, ptr);
     ptr = veejay_pipe_append_audio_dynamics_status(ptr);
-    ptr = veejay_pipe_append_audio_mux_status(ptr);
+    ptr = vj_audio_mux_status(ptr);
     ptr = veejay_pipe_pad_status_tokens(info->status_what, ptr, VIMS_STATUS_TOKENS);
 
     *ptr = '\0';
@@ -7491,6 +7481,8 @@ static void veejay_handle_callbacks(veejay_t *info) {
 	vj_osc_get_packet(info->osc);
 
 	vj_event_update_remote( (void*)info );
+
+	vj_audio_mux_poll(info);
 
 	if( settings->randplayer.next_id != 0 ) {
 		int next_id = settings->randplayer.next_id;

@@ -1,0 +1,93 @@
+/*
+ * Copyright (C) 2026 Niels Elburg <nwelburg@gmail.com>
+ *
+ * This program is free software you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ *
+ */
+#ifndef VJ_AUDIO_MUX_H
+#define VJ_AUDIO_MUX_H
+
+/*
+ * Muxing a WAV profile slot into a copy of a sample's clip
+ * (VIMS_AUDIO_MUX_WAV, VIMS_AUDIO_MUX_AUTO).
+ *
+ * A job writes a new AVI with the frames start..end of the sample's edit
+ * list and the WAV as its audio track, then adds that file as a new sample.
+ * Frame n of the new clip carries the WAV from wav_ms + n * 1000 / fps on,
+ * resampled to the output rate; per frame exactly
+ *     floor((n + 1) * rate / fps) - floor(n * rate / fps)
+ * sample frames are written, so the audio never drifts from the picture.
+ *
+ *  - Video: compressed frames are copied unchanged when every file of the
+ *    range is an AVI with an intra-frame codec lav_io writes (MJPEG,
+ *    HuffYUV, LJPEG, LZO, QOI, VJ20/VJ22, IYUV, YV16, DV) and all share one
+ *    codec and size. Otherwise frames are decoded and encoded with the
+ *    sample recorder's codec at the project size (MJPEG when the recorder
+ *    codec does not write a file lav_io can mux).
+ *  - Audio: signed 16-bit PCM at the rate and channel count of the clip's
+ *    audio; for a clip without audio, stereo at the JACK rate (48000 Hz
+ *    without JACK). The WAV is resampled with a windowed sinc. A mono WAV
+ *    feeds every output channel, a stereo WAV feeds a mono clip with the
+ *    average and channels 1 and 2 of a wider clip.
+ *  - Mode 0 replaces the audio. Mode 1 adds the WAV to the original audio
+ *    at unity gain with a soft clip above -2.5 dBFS.
+ *  - Past the end of the WAV the audio is silent, or wraps when the slot
+ *    loops. Frames before the switch frame of a derived mapping keep their
+ *    original audio (silence for a clip without audio).
+ *  - The output is written next to the first source file of the range,
+ *    or into the working directory (where the recorder writes) when that
+ *    directory is not writable, as <name>-wav<slot>.avi, then
+ *    <name>-wav<slot>-2.avi and so on; nothing is overwritten.
+ *
+ * One job runs at a time in a low priority worker thread with its own
+ * clone of the edit list, so deleting the source sample while it runs is
+ * safe. Starting, completing (adding the sample) and the automatic mux
+ * all run on the thread that handles VIMS events and records samples.
+ * Nothing here runs on the audio callback.
+ */
+
+#include <libsubsample/subsample.h>
+#include <libveejay/vj-lib.h>
+
+#define VJ_AUDIO_MUX_MODE_REPLACE 0
+#define VJ_AUDIO_MUX_MODE_MIX     1
+
+/* VIMS_AUDIO_MUX_WAV. sample_id 0 = current sample; slot 0 = the slot the
+ * sample is bound to; wav_ms_at_start -1 = derive from the sample's anchor
+ * pair. Returns 1 when a job started, 0 when refused or failed. */
+int  vj_audio_mux_start(veejay_t *info, int sample_id, int slot, int wav_ms_at_start, int mode);
+
+/* VIMS_AUDIO_MUX_AUTO, not persisted (like the recorder settings) */
+void vj_audio_mux_set_auto(int on);
+int  vj_audio_mux_get_auto(void);
+
+/* VJ_STATUS_AUDIO_MUX_AUTO, _PROGRESS and _RESULT */
+char *vj_audio_mux_status(char *ptr);
+
+/* once per cycle on the VIMS thread: adds the sample of a finished job and
+ * starts a queued automatic one */
+void vj_audio_mux_poll(veejay_t *info);
+
+/* Sample recorder hooks for the automatic mux, on the recording thread:
+ * record_frame before each frame of a sample recording is written,
+ * record_committed after a finished file was added as new_sample_id
+ * (0 or less when adding failed). */
+void vj_audio_mux_record_frame(veejay_t *info, int sample_id);
+void vj_audio_mux_record_committed(veejay_t *info, int sample_id, int new_sample_id);
+
+/* cancels and joins a running job, removes its partial file */
+void vj_audio_mux_shutdown(void);
+
+#endif
