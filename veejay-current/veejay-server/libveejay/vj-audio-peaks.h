@@ -24,14 +24,19 @@
  * samples, served to clients by VIMS_AUDIO_SYNC_WAV_PEAKS and
  * VIMS_SAMPLE_AUDIO_PEAKS.
  *
- * Files are scanned once by a low priority worker thread with its own file
+ * Files are read only by a low priority worker thread with its own file
  * handles (a private WAV reader, a private clone of the sample's edit list).
- * The result is cached at a fixed resolution: 5 ms per bucket for a WAV,
- * 8 buckets per video frame for a sample. Queries are answered from the
- * cache; while a scan runs the answer is "pending" and the client asks
- * again later. Nothing here runs on the render loop or the audio callback.
+ * The worker parses the WAV header and scans the audio once; the result is
+ * cached at a fixed resolution: 5 ms per bucket for a WAV, 8 buckets per
+ * video frame for a sample. Queries are answered from the cache; while a
+ * scan runs the answer is "pending" and the client asks again later.
  *
- * Queries and forget calls are made from the VIMS/main thread.
+ * Queries and forget calls are made from the VIMS thread and never wait for
+ * the worker. A WAV slot query stats its file at most once per second, to
+ * notice a replaced file, and never while holding the cache lock. A sample
+ * query copies the names and frame range of the edit list (no file I/O);
+ * its content hash is recomputed only when the edit list or range changed.
+ * Nothing here runs on the render loop or the audio callback.
  */
 
 #include <stdint.h>
@@ -55,7 +60,7 @@ typedef struct
 } vj_audio_peaks_result_t;
 
 /* Identity of a WAV file: hash of path, size and modification time;
- * 0 when the file cannot be stat'ed. Always 0..2^31-1. */
+ * 0 when the file cannot be stat'ed. Always 0..2^31-1. Calls stat(). */
 int  vj_audio_peaks_wav_generation(const char *path);
 
 /* from_ms..to_ms is half open; path NULL or empty means an empty slot */

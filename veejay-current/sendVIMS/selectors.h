@@ -64,6 +64,7 @@ SELECTOR("audio.sync.wav.profile.clear", 274);
 SELECTOR("sample.audio.sync.set", 275);
 SELECTOR("sample.audio.sync.clear", 276);
 SELECTOR("sample.audio.sync.rearm", 277);
+SELECTOR("sample.audio.sync.apply.lock", 282);
 SELECTOR("perf.reset", 283);
 SELECTOR("output.pattern", 285);
 SELECTOR("output.slice", 286);

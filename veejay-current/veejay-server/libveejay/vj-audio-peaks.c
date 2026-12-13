@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #ifdef __linux__
@@ -47,6 +48,7 @@
 #define PEAKS_MAX_SAMPLE_ENTRIES   32
 #define PEAKS_WAV_CHUNK_FRAMES     32768
 #define PEAKS_WORKER_NICE          10
+#define PEAKS_WAV_RECHECK_MS       1000
 
 #define PEAKS_STATE_NONE           0
 #define PEAKS_STATE_PENDING        1
@@ -63,8 +65,9 @@ typedef struct peaks_entry
                                       started for an older token is discarded */
     unsigned long long last_used;
 
-    /* WAV slot identity and geometry */
+    /* WAV slot identity and geometry; the geometry is set by the worker */
     char *path;
+    long long checked_ms;          /* last stat of the file */
     int rate;
     int frames_per_bucket;
     long long length_ms;
@@ -281,7 +284,8 @@ static inline int peaks_s16_at(const uint8_t *p)
 
 static int peaks_scan_wav(const peaks_job_t *job,
                           int16_t **mm_out,
-                          long long *nb_out)
+                          long long *nb_out,
+                          vj_audio_wav_info_t *info_out)
 {
     vj_audio_wav_info_t info;
     FILE *fp;
@@ -303,6 +307,8 @@ static int peaks_scan_wav(const peaks_job_t *job,
 
     if(!vj_audio_wav_probe_fp(fp, &info))
         goto done;
+
+    *info_out = info;
 
 #ifdef POSIX_FADV_SEQUENTIAL
     posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -510,6 +516,7 @@ static void *peaks_worker(void *arg)
         long long nb = 0;
         int ok;
         peaks_entry_t *e;
+        vj_audio_wav_info_t info;
 
         if(!peaks_jobs) {
             pthread_cond_wait(&peaks_cond, &peaks_mutex);
@@ -521,8 +528,10 @@ static void *peaks_worker(void *arg)
         job->next = NULL;
         pthread_mutex_unlock(&peaks_mutex);
 
+        memset(&info, 0, sizeof(info));
+
         if(job->kind == PEAKS_KIND_SLOT)
-            ok = peaks_scan_wav(job, &mm, &nb);
+            ok = peaks_scan_wav(job, &mm, &nb, &info);
         else
             ok = peaks_scan_sample(job, &mm, &nb);
 
@@ -535,6 +544,13 @@ static void *peaks_worker(void *arg)
             e->mm = ok ? mm : NULL;
             e->nbuckets = ok ? nb : 0;
             e->state = ok ? PEAKS_STATE_READY : PEAKS_STATE_ERROR;
+            if(ok && job->kind == PEAKS_KIND_SLOT) {
+                e->rate = info.sample_rate;
+                e->frames_per_bucket = (info.sample_rate * PEAKS_WAV_BUCKET_MS) / 1000;
+                if(e->frames_per_bucket < 1)
+                    e->frames_per_bucket = 1;
+                e->length_ms = info.length_ms;
+            }
             mm = NULL;
             veejay_msg(ok ? VEEJAY_MSG_DEBUG : VEEJAY_MSG_WARNING,
                        "[AUDIO-PEAKS] %s %d: %s (%lld buckets)",
@@ -681,6 +697,23 @@ static void peaks_result_init(vj_audio_peaks_result_t *res, long long from, long
 
 /* ------------------------------------------------------------------ */
 
+static long long peaks_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)ts.tv_nsec / 1000000LL;
+}
+
+/* peaks_mutex held: the slot entry still describes path, and its file was
+   looked at less than PEAKS_WAV_RECHECK_MS ago */
+static int peaks_slot_fresh(int slot, const char *path, long long now)
+{
+    peaks_entry_t *e = peaks_find(PEAKS_KIND_SLOT, slot);
+
+    return e && e->path && strcmp(e->path, path) == 0 &&
+           now - e->checked_ms < PEAKS_WAV_RECHECK_MS;
+}
+
 void vj_audio_peaks_slot_query(int slot,
                                const char *path,
                                long long from_ms,
@@ -689,7 +722,9 @@ void vj_audio_peaks_slot_query(int slot,
                                vj_audio_peaks_result_t *res)
 {
     peaks_entry_t *e;
-    int generation;
+    long long now;
+    int fresh;
+    int generation = 0;
 
     if(!res)
         return;
@@ -712,54 +747,54 @@ void vj_audio_peaks_slot_query(int slot,
         return;
     }
 
-    generation = vj_audio_peaks_wav_generation(path);
+    now = peaks_now_ms();
+
+    pthread_mutex_lock(&peaks_mutex);
+    fresh = peaks_slot_fresh(slot, path, now);
+    pthread_mutex_unlock(&peaks_mutex);
+
+    /* at most one stat per slot per PEAKS_WAV_RECHECK_MS, never under the
+       lock; the header itself is parsed by the worker */
+    if(!fresh)
+        generation = vj_audio_peaks_wav_generation(path);
 
     pthread_mutex_lock(&peaks_mutex);
 
     e = peaks_find(PEAKS_KIND_SLOT, slot);
-    if(e && (e->generation != generation || !e->path || strcmp(e->path, path) != 0)) {
-        peaks_entry_drop(e);
-        e = NULL;
-    }
 
-    if(generation == 0) {
+    if(!fresh) {
+        if(e && (e->generation != generation || !e->path || strcmp(e->path, path) != 0)) {
+            peaks_entry_drop(e);
+            e = NULL;
+        }
+
+        if(generation == 0) {
+            pthread_mutex_unlock(&peaks_mutex);
+            return;
+        }
+
+        if(!e) {
+            e = peaks_create(PEAKS_KIND_SLOT, slot);
+            if(!e) {
+                pthread_mutex_unlock(&peaks_mutex);
+                return;
+            }
+            e->generation = generation;
+            e->path = vj_strdup(path);
+            if(!e->path)
+                e->state = PEAKS_STATE_ERROR;
+        }
+
+        e->checked_ms = now;
+    }
+    else if(!e) {
+        /* forgotten between the two locks: the next query starts over */
         pthread_mutex_unlock(&peaks_mutex);
         return;
     }
 
-    if(!e) {
-        vj_audio_wav_info_t info;
-
-        e = peaks_create(PEAKS_KIND_SLOT, slot);
-        if(!e) {
-            pthread_mutex_unlock(&peaks_mutex);
-            return;
-        }
-        e->generation = generation;
-        e->path = vj_strdup(path);
-
-        /* header only: cheap, and gives the range for clamping */
-        if(e->path && vj_audio_wav_probe(path, &info)) {
-            e->rate = info.sample_rate;
-            e->frames_per_bucket = (info.sample_rate * PEAKS_WAV_BUCKET_MS) / 1000;
-            if(e->frames_per_bucket < 1)
-                e->frames_per_bucket = 1;
-            e->length_ms = info.length_ms;
-        }
-        else {
-            e->state = PEAKS_STATE_ERROR;
-        }
-    }
-
     e->last_used = ++peaks_clock;
     res->generation = e->generation;
-
-    if(e->state != PEAKS_STATE_ERROR) {
-        if(res->to > e->length_ms)
-            res->to = e->length_ms;
-        if(res->from > res->to)
-            res->from = res->to;
-    }
 
     if(e->state == PEAKS_STATE_NONE) {
         char *job_path = vj_strdup(path);
@@ -772,6 +807,10 @@ void vj_audio_peaks_slot_query(int slot,
             res->status = VJ_AUDIO_PEAKS_PENDING;
             break;
         case PEAKS_STATE_READY:
+            if(res->to > e->length_ms)
+                res->to = e->length_ms;
+            if(res->from > res->to)
+                res->from = res->to;
             if(res->to <= res->from || e->nbuckets <= 0 || e->rate <= 0) {
                 res->status = VJ_AUDIO_PEAKS_ERROR;
                 break;

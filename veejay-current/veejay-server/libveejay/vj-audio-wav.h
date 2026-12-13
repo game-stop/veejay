@@ -28,7 +28,9 @@
  *
  * Playable: RIFF/WAVE with a fmt chunk before the data chunk, format PCM
  * (8-bit unsigned, 16/24/32-bit signed) or IEEE float (32/64-bit), also when
- * wrapped in WAVE_FORMAT_EXTENSIBLE, 1 or 2 channels, 8000..384000 Hz.
+ * wrapped in WAVE_FORMAT_EXTENSIBLE, 1 or 2 channels, 1000..384000 Hz.
+ * The block alignment may pad each sample to a wider container (for
+ * example 24-bit samples in 4 bytes), up to twice the packed size.
  * Unknown chunks (LIST, bext, fact, JUNK, ...) are skipped.  Every playable
  * format is converted to signed 16-bit by vj_audio_wav_decode_s16().
  */
@@ -40,7 +42,7 @@
 #define VJ_AUDIO_WAV_FORMAT_FLOAT      3
 #define VJ_AUDIO_WAV_FORMAT_EXTENSIBLE 0xFFFE
 
-#define VJ_AUDIO_WAV_MIN_RATE      8000
+#define VJ_AUDIO_WAV_MIN_RATE      1000
 #define VJ_AUDIO_WAV_MAX_RATE      384000
 #define VJ_AUDIO_WAV_MAX_CHANNELS  2
 
@@ -54,6 +56,7 @@ typedef struct
     int bits;                /* container bits per sample: 8, 16, 24, 32 or 64 */
     int valid_bits;          /* significant bits (EXTENSIBLE), else bits */
     int block_align;         /* bytes per sample frame in the file */
+    int sample_stride;       /* bytes per sample in the file: block_align / channels */
     long long data_start;    /* byte offset of the first sample */
     long long data_bytes;    /* bytes of sample data (clamped to the file) */
     long long total_frames;

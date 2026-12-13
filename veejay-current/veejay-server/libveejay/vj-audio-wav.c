@@ -78,12 +78,63 @@ static int wav_check_playable(vj_audio_wav_info_t *info)
         return 0;
     }
 
+    {
+        const int sample_bytes = (info->bits + 7) / 8;
+        const int expect_align = info->channels * sample_bytes;
+
+        /* a missing or too small alignment is read packed, as it always was */
+        if(info->block_align < expect_align)
+            info->block_align = expect_align;
+
+        if(info->block_align % info->channels != 0) {
+            wav_reason(info, "block alignment %d is not a multiple of %d channels",
+                       info->block_align, info->channels);
+            return 0;
+        }
+
+        if(info->block_align > 2 * expect_align) {
+            wav_reason(info, "block alignment %d is too large for %d bytes per frame",
+                       info->block_align, expect_align);
+            return 0;
+        }
+
+        /* wider containers (24-bit samples in 4 bytes) keep the sample in
+           the first bytes of each slot */
+        info->sample_stride = info->block_align / info->channels;
+        if(info->sample_stride < sample_bytes)
+            info->sample_stride = sample_bytes;
+    }
+
+    info->total_frames = info->data_bytes / info->block_align;
+    info->length_ms = (info->total_frames * 1000LL) / (long long)info->sample_rate;
+
     if(info->total_frames <= 0) {
         wav_reason(info, "data chunk holds no sample frames", 0, 0);
         return 0;
     }
 
     return 1;
+}
+
+/* a plausible RIFF chunk header: printable four character code and a size
+   that fits in the file */
+static int wav_chunk_header_at(FILE *fp, long long pos, long long file_size)
+{
+    uint8_t chdr[8];
+    uint32_t size;
+
+    if(file_size >= 0 && pos + 8 > file_size)
+        return 0;
+    if(fseeko(fp, (off_t)pos, SEEK_SET) != 0 || fread(chdr, 1, sizeof(chdr), fp) != sizeof(chdr))
+        return 0;
+
+    for(int i = 0; i < 4; i++) {
+        if(chdr[i] < 0x20 || chdr[i] > 0x7e)
+            return 0;
+    }
+
+    size = wav_le32(chdr + 4);
+    return file_size < 0 || pos + 8 + (long long)size <= file_size;
 }
 
 int vj_audio_wav_probe_fp(FILE *fp, vj_audio_wav_info_t *info)
@@ -173,31 +224,49 @@ int vj_audio_wav_probe_fp(FILE *fp, vj_audio_wav_info_t *info)
         }
         else if(memcmp(chdr, "data", 4) == 0) {
             long long bytes = (long long)size;
-            int expect_align;
 
             if(!got_fmt) {
                 wav_reason(info, "data chunk comes before the fmt chunk", 0, 0);
                 return 0;
             }
 
-            /* streaming writers leave 0 or 0xffffffff in the size field;
-               a truncated file holds less than the header promises */
-            if(file_size > pos) {
+            if(file_size >= 0) {
                 long long left = file_size - pos;
-                if(bytes == 0 || size == 0xffffffffU || bytes > left)
+
+                if(left < 0)
+                    left = 0;
+
+                /* streaming writers leave 0 or 0xffffffff in the size field
+                   of the last chunk: the data runs to the end of the file.
+                   A 0 size followed by another chunk is an empty data chunk,
+                   and the chunks after it are never played as audio. */
+                if(size == 0xffffffffU)
+                    bytes = left;
+                else if(size == 0 && !wav_chunk_header_at(fp, pos, file_size))
+                    bytes = left;
+
+                /* a truncated file holds less than the header promises */
+                if(bytes > left)
                     bytes = left;
             }
-
-            expect_align = info->channels * ((info->bits + 7) / 8);
-            if(info->block_align < expect_align)
-                info->block_align = expect_align;
+            else if(size == 0xffffffffU) {
+                bytes = 0x7fffffffffffLL;
+            }
 
             info->is_wav = 1;
             info->data_start = pos;
             info->data_bytes = bytes;
-            info->total_frames = (info->block_align > 0) ? (bytes / info->block_align) : 0;
-            info->length_ms = (info->sample_rate > 0) ?
-                (info->total_frames * 1000LL) / (long long)info->sample_rate : 0;
+
+            /* length as read packed; wav_check_playable() settles the
+               alignment of playable files */
+            {
+                int packed = info->channels * ((info->bits + 7) / 8);
+                int align = info->block_align > packed ? info->block_align : packed;
+                if(align > 0 && info->sample_rate > 0) {
+                    info->total_frames = bytes / align;
+                    info->length_ms = (info->total_frames * 1000LL) / (long long)info->sample_rate;
+                }
+            }
 
             info->playable = wav_check_playable(info);
             if(info->playable && fseeko(fp, (off_t)info->data_start, SEEK_SET) != 0) {
@@ -304,7 +373,7 @@ void vj_audio_wav_decode_s16(const vj_audio_wav_info_t *info,
     if(!info || !src || !dst || frames <= 0 || info->channels <= 0)
         return;
 
-    sample_bytes = (info->bits + 7) / 8;
+    sample_bytes = info->sample_stride > 0 ? info->sample_stride : (info->bits + 7) / 8;
 
     if(info->format == VJ_AUDIO_WAV_FORMAT_PCM && info->bits == 16 &&
        info->block_align == info->channels * 2)

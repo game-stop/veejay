@@ -2830,7 +2830,7 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
     index_map_[VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK] = _new_event(
                 "%d",
                 VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK,
-                "Fold the stored Track Align correction of a WAV route into its anchors, clear it and re-arm once",
+                "Track Align with a confident correction: fold the stored correction of the WAV route into its anchors, clear it and re-arm once; otherwise nothing changes",
                 vj_event_sample_audio_sync_apply_lock,
                 1,
                 VIMS_ALLOW_ANY,

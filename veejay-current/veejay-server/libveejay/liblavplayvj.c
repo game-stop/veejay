@@ -15386,6 +15386,94 @@ static int veejay_audio_sync_validate_wav_path(const char *path, struct stat *st
 
 
 /*
+ * Header of each stored slot, as VIMS_AUDIO_SYNC_WAV_SLOT_INFO reports it.
+ * Filled when a slot is stored, dropped when it is cleared or replaced.
+ * A query checks the file again at most once per second per slot (one
+ * stat, plus a header parse only when size or modification time changed),
+ * so polling the slot table costs no file I/O on the VIMS thread.
+ * Only used from the VIMS thread.
+ */
+#define VEEJAY_WAV_SLOT_RECHECK_MS 1000
+
+typedef struct {
+    int valid;
+    int exists;
+    int playable;
+    long long size;
+    long long mtime_ns;
+    long long checked_ms;
+    vj_audio_wav_info_t wav;
+    char path[sizeof(((vj_audio_sync_wav_profile_t*)0)->path)];
+} veejay_wav_slot_cache_t;
+
+static veejay_wav_slot_cache_t veejay_wav_slot_cache_[VJ_AUDIO_SYNC_WAV_PROFILES];
+
+static void veejay_wav_slot_cache_forget(int profile)
+{
+    if(profile >= 1 && profile <= VJ_AUDIO_SYNC_WAV_PROFILES)
+        veejay_wav_slot_cache_[profile - 1].valid = 0;
+}
+
+static void veejay_wav_slot_cache_store(int profile,
+                                        const char *path,
+                                        const struct stat *st,
+                                        const vj_audio_wav_info_t *wav,
+                                        int playable)
+{
+    veejay_wav_slot_cache_t *c;
+
+    if(profile < 1 || profile > VJ_AUDIO_SYNC_WAV_PROFILES)
+        return;
+
+    c = &veejay_wav_slot_cache_[profile - 1];
+    c->valid = 1;
+    c->exists = st ? 1 : 0;
+    c->playable = playable;
+    c->size = st ? (long long)st->st_size : 0;
+    c->mtime_ns = st ? ((long long)st->st_mtim.tv_sec * 1000000000LL + (long long)st->st_mtim.tv_nsec) : 0;
+    c->checked_ms = monotonic_now_ms();
+    c->wav = *wav;
+    snprintf(c->path, sizeof(c->path), "%s", path);
+}
+
+static const veejay_wav_slot_cache_t *veejay_wav_slot_cache_get(int profile, const char *path)
+{
+    veejay_wav_slot_cache_t *c = &veejay_wav_slot_cache_[profile - 1];
+    long long now = monotonic_now_ms();
+    struct stat st;
+
+    if(c->valid && strcmp(c->path, path) == 0 &&
+       now - c->checked_ms < VEEJAY_WAV_SLOT_RECHECK_MS)
+        return c;
+
+    if(stat(path, &st) != 0) {
+        if(!c->valid || strcmp(c->path, path) != 0) {
+            vj_audio_wav_info_t none;
+            memset(&none, 0, sizeof(none));
+            veejay_wav_slot_cache_store(profile, path, NULL, &none, 0);
+        }
+        c->exists = 0;
+        c->playable = 0;
+        c->checked_ms = now;
+        return c;
+    }
+
+    if(c->valid && c->exists && strcmp(c->path, path) == 0 &&
+       c->size == (long long)st.st_size &&
+       c->mtime_ns == ((long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec)) {
+        c->checked_ms = now;
+        return c;
+    }
+
+    {
+        vj_audio_wav_info_t wav;
+        int playable = vj_audio_wav_probe(path, &wav);
+        veejay_wav_slot_cache_store(profile, path, &st, &wav, playable);
+    }
+    return c;
+}
+
+/*
  * Parses the WAV header and logs why a file cannot be played.
  * Returns 1 when the sync provider can play the file.
  */
@@ -15421,7 +15509,6 @@ int veejay_audio_sync_wav_profile_set(veejay_t *info, int profile, const char *p
     struct stat st;
     char format_name[64];
     int requested = profile;
-    int old_generation;
     int length_ms;
 
     profile = veejay_audio_sync_sanitize_profile(profile);
@@ -15444,10 +15531,17 @@ int veejay_audio_sync_wav_profile_set(veejay_t *info, int profile, const char *p
     settings = info->settings;
     p = &settings->audio_sync_wav_profiles[profile - 1];
 
-    old_generation = p->used ? vj_audio_peaks_wav_generation(p->path) : 0;
-    if(!p->used || strcmp(p->path, path) != 0 ||
-       old_generation != vj_audio_peaks_wav_generation(path))
-        vj_audio_peaks_slot_forget(profile);
+    {
+        const veejay_wav_slot_cache_t *c = &veejay_wav_slot_cache_[profile - 1];
+        long long mtime_ns = (long long)st.st_mtim.tv_sec * 1000000000LL + (long long)st.st_mtim.tv_nsec;
+
+        /* the peaks of a slot stay cached while it holds the same file */
+        if(!p->used || strcmp(p->path, path) != 0 || !c->valid || !c->exists ||
+           strcmp(c->path, path) != 0 || c->size != (long long)st.st_size ||
+           c->mtime_ns != mtime_ns)
+            vj_audio_peaks_slot_forget(profile);
+    }
+    veejay_wav_slot_cache_store(profile, path, &st, &wav, 1);
 
     p->used = 1;
     p->loop = loop ? 1 : 0;
@@ -15479,6 +15573,7 @@ int veejay_audio_sync_wav_profile_clear(veejay_t *info, int profile)
     settings->audio_sync_wav_profiles[profile - 1].length_ms = 0;
     settings->audio_sync_wav_profiles[profile - 1].path[0] = '\0';
 
+    veejay_wav_slot_cache_forget(profile);
     vj_audio_peaks_slot_forget(profile);
 
     veejay_msg(VEEJAY_MSG_INFO,
@@ -15530,8 +15625,8 @@ int veejay_audio_sync_wav_slot_mask(veejay_t *info)
 /*
  * VIMS_AUDIO_SYNC_WAV_SLOT_INFO payload, one line per slot 1..4:
  *   <slot> <used> <length_ms> <rate> <channels> <bits> <playable> <path_len> <path>
- * The header is read again for every request, so a file that was replaced
- * or removed after it was stored shows up as such.
+ * The header comes from the slot cache, which notices a file that was
+ * replaced or removed after it was stored within a second.
  */
 char *veejay_audio_sync_wav_slot_info(veejay_t *info)
 {
@@ -15551,18 +15646,18 @@ char *veejay_audio_sync_wav_slot_info(veejay_t *info)
         int n;
 
         if(p->used && p->path[0]) {
-            vj_audio_wav_info_t wav;
-            int playable = vj_audio_wav_probe(p->path, &wav);
-            long long length_ms = wav.is_wav ? wav.length_ms : (long long)p->length_ms;
+            const veejay_wav_slot_cache_t *c = veejay_wav_slot_cache_get(i + 1, p->path);
+            const vj_audio_wav_info_t *wav = &c->wav;
+            long long length_ms = wav->is_wav ? wav->length_ms : (long long)p->length_ms;
 
             n = snprintf(buf + len, cap - len, "%s%d 1 %lld %d %d %d %d %zu %s",
                          i > 0 ? "\n" : "",
                          i + 1,
                          length_ms,
-                         wav.is_wav ? wav.sample_rate : 0,
-                         wav.is_wav ? wav.channels : 0,
-                         wav.is_wav ? wav.bits : 0,
-                         playable ? 1 : 0,
+                         wav->is_wav ? wav->sample_rate : 0,
+                         wav->is_wav ? wav->channels : 0,
+                         wav->is_wav ? wav->bits : 0,
+                         (c->exists && c->playable) ? 1 : 0,
                          strlen(p->path),
                          p->path);
         }
@@ -16103,7 +16198,10 @@ static long veejay_audio_sync_frames_to_ms(long frames, double fps)
 
 /*
  * Folds the stored Track Align correction of a WAV route into its anchor
- * pair and clears the correction.
+ * pair and clears the correction. Only in Track Align mode with confidence
+ * above 0, the only case in which the engine applies the correction: in
+ * any other mode a stored correction is not audible, and folding it would
+ * move the audio.
  *
  * When Track Align applies a stored correction it arms the WAV at
  *     wav_anchor_ms + ms(frame - video_anchor) - ms(lock_delta_frames)
@@ -16116,7 +16214,7 @@ static long veejay_audio_sync_frames_to_ms(long frames, double fps)
  * needed instead, keeping the same mapping from the new switch frame on.
  *
  * Returns 1 when applied (and re-armed once if the sample plays), 0 when
- * there is no stored correction, -1 on error.
+ * there is nothing to apply, -1 on error.
  */
 int veejay_audio_sync_sample_apply_lock(veejay_t *info, int sample_id)
 {
@@ -16158,9 +16256,18 @@ int veejay_audio_sync_sample_apply_lock(veejay_t *info, int sample_id)
         return -1;
     }
 
+    if(!veejay_sample_audio_sync_mode_is_track_align(mode) || confidence <= 0) {
+        veejay_msg(VEEJAY_MSG_INFO,
+                   "[AUDIO-SYNC][SAMPLE] apply lock: sample %d is not in Track Align mode with a confident correction (mode %d, %+dfr, conf %d%%); nothing changed",
+                   sample_id,
+                   mode,
+                   delta_frames,
+                   confidence);
+        return 0;
+    }
+
     if(delta_frames == 0) {
-        if(confidence != 0)
-            sample_set_audio_sync_lock(sample_id, 0, 0);
+        sample_set_audio_sync_lock(sample_id, 0, 0);
         veejay_msg(VEEJAY_MSG_INFO,
                    "[AUDIO-SYNC][SAMPLE] apply lock: sample %d has no stored Track Align correction",
                    sample_id);
@@ -16316,9 +16423,9 @@ static int veejay_audio_sync_wav_position_status(veejay_t *info, int *drift_out)
 
     if(loop && length_ms > 0) {
         drift %= length_ms;
-        if(drift > length_ms / 2)
+        if(2 * drift > length_ms)
             drift -= length_ms;
-        else if(drift <= -(length_ms / 2))
+        else if(2 * drift <= -length_ms)
             drift += length_ms;
     }
 

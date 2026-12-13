@@ -257,14 +257,19 @@ Use a full VeeJay client for commands that require request/reply handling.
 
 The outlet emits one Pd list for every backend status packet received.
 
-The current VeeJay status packet contains **185 floats**, indexed from `0`
-through `184`. Floats `163` through `175` describe the FX timeline transport
+The current VeeJay status packet contains **192 floats**, indexed from `0`
+through `191`. Floats `163` through `175` describe the FX timeline transport
 of the playing sample or stream (mode, FX cursor, loop type, speed, direction,
 frame repeat, FX loop in and out, random step, beat nudge, elastic stiffness,
 damping and lag). Floats `176` through `184` carry group geometry of motion
 blobs and/or external points: source, point count, centroid x and y, spread,
 convex hull area, circularity, elongation and the left/center/right zone vote.
-Coordinates run 0..1000 across the frame.
+Coordinates run 0..1000 across the frame. Floats `185` through `191` describe
+the audio output: the position of the audible WAV in milliseconds (-1 when
+none plays), its drift from the position the sample's anchors expect, the
+output peak since the previous packet in permille, the count of output blocks
+with a full-scale sample, output xruns and underruns, the master volume
+(0..100) and the mask of WAV profile slots in use.
 
 For patching, prefer list operations rather than a giant fixed-width `unpack`.
 For example:

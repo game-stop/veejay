@@ -4304,8 +4304,11 @@ static void LoadWavProfiles(xmlDocPtr doc, xmlNodePtr cur, sample_wav_profile_xm
 }
 
 /*
- * Loading a sample list restores the slot table it was saved with: listed
- * slots are stored again (and validated), the other slots are cleared.
+ * Loading a sample list (SAMPLE_LOAD_REPLACE) restores the slot table it was
+ * saved with: listed slots are stored again (and validated), the other
+ * slots are cleared. Updating from a sample list (SAMPLE_LOAD_UPDATE: the
+ * watched file, a list pushed by a client) stores the listed slots and
+ * leaves the other slots as they are, so slots set meanwhile survive.
  * Appending a sample list only fills slots that are empty.
  */
 static void ApplyWavProfiles(sample_wav_profile_xml_t *slots, SampleLoadMode load_mode)
@@ -4332,7 +4335,7 @@ static void ApplyWavProfiles(sample_wav_profile_xml_t *slots, SampleLoadMode loa
         }
 
         if(!x->listed) {
-            if(used)
+            if(used && load_mode == SAMPLE_LOAD_REPLACE)
                 veejay_audio_sync_wav_profile_clear(veejay_info, slot);
             continue;
         }
@@ -4342,9 +4345,10 @@ static void ApplyWavProfiles(sample_wav_profile_xml_t *slots, SampleLoadMode loa
 
         if(veejay_audio_sync_wav_profile_set(veejay_info, slot, x->path, x->loop) < 0) {
             veejay_msg(VEEJAY_MSG_WARNING,
-                       "WAV profile slot %d from the sample list is unavailable: '%s'",
-                       slot, x->path);
-            if(used)
+                       "WAV profile slot %d from the sample list is unavailable: '%s'%s",
+                       slot, x->path,
+                       (used && load_mode != SAMPLE_LOAD_REPLACE) ? "; the slot keeps its file" : "");
+            if(used && load_mode == SAMPLE_LOAD_REPLACE)
                 veejay_audio_sync_wav_profile_clear(veejay_info, slot);
         }
     }
