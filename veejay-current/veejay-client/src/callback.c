@@ -907,6 +907,55 @@ void on_audio_master_jack_volume_value_changed(GtkWidget *widget, gpointer user_
     vj_midi_learning_vims_simple(info->midi, "audio_master_jack_volume", VIMS_SET_VOLUME);
 }
 
+/* master dynamics: the three controls are sent together, a moment after the last edit */
+void on_audio_dynamics_mode_combo_changed(GtkWidget *widget, gpointer user_data)
+{
+    (void)widget;
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+    audio_dynamics_note_user_change();
+}
+
+void on_audio_dynamics_ceiling_spin_value_changed(GtkWidget *widget, gpointer user_data)
+{
+    (void)widget;
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+    audio_dynamics_note_user_change();
+}
+
+void on_audio_dynamics_release_spin_value_changed(GtkWidget *widget, gpointer user_data)
+{
+    (void)widget;
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+    audio_dynamics_note_user_change();
+}
+
+void on_sample_audio_mux_button_clicked(GtkWidget *widget, gpointer user_data)
+{
+    (void)user_data;
+
+    sample_audio_mux_open(widget);
+}
+
+void on_sample_record_mux_auto_toggled(GtkWidget *widget, gpointer user_data)
+{
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+    audio_mux_auto_note_user_change();
+    multi_vims(VIMS_AUDIO_MUX_AUTO, "%d",
+               gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)) ? 1 : 0);
+}
+
 static int audio_mixer_mode_from_ui(void)
 {
     GtkWidget *override = widget_cache[WIDGET_AUDIO_MIXER_OVERRIDE_TOGGLE];

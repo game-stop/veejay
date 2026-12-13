@@ -65,6 +65,16 @@ typedef struct {
     const char *message;
 } GvrMultiTrackEvent;
 
+/* what a track plays as audio, for the route badge in its header */
+typedef enum {
+    GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN = 0,
+    GVR_MULTI_TRACK_AUDIO_ROUTE_ORIGINAL,
+    GVR_MULTI_TRACK_AUDIO_ROUTE_WAV,
+    GVR_MULTI_TRACK_AUDIO_ROUTE_JACK,
+    GVR_MULTI_TRACK_AUDIO_ROUTE_SILENCE,
+    GVR_MULTI_TRACK_AUDIO_ROUTE_MIX
+} GvrMultiTrackAudioRoute;
+
 GType      gvr_multi_track_edit_get_type(void);
 GtkWidget *gvr_multi_track_edit_new(int max_tracks);
 void gvr_multi_track_edit_set_connection_topology(
@@ -159,6 +169,31 @@ void gvr_multi_track_edit_set_track_drift(GtkWidget *widget,
                                           int drift_millis,
                                           gboolean correcting);
 void gvr_multi_track_edit_set_drift_lock(GtkWidget *widget, gboolean enabled);
+/*
+ * Per-track audio strip: mute toggle (state from set_track_status), route
+ * badge and output meter.  wav_slot names the WAV profile slot for
+ * GVR_MULTI_TRACK_AUDIO_ROUTE_WAV, 0 when the WAV plays without a slot.
+ * meter_available is FALSE for engines that do not report the output peak;
+ * the meter is hidden then.  Clicking the mute toggle emits
+ * "audio-mute-requested" (track, muted).
+ */
+void gvr_multi_track_edit_set_track_audio(GtkWidget *widget,
+                                          int track,
+                                          GvrMultiTrackAudioRoute route,
+                                          int wav_slot,
+                                          gboolean meter_available,
+                                          int peak_permille,
+                                          guint clips,
+                                          guint xruns);
+/*
+ * "Audio follows program": while enabled the mute toggles are driven by the
+ * program and cannot be clicked; program_track is the track whose audio is
+ * on air, -1 when unknown.  Toggling the check button emits
+ * "audio-follow-toggled" (enabled).
+ */
+void gvr_multi_track_edit_set_audio_follow(GtkWidget *widget,
+                                           gboolean enabled,
+                                           int program_track);
 void gvr_multi_track_edit_clear_pending_source(GtkWidget *widget);
 
 /*

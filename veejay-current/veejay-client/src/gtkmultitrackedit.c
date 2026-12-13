@@ -21,6 +21,7 @@
 #include <veejaycore/vims.h>
 #include "gtkmultitrackedit.h"
 #include "gtkshapeselector.h"
+#include "gtkaudiometer.h"
 #include "vj-api.h"
 
 #define GVR_MT_HEADER_WIDTH       360
@@ -114,6 +115,19 @@ typedef struct {
     GtkWidget *b_button;
     GtkWidget *preview_toggle;
     GtkWidget *switch_button;
+
+    gboolean audio_known;
+    gboolean audio_meter_available;
+    GvrMultiTrackAudioRoute audio_route;
+    int audio_wav_slot;
+    GtkWidget *audio_box;
+    GtkWidget *audio_mute_toggle;
+    GtkWidget *audio_mute_image;
+    int audio_mute_icon;
+    gboolean audio_mute_requested;
+    gint64 audio_mute_request_until;
+    GtkWidget *audio_route_label;
+    GtkWidget *audio_meter;
 } GvrMultiTrackLane;
 
 struct _GvrMultiTrackEdit {
@@ -142,6 +156,7 @@ struct _GvrMultiTrackEdit {
     GtkWidget *transition_progress;
     GtkWidget *transition_status_label;
     GtkWidget *drift_toggle;
+    GtkWidget *audio_follow_toggle;
 
     GtkWidget *header_scroll;
     GtkWidget *timeline_scroll;
@@ -166,6 +181,8 @@ struct _GvrMultiTrackEdit {
     int transition_shape;
     guint transition_shape_count;
     gboolean drift_lock_enabled;
+    gboolean audio_follow_enabled;
+    int audio_program_track;
 
     int bank;
     unsigned int revision;
@@ -189,6 +206,7 @@ struct _GvrMultiTrackEdit {
     gboolean follow_live_edge;
     gboolean syncing_preview_toggle;
     gboolean syncing_drift_toggle;
+    gboolean syncing_audio_toggles;
 
     gboolean source_drag_active;
     int source_drag_track;
@@ -229,6 +247,8 @@ enum {
     SIGNAL_RESYNC_REQUESTED,
     SIGNAL_TRANSITION_REQUESTED,
     SIGNAL_DRIFT_LOCK_TOGGLED,
+    SIGNAL_AUDIO_MUTE_REQUESTED,
+    SIGNAL_AUDIO_FOLLOW_TOGGLED,
     SIGNAL_LAST
 };
 
@@ -925,6 +945,132 @@ static void gvr_mt_set_tooltip_if_changed(GtkWidget *widget, const char *text)
                            g_free);
 }
 
+static const char *gvr_mt_audio_route_class(GvrMultiTrackAudioRoute route)
+{
+    switch(route) {
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_ORIGINAL: return "multi-track-audio-route-original";
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_WAV:      return "multi-track-audio-route-wav";
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_JACK:     return "multi-track-audio-route-jack";
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_SILENCE:  return "multi-track-audio-route-silence";
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_MIX:      return "multi-track-audio-route-mix";
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN:
+        default:                                   return "multi-track-audio-route-unknown";
+    }
+}
+
+static void gvr_mt_update_lane_audio(GvrMultiTrackEdit *view, int track)
+{
+    static const GvrMultiTrackAudioRoute routes[] = {
+        GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN,
+        GVR_MULTI_TRACK_AUDIO_ROUTE_ORIGINAL,
+        GVR_MULTI_TRACK_AUDIO_ROUTE_WAV,
+        GVR_MULTI_TRACK_AUDIO_ROUTE_JACK,
+        GVR_MULTI_TRACK_AUDIO_ROUTE_SILENCE,
+        GVR_MULTI_TRACK_AUDIO_ROUTE_MIX
+    };
+    GvrMultiTrackLane *lane;
+    char badge[24];
+    const char *route_tip;
+    gchar *tip;
+    gboolean shown_muted;
+    const gboolean on_air = view->audio_follow_enabled && track == view->audio_program_track;
+
+    if(track < 0 || track >= view->max_tracks)
+        return;
+    lane = &view->lanes[track];
+    if(!lane->audio_box)
+        return;
+
+    if(!lane->connected) {
+        gtk_widget_hide(lane->audio_box);
+        gvr_audio_meter_set_idle(GVR_AUDIO_METER(lane->audio_meter));
+        return;
+    }
+    gtk_widget_show(lane->audio_box);
+
+    /* a click shows its state until the engine reports it, or gives up */
+    if(lane->audio_mute_request_until > 0 &&
+       (lane->audio_muted == lane->audio_mute_requested ||
+        g_get_monotonic_time() >= lane->audio_mute_request_until))
+        lane->audio_mute_request_until = 0;
+    shown_muted = lane->audio_mute_request_until > 0 ? lane->audio_mute_requested : lane->audio_muted;
+
+    view->syncing_audio_toggles = TRUE;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(lane->audio_mute_toggle), shown_muted);
+    view->syncing_audio_toggles = FALSE;
+    if(lane->audio_mute_icon != (shown_muted ? 1 : 0)) {
+        lane->audio_mute_icon = shown_muted ? 1 : 0;
+        gtk_image_set_from_icon_name(GTK_IMAGE(lane->audio_mute_image),
+                                     shown_muted ? "audio-volume-muted-symbolic" :
+                                                   "audio-volume-high-symbolic",
+                                     GTK_ICON_SIZE_MENU);
+    }
+    gtk_widget_set_sensitive(lane->audio_mute_toggle, !view->audio_follow_enabled);
+    tip = view->audio_follow_enabled ?
+        g_strdup_printf("Audio follows program: Video %d is %s by the program switch. "
+                        "Turn Audio follows program off to mute tracks by hand.",
+                        track + 1, on_air ? "on air and unmuted" : "muted") :
+        g_strdup_printf(shown_muted ? "Video %d is muted. Click to unmute it." :
+                                            "Click to mute the audio output of Video %d.",
+                        track + 1);
+    gvr_mt_set_tooltip_if_changed(lane->audio_mute_toggle, tip);
+    g_free(tip);
+
+    switch(lane->audio_route) {
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_ORIGINAL:
+            g_snprintf(badge, sizeof(badge), extra_small_possible ? "Orig" : "Original");
+            route_tip = "plays the audio of its own video";
+            break;
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_WAV:
+            if(lane->audio_wav_slot > 0)
+                g_snprintf(badge, sizeof(badge), "WAV %d", lane->audio_wav_slot);
+            else
+                g_snprintf(badge, sizeof(badge), "WAV");
+            route_tip = lane->audio_wav_slot > 0 ? "plays the WAV in the profile slot shown" :
+                                                   "plays a WAV file";
+            break;
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_JACK:
+            g_snprintf(badge, sizeof(badge), "JACK");
+            route_tip = "plays external audio from JACK";
+            break;
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_SILENCE:
+            g_snprintf(badge, sizeof(badge), extra_small_possible ? "Sil" : "Silence");
+            route_tip = "plays silence";
+            break;
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_MIX:
+            g_snprintf(badge, sizeof(badge), "Mix");
+            route_tip = "mixes its own audio with the external audio";
+            break;
+        case GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN:
+        default:
+            g_snprintf(badge, sizeof(badge), "\342\200\224");
+            route_tip = "has not reported its audio route yet";
+            break;
+    }
+    gtk_label_set_text(GTK_LABEL(lane->audio_route_label), badge);
+    for(guint i = 0; i < G_N_ELEMENTS(routes); i++) {
+        if(routes[i] == lane->audio_route)
+            gvr_mt_add_class(lane->audio_route_label, gvr_mt_audio_route_class(routes[i]));
+        else
+            gvr_mt_remove_class(lane->audio_route_label, gvr_mt_audio_route_class(routes[i]));
+    }
+    tip = g_strdup_printf("Video %d %s. Each track is its own veejay with its own audio output; "
+                          "the program switch moves video only.", track + 1, route_tip);
+    gvr_mt_set_tooltip_if_changed(lane->audio_route_label, tip);
+    g_free(tip);
+
+    /* narrow headers keep the mute and the badge only */
+    if(lane->audio_meter_available && !extra_small_possible)
+        gtk_widget_show(lane->audio_meter);
+    else
+        gtk_widget_hide(lane->audio_meter);
+
+    if(on_air)
+        gvr_mt_add_class(lane->audio_box, "multi-track-audio-on-air");
+    else
+        gvr_mt_remove_class(lane->audio_box, "multi-track-audio-on-air");
+}
+
 static void gvr_mt_update_lane_header(GvrMultiTrackEdit *view, int track)
 {
     GvrMultiTrackLane *lane;
@@ -989,7 +1135,7 @@ static void gvr_mt_update_lane_header(GvrMultiTrackEdit *view, int track)
                            lane->sequence_bank + 1,
                            lane->sequence_slot + 1);
             status = g_strdup_printf(
-                "%s %d · %d/%d · %dx · %.2f fps · %s · FX %s%s%s%s",
+                "%s %d · %d/%d · %dx · %.2f fps · %s · FX %s%s%s",
                 gvr_mt_source_name(lane->play_mode, lane->source_id),
                 lane->source_id,
                 MAX(0, lane->frame),
@@ -998,7 +1144,6 @@ static void gvr_mt_update_lane_header(GvrMultiTrackEdit *view, int track)
                 fps,
                 gvr_mt_loop_name(lane->loop_type),
                 lane->fx_enabled ? "on" : "off",
-                lane->audio_muted ? " · muted" : "",
                 sequence,
                 sync);
         }
@@ -1025,6 +1170,7 @@ static void gvr_mt_update_lane_header(GvrMultiTrackEdit *view, int track)
 
     gtk_label_set_text(GTK_LABEL(lane->title_label), title);
     gtk_label_set_text(GTK_LABEL(lane->status_label), status);
+    gvr_mt_update_lane_audio(view, track);
     gvr_mt_set_tooltip_if_changed(lane->row_event, tip);
 
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(lane->a_button),
@@ -3397,6 +3543,86 @@ static void gvr_mt_drag_data_received(GtkWidget *widget,
     gtk_drag_finish(context, success, FALSE, time);
 }
 
+static void gvr_mt_audio_mute_toggled(GtkToggleButton *button, gpointer user_data)
+{
+    GvrMultiTrackEdit *view = GVR_MULTI_TRACK_EDIT(user_data);
+    const int track = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "gvr-track"));
+    const gboolean muted = gtk_toggle_button_get_active(button);
+
+    if(view->syncing_audio_toggles || track < 0 || track >= view->max_tracks)
+        return;
+    if(view->audio_follow_enabled || !view->lanes[track].connected) {
+        /* the program drives the mutes; put the button back */
+        view->syncing_audio_toggles = TRUE;
+        gtk_toggle_button_set_active(button, view->lanes[track].audio_muted);
+        view->syncing_audio_toggles = FALSE;
+        return;
+    }
+    view->lanes[track].audio_mute_requested = muted;
+    view->lanes[track].audio_mute_request_until = g_get_monotonic_time() + 1500000;
+    g_signal_emit(view,
+                  gvr_multi_track_edit_signals[SIGNAL_AUDIO_MUTE_REQUESTED],
+                  0,
+                  track,
+                  muted);
+    gvr_mt_update_lane_audio(view, track);
+}
+
+static void gvr_mt_audio_follow_toggled(GtkToggleButton *button, gpointer user_data)
+{
+    GvrMultiTrackEdit *view = GVR_MULTI_TRACK_EDIT(user_data);
+
+    if(view->syncing_audio_toggles)
+        return;
+    g_signal_emit(view,
+                  gvr_multi_track_edit_signals[SIGNAL_AUDIO_FOLLOW_TOGGLED],
+                  0,
+                  gtk_toggle_button_get_active(button));
+}
+
+/* mute toggle, route badge and output meter under the track status line */
+static void gvr_mt_build_lane_audio(GvrMultiTrackEdit *view, int track, GtkWidget *parent)
+{
+    GvrMultiTrackLane *lane = &view->lanes[track];
+
+    lane->audio_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_no_show_all(lane->audio_box, TRUE);
+    gtk_widget_set_margin_top(lane->audio_box, 2);
+    gvr_mt_add_class(lane->audio_box, "multi-track-audio-strip");
+
+    lane->audio_mute_toggle = gtk_toggle_button_new();
+    lane->audio_mute_image = gtk_image_new_from_icon_name("audio-volume-high-symbolic",
+                                                          GTK_ICON_SIZE_MENU);
+    lane->audio_mute_icon = 0;
+    gtk_container_add(GTK_CONTAINER(lane->audio_mute_toggle), lane->audio_mute_image);
+    gtk_widget_set_valign(lane->audio_mute_toggle, GTK_ALIGN_CENTER);
+    gvr_mt_add_class(lane->audio_mute_toggle, "multi-track-audio-mute");
+    g_object_set_data(G_OBJECT(lane->audio_mute_toggle), "gvr-track", GINT_TO_POINTER(track));
+    g_signal_connect(lane->audio_mute_toggle, "toggled",
+                     G_CALLBACK(gvr_mt_audio_mute_toggled), view);
+    gtk_box_pack_start(GTK_BOX(lane->audio_box), lane->audio_mute_toggle, FALSE, FALSE, 0);
+
+    lane->audio_route_label = gtk_label_new("\342\200\224");
+    gtk_widget_set_valign(lane->audio_route_label, GTK_ALIGN_CENTER);
+    gtk_widget_set_has_tooltip(lane->audio_route_label, TRUE);
+    gvr_mt_add_class(lane->audio_route_label, "multi-track-audio-route");
+    gtk_box_pack_start(GTK_BOX(lane->audio_box), lane->audio_route_label, FALSE, FALSE, 0);
+
+    lane->audio_meter = gvr_audio_meter_new();
+    gvr_audio_meter_set_compact(GVR_AUDIO_METER(lane->audio_meter), TRUE);
+    /* the meter takes what the header has left; keep its minimum small */
+    gtk_widget_set_size_request(lane->audio_meter, 24, 10);
+    gtk_widget_set_no_show_all(lane->audio_meter, TRUE);
+    gtk_widget_set_valign(lane->audio_meter, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(lane->audio_meter, TRUE);
+    gtk_box_pack_start(GTK_BOX(lane->audio_box), lane->audio_meter, TRUE, TRUE, 0);
+
+    gtk_widget_show(lane->audio_mute_toggle);
+    gtk_widget_show(lane->audio_mute_image);
+    gtk_widget_show(lane->audio_route_label);
+    gtk_box_pack_start(GTK_BOX(parent), lane->audio_box, FALSE, TRUE, 0);
+}
+
 static void gvr_mt_build_lane_header(GvrMultiTrackEdit *view, int track)
 {
     GvrMultiTrackLane *lane = &view->lanes[track];
@@ -3460,6 +3686,7 @@ static void gvr_mt_build_lane_header(GvrMultiTrackEdit *view, int track)
     gvr_mt_add_class(lane->status_label, "multi-track-status");
     gtk_box_pack_start(GTK_BOX(info_box), lane->title_label, FALSE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(info_box), lane->status_label, FALSE, TRUE, 0);
+    gvr_mt_build_lane_audio(view, track, info_box);
     gtk_box_pack_start(GTK_BOX(lane->row_box), info_box, TRUE, TRUE, 0);
 
     actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
@@ -3724,6 +3951,31 @@ static void gvr_multi_track_edit_class_init(GvrMultiTrackEditClass *klass)
                      G_TYPE_NONE,
                      1,
                      G_TYPE_BOOLEAN);
+
+    gvr_multi_track_edit_signals[SIGNAL_AUDIO_MUTE_REQUESTED] =
+        g_signal_new("audio-mute-requested",
+                     G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST,
+                     0,
+                     NULL,
+                     NULL,
+                     g_cclosure_marshal_generic,
+                     G_TYPE_NONE,
+                     2,
+                     G_TYPE_INT,
+                     G_TYPE_BOOLEAN);
+
+    gvr_multi_track_edit_signals[SIGNAL_AUDIO_FOLLOW_TOGGLED] =
+        g_signal_new("audio-follow-toggled",
+                     G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST,
+                     0,
+                     NULL,
+                     NULL,
+                     g_cclosure_marshal_VOID__BOOLEAN,
+                     G_TYPE_NONE,
+                     1,
+                     G_TYPE_BOOLEAN);
 }
 
 static void gvr_multi_track_edit_init(GvrMultiTrackEdit *view)
@@ -3758,6 +4010,8 @@ static void gvr_multi_track_edit_init(GvrMultiTrackEdit *view)
     view->transition_method = VJ_MULTITRACK_TRANSITION_DISSOLVE;
     view->transition_shape = 0;
     view->transition_shape_count = 0;
+    view->audio_follow_enabled = FALSE;
+    view->audio_program_track = -1;
     view->drift_lock_enabled = TRUE;
     view->bank = 0;
     view->fps = 25.0;
@@ -3953,6 +4207,17 @@ static void gvr_multi_track_edit_init(GvrMultiTrackEdit *view)
                      G_CALLBACK(gvr_mt_drift_toggled),
                      view);
     gtk_box_pack_end(GTK_BOX(transition_controls), view->drift_toggle, FALSE, FALSE, 0);
+
+    view->audio_follow_toggle = gtk_check_button_new_with_label("Audio follows program");
+    vj_gui_widget_set_tooltip_text(view->audio_follow_toggle,
+                                "Unmute the track on air and mute every other track, again at each program change; "
+                                "during a transition the audio changes over halfway. "
+                                "Turning this off gives every track back the mute it had before.");
+    g_signal_connect(view->audio_follow_toggle,
+                     "toggled",
+                     G_CALLBACK(gvr_mt_audio_follow_toggled),
+                     view);
+    gtk_box_pack_end(GTK_BOX(transition_controls), view->audio_follow_toggle, FALSE, FALSE, 6);
 
     view->transition_status_label = gtk_label_new("ON AIR · —");
     gtk_widget_set_halign(view->transition_status_label, GTK_ALIGN_END);
@@ -4454,6 +4719,14 @@ void gvr_multi_track_edit_clear_track(GtkWidget *widget, int track)
     lane->drift_frames = 0;
     lane->drift_millis = 0;
     lane->drift_correcting = FALSE;
+    lane->audio_known = FALSE;
+    lane->audio_meter_available = FALSE;
+    lane->audio_route = GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN;
+    lane->audio_wav_slot = 0;
+    lane->audio_muted = FALSE;
+    lane->audio_mute_request_until = 0;
+    if(lane->audio_meter)
+        gvr_audio_meter_set_idle(GVR_AUDIO_METER(lane->audio_meter));
     if(view->focused_track == track)
         view->focused_track = -1;
     if(view->pending_source_track == track) {
@@ -4955,6 +5228,74 @@ void gvr_multi_track_edit_set_track_drift(GtkWidget *widget,
     view->lanes[track].drift_millis = drift_millis;
     view->lanes[track].drift_correcting = correcting ? TRUE : FALSE;
     gvr_mt_update_lane_header(view, track);
+}
+
+void gvr_multi_track_edit_set_track_audio(GtkWidget *widget,
+                                          int track,
+                                          GvrMultiTrackAudioRoute route,
+                                          int wav_slot,
+                                          gboolean meter_available,
+                                          int peak_permille,
+                                          guint clips,
+                                          guint xruns)
+{
+    GvrMultiTrackEdit *view;
+    GvrMultiTrackLane *lane;
+    gboolean changed;
+
+    if(!GVR_IS_MULTI_TRACK_EDIT(widget))
+        return;
+    view = GVR_MULTI_TRACK_EDIT(widget);
+    if(track < 0 || track >= view->max_tracks)
+        return;
+    lane = &view->lanes[track];
+    if(route < GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN || route > GVR_MULTI_TRACK_AUDIO_ROUTE_MIX)
+        route = GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN;
+    meter_available = meter_available ? TRUE : FALSE;
+
+    changed = !lane->audio_known ||
+              lane->audio_route != route ||
+              lane->audio_wav_slot != wav_slot ||
+              lane->audio_meter_available != meter_available;
+    lane->audio_known = TRUE;
+    lane->audio_route = route;
+    lane->audio_wav_slot = MAX(0, wav_slot);
+    lane->audio_meter_available = meter_available;
+
+    if(lane->audio_meter) {
+        if(meter_available && lane->connected) {
+            gvr_audio_meter_set_counters(GVR_AUDIO_METER(lane->audio_meter), clips, xruns);
+            gvr_audio_meter_set_peak(GVR_AUDIO_METER(lane->audio_meter), peak_permille);
+        }
+        else
+            gvr_audio_meter_set_idle(GVR_AUDIO_METER(lane->audio_meter));
+    }
+    if(changed)
+        gvr_mt_update_lane_audio(view, track);
+}
+
+void gvr_multi_track_edit_set_audio_follow(GtkWidget *widget,
+                                           gboolean enabled,
+                                           int program_track)
+{
+    GvrMultiTrackEdit *view;
+
+    if(!GVR_IS_MULTI_TRACK_EDIT(widget))
+        return;
+    view = GVR_MULTI_TRACK_EDIT(widget);
+    enabled = enabled ? TRUE : FALSE;
+    if(view->audio_follow_enabled == enabled && view->audio_program_track == program_track)
+        return;
+    view->audio_follow_enabled = enabled;
+    view->audio_program_track = program_track;
+    view->syncing_audio_toggles = TRUE;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(view->audio_follow_toggle), enabled);
+    view->syncing_audio_toggles = FALSE;
+    for(int i = 0; i < view->max_tracks; i++) {
+        if(enabled)
+            view->lanes[i].audio_mute_request_until = 0;
+        gvr_mt_update_lane_audio(view, i);
+    }
 }
 
 void gvr_multi_track_edit_set_drift_lock(GtkWidget *widget, gboolean enabled)

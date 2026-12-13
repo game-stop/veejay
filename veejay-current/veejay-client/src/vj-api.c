@@ -2531,6 +2531,9 @@ static void sample_audio_sync_revert_to_engine(void);
 static void sample_audio_sync_view_slot_changed(void);
 static void audio_sync_mode_combo_sync_from_status(void);
 static void audio_master_volume_note_user_change(int volume);
+static void audio_dynamics_note_user_change(void);
+static void audio_mux_auto_note_user_change(void);
+static void sample_audio_mux_open(GtkWidget *button);
 static void audio_input_selector_note_user_change(void);
 static int audio_input_selector_held(void);
 static int audio_sync_status_has_external_provider(void);
@@ -21191,7 +21194,554 @@ static void update_audio_sync_view(int pm)
     audio_sync_view_hit_seq = t[AUDIO_BEAT_HIT_SEQ];
 }
 
-/* output meter, master volume and the slot list, from the status tokens */
+/* master dynamics (VIMS_AUDIO_MASTER_DYNAMICS): mode, ceiling and release
+ * are sent together, a moment after the last edit; the controls follow the
+ * engine again once the edit has had time to come back in the status */
+#define AUDIO_DYNAMICS_SEND_DELAY_MS   150
+#define AUDIO_DYNAMICS_HOLD_USEC       900000
+#define AUDIO_MUX_AUTO_HOLD_USEC       900000
+#define AUDIO_MUX_START_GRACE_USEC     (3 * G_USEC_PER_SEC)
+
+static gint64 audio_dynamics_hold_until = 0;
+static guint audio_dynamics_send_source = 0;
+static int audio_dynamics_advertised_seen = -1;
+
+static int audio_mux_advertised_seen = -1;
+static int audio_mux_result_seen = INT_MIN;
+static int audio_mux_progress_seen = -1;
+static int audio_mux_finish_wait = 0;
+static gint64 audio_mux_requested_us = 0;
+static gint64 audio_mux_auto_hold_until = 0;
+static GtkWidget *audio_mux_popover = NULL;
+
+static int audio_dynamics_mode_from_ui(void)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget("audio_dynamics_mode_combo");
+    int mode = GTK_IS_COMBO_BOX(w) ? gtk_combo_box_get_active(GTK_COMBO_BOX(w)) : -1;
+
+    return (mode < 0 || mode > 2) ? 1 : mode;
+}
+
+static int audio_dynamics_spin_value(const char *name, double scale, int fallback)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget(name);
+
+    if(!GTK_IS_SPIN_BUTTON(w))
+        return fallback;
+    return (int) lrint(gtk_spin_button_get_value(GTK_SPIN_BUTTON(w)) * scale);
+}
+
+static void audio_dynamics_update_sensitivity(void)
+{
+    const int advertised = vims_event_advertised(VIMS_AUDIO_MASTER_DYNAMICS);
+    const int mode = audio_dynamics_mode_from_ui();
+    static const char *const all[] = {
+        "audio_dynamics_mode_combo", NULL
+    };
+    static const char *const ceiling[] = {
+        "audio_dynamics_ceiling_label", "audio_dynamics_ceiling_spin", "audio_dynamics_ceiling_unit", NULL
+    };
+    static const char *const release[] = {
+        "audio_dynamics_release_label", "audio_dynamics_release_spin", "audio_dynamics_release_unit", NULL
+    };
+    GtkWidget *label;
+
+    for(int i = 0; all[i]; i++)
+        audio_sync_set_named_widget_sensitive(all[i], advertised);
+    /* hard clip cuts at full scale, so only soft clip and limiter use the ceiling */
+    for(int i = 0; ceiling[i]; i++)
+        audio_sync_set_named_widget_sensitive(ceiling[i], advertised && mode >= 1);
+    for(int i = 0; release[i]; i++)
+        audio_sync_set_named_widget_sensitive(release[i], advertised && mode == 2);
+
+    label = vj_api_audio_sync_named_widget("audio_dynamics_label");
+    if(label)
+        gtk_widget_set_tooltip_text(label, advertised ?
+            "How the final mix is kept below full scale: a hard clip at full scale, a soft clip that rounds peaks off below the ceiling, or a soft clip followed by a look-ahead limiter." :
+            "The connected veejay has no master dynamics; its output is hard clipped at full scale.");
+}
+
+static gboolean audio_dynamics_send(gpointer data)
+{
+    (void) data;
+
+    audio_dynamics_send_source = 0;
+    if(!info || !vims_event_advertised(VIMS_AUDIO_MASTER_DYNAMICS))
+        return G_SOURCE_REMOVE;
+
+    multi_vims(VIMS_AUDIO_MASTER_DYNAMICS, "%d %d %d",
+               audio_dynamics_mode_from_ui(),
+               CLAMP(audio_dynamics_spin_value("audio_dynamics_ceiling_spin", 10.0, -10), -120, 0),
+               CLAMP(audio_dynamics_spin_value("audio_dynamics_release_spin", 1.0, 120), 10, 2000));
+    audio_dynamics_hold_until = g_get_monotonic_time() + AUDIO_DYNAMICS_HOLD_USEC;
+    return G_SOURCE_REMOVE;
+}
+
+static void audio_dynamics_note_user_change(void)
+{
+    audio_dynamics_update_sensitivity();
+    if(audio_dynamics_send_source)
+        g_source_remove(audio_dynamics_send_source);
+    audio_dynamics_send_source = g_timeout_add(AUDIO_DYNAMICS_SEND_DELAY_MS, audio_dynamics_send, NULL);
+    audio_dynamics_hold_until = g_get_monotonic_time() +
+                                AUDIO_DYNAMICS_SEND_DELAY_MS * 1000 + AUDIO_DYNAMICS_HOLD_USEC;
+}
+
+static void audio_dynamics_sync_from_status(int force)
+{
+    const int *t = info->status_tokens;
+    const int advertised = vims_event_advertised(VIMS_AUDIO_MASTER_DYNAMICS);
+    const int mode = t[VJ_STATUS_AUDIO_DYN_MODE];
+    const int ceiling = CLAMP(t[VJ_STATUS_AUDIO_DYN_CEILING], -120, 0);
+    const int release = CLAMP(t[VJ_STATUS_AUDIO_DYN_RELEASE], 10, 2000);
+    const int mode_valid = advertised && mode >= 0 && mode <= 2;
+    GtkWidget *w;
+
+    if(info->audio_meter) {
+        gvr_audio_meter_set_dynamics(GVR_AUDIO_METER(info->audio_meter), mode_valid ? mode : -1, ceiling);
+        if(mode_valid)
+            gvr_audio_meter_set_gain_reduction(GVR_AUDIO_METER(info->audio_meter),
+                                               MAX(0, t[VJ_STATUS_AUDIO_DYN_GAIN_REDUCTION]));
+    }
+
+    if(advertised != audio_dynamics_advertised_seen) {
+        audio_dynamics_advertised_seen = advertised;
+        audio_dynamics_update_sensitivity();
+        force = 1;
+    }
+    if(!mode_valid)
+        return;
+    if(audio_dynamics_send_source || g_get_monotonic_time() < audio_dynamics_hold_until)
+        return;
+    audio_dynamics_hold_until = 0;
+
+    w = vj_api_audio_sync_named_widget("audio_dynamics_mode_combo");
+    if(GTK_IS_COMBO_BOX(w) && (force || gtk_combo_box_get_active(GTK_COMBO_BOX(w)) != mode)) {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(w), mode);
+        audio_dynamics_update_sensitivity();
+    }
+    w = vj_api_audio_sync_named_widget("audio_dynamics_ceiling_spin");
+    if(GTK_IS_SPIN_BUTTON(w) && (force || audio_dynamics_spin_value("audio_dynamics_ceiling_spin", 10.0, ceiling) != ceiling))
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), ceiling / 10.0);
+    w = vj_api_audio_sync_named_widget("audio_dynamics_release_spin");
+    if(GTK_IS_SPIN_BUTTON(w) && (force || audio_dynamics_spin_value("audio_dynamics_release_spin", 1.0, release) != release))
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), (gdouble) release);
+}
+
+/* WAV mux (VIMS_AUDIO_MUX_WAV, VIMS_AUDIO_MUX_AUTO) */
+
+static int audio_mux_running(void)
+{
+    if(!vims_event_advertised(VIMS_AUDIO_MUX_WAV))
+        return 0;
+    if(info->status_tokens[VJ_STATUS_AUDIO_MUX_PROGRESS] >= 0)
+        return 1;
+    return audio_mux_requested_us > 0 &&
+           g_get_monotonic_time() - audio_mux_requested_us < AUDIO_MUX_START_GRACE_USEC;
+}
+
+static void audio_mux_status_text(const char *text)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget("sample_audio_mux_status");
+
+    if(GTK_IS_LABEL(w))
+        gtk_label_set_text(GTK_LABEL(w), text ? text : "");
+}
+
+static void audio_mux_progress_show(const char *name, int running, int progress)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget(name);
+    char text[64];
+
+    if(!GTK_IS_PROGRESS_BAR(w))
+        return;
+    if(!running) {
+        gtk_widget_hide(w);
+        return;
+    }
+    if(progress >= 0) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(w), CLAMP(progress, 0, 100) / 100.0);
+        snprintf(text, sizeof(text), "Muxing WAV \342\200\246 %d%%", CLAMP(progress, 0, 100));
+    }
+    else {
+        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(w));
+        snprintf(text, sizeof(text), "Starting mux \342\200\246");
+    }
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(w), text);
+    gtk_widget_show(w);
+}
+
+/* the sample the mux would start from has a WAV slot to use */
+static int audio_mux_sample_has_wav(void)
+{
+    const int *t = info->status_tokens;
+
+    if(t[SAMPLE_AUDIO_SYNC_PROFILE] > 0)
+        return 1;
+    return (t[VJ_STATUS_AUDIO_WAV_SLOT_MASK] & ((1 << SAMPLE_AUDIO_SYNC_PROFILE_MAX) - 1)) != 0;
+}
+
+static void audio_mux_update_sensitivity(void)
+{
+    const int *t = info->status_tokens;
+    const int advertised = vims_event_advertised(VIMS_AUDIO_MUX_WAV);
+    const int auto_advertised = vims_event_advertised(VIMS_AUDIO_MUX_AUTO);
+    const int sample = ui_playmode_is_sample(t[PLAY_MODE]) && t[CURRENT_ID] > 0;
+    const int has_wav = audio_mux_sample_has_wav();
+    const int running = audio_mux_running();
+    GtkWidget *button = vj_api_audio_sync_named_widget("sample_audio_mux_button");
+    GtkWidget *toggle = vj_api_audio_sync_named_widget("sample_record_mux_auto_toggle");
+    const char *tip;
+    static const char *button_tip = NULL;
+    static int toggle_state = -1;
+
+    if(button) {
+        gtk_widget_set_sensitive(button, advertised && sample && has_wav && !running);
+        if(!advertised)
+            tip = "The connected veejay cannot mux a WAV into a clip.";
+        else if(!sample)
+            tip = "Play a sample to mux a WAV into a new clip from it.";
+        else if(!has_wav)
+            tip = "Store a WAV in a profile slot on the Audio tab first.";
+        else if(running)
+            tip = "A mux is running; wait for it to finish.";
+        else
+            tip = "Render this sample with a WAV slot as its audio into a new sample. The mux runs in the background; this sample stays as it is.";
+        if(tip != button_tip) {
+            button_tip = tip;
+            gtk_widget_set_tooltip_text(button, tip);
+        }
+    }
+    if(toggle && toggle_state != auto_advertised) {
+        toggle_state = auto_advertised;
+        gtk_widget_set_sensitive(toggle, auto_advertised);
+        gtk_widget_set_tooltip_text(toggle, auto_advertised ?
+            "When a recording of a sample with a WAV route stops, render the recording with its WAV as the audio into one more new sample." :
+            "The connected veejay cannot mux a WAV into a recording.");
+    }
+}
+
+static void audio_mux_auto_note_user_change(void)
+{
+    audio_mux_auto_hold_until = g_get_monotonic_time() + AUDIO_MUX_AUTO_HOLD_USEC;
+}
+
+static void audio_mux_sync_from_status(int force)
+{
+    const int *t = info->status_tokens;
+    const int advertised = vims_event_advertised(VIMS_AUDIO_MUX_WAV);
+    const int auto_advertised = vims_event_advertised(VIMS_AUDIO_MUX_AUTO);
+    const int progress = advertised ? t[VJ_STATUS_AUDIO_MUX_PROGRESS] : -1;
+    const int result = t[VJ_STATUS_AUDIO_MUX_RESULT];
+    const int was_running = audio_mux_progress_seen >= 0;
+    int running;
+    GtkWidget *toggle;
+    char text[128];
+
+    if((advertised | (auto_advertised << 1)) != audio_mux_advertised_seen) {
+        audio_mux_advertised_seen = advertised | (auto_advertised << 1);
+        force = 1;
+    }
+
+    if(progress >= 0)
+        audio_mux_requested_us = 0;
+    else if(audio_mux_requested_us > 0 &&
+            g_get_monotonic_time() - audio_mux_requested_us >= AUDIO_MUX_START_GRACE_USEC) {
+        audio_mux_requested_us = 0;
+        vj_msg(VEEJAY_MSG_WARNING, "veejay did not start the mux; see the veejay log");
+        audio_mux_status_text("veejay did not start the mux; see the veejay log.");
+    }
+    running = audio_mux_running();
+    audio_mux_progress_show("sample_audio_mux_progress", running, progress);
+    audio_mux_progress_show("sample_record_mux_progress", running, progress);
+
+    if(advertised || auto_advertised) {
+        if(audio_mux_result_seen == INT_MIN) {
+            /* what the engine reports at connect happened before this client */
+            audio_mux_result_seen = result;
+        }
+        else if(result != audio_mux_result_seen) {
+            audio_mux_result_seen = result;
+            audio_mux_requested_us = 0;
+            audio_mux_finish_wait = 0;
+            if(result > 0) {
+                vj_msg(VEEJAY_MSG_INFO, "Muxed clip added as sample %d", result);
+                snprintf(text, sizeof(text), "Muxed clip added as sample %d.", result);
+                audio_mux_status_text(text);
+                info->uc.reload_hint[HINT_SLIST] = 1;
+            }
+            else if(result == -1) {
+                vj_msg(VEEJAY_MSG_ERROR, "Muxing the WAV into a new clip failed; see the veejay log");
+                audio_mux_status_text("The last mux failed; see the veejay log.");
+            }
+        }
+        else if(was_running && progress < 0) {
+            /* the result may follow the end of the progress a status later */
+            audio_mux_finish_wait = 3;
+        }
+        else if(audio_mux_finish_wait > 0 && --audio_mux_finish_wait == 0 && result == -1) {
+            /* a second failure in a row leaves the result token unchanged */
+            vj_msg(VEEJAY_MSG_ERROR, "Muxing the WAV into a new clip failed; see the veejay log");
+            audio_mux_status_text("The last mux failed; see the veejay log.");
+        }
+    }
+    audio_mux_progress_seen = progress;
+
+    toggle = vj_api_audio_sync_named_widget("sample_record_mux_auto_toggle");
+    if(GTK_IS_TOGGLE_BUTTON(toggle) && auto_advertised &&
+       g_get_monotonic_time() >= audio_mux_auto_hold_until) {
+        const gboolean on = t[VJ_STATUS_AUDIO_MUX_AUTO] > 0;
+        audio_mux_auto_hold_until = 0;
+        if(force || gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(toggle)) != on)
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(toggle), on);
+    }
+
+    audio_mux_update_sensitivity();
+}
+
+typedef struct {
+    int sample_id;
+    GtkWidget *slot_combo;
+    GtkWidget *anchor_radio;
+    GtkWidget *ms_radio;
+    GtkWidget *ms_spin;
+    GtkWidget *mode_combo;
+} audio_mux_dialog_t;
+
+static void audio_mux_dialog_start_toggled(GtkToggleButton *button, gpointer data)
+{
+    audio_mux_dialog_t *d = data;
+    (void) button;
+    gtk_widget_set_sensitive(d->ms_spin, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(d->ms_radio)));
+}
+
+static void audio_mux_dialog_start(GtkButton *button, gpointer data)
+{
+    audio_mux_dialog_t *d = data;
+    const char *slot_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(d->slot_combo));
+    const int slot = slot_id ? atoi(slot_id) : 0;
+    const int from_anchor = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(d->anchor_radio));
+    const int wav_ms = from_anchor ? -1 : gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(d->ms_spin));
+    const int mode = gtk_combo_box_get_active(GTK_COMBO_BOX(d->mode_combo)) == 1 ? 1 : 0;
+    (void) button;
+
+    if(!vims_event_advertised(VIMS_AUDIO_MUX_WAV)) {
+        vj_msg(VEEJAY_MSG_ERROR, "The connected veejay cannot mux a WAV into a clip");
+        return;
+    }
+    multi_vims(VIMS_AUDIO_MUX_WAV, "%d %d %d %d", d->sample_id, slot, wav_ms, mode);
+    audio_mux_requested_us = g_get_monotonic_time();
+    if(slot > 0)
+        vj_msg(VEEJAY_MSG_INFO, "Muxing WAV slot %d into a new clip from sample %d", slot, d->sample_id);
+    else
+        vj_msg(VEEJAY_MSG_INFO, "Muxing the bound WAV into a new clip from sample %d", d->sample_id);
+    audio_mux_status_text("");
+    audio_mux_update_sensitivity();
+    audio_mux_progress_show("sample_audio_mux_progress", 1, -1);
+    audio_mux_progress_show("sample_record_mux_progress", 1, -1);
+    if(audio_mux_popover)
+        gtk_widget_hide(audio_mux_popover);
+}
+
+static void audio_mux_dialog_cancel(GtkButton *button, gpointer data)
+{
+    (void) button;
+    (void) data;
+    if(audio_mux_popover)
+        gtk_widget_hide(audio_mux_popover);
+}
+
+static GtkWidget *audio_mux_field_label(const char *text)
+{
+    GtkWidget *l = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(l), 0.0);
+    gtk_widget_set_valign(l, GTK_ALIGN_CENTER);
+    return l;
+}
+
+/* WAV time heard at the sample's first frame according to its anchor pair */
+static int audio_mux_anchor_start_ms(const int *t, double fps)
+{
+    const int video_anchor = t[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR];
+    const int wav_anchor_ms = t[SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS];
+    const int start = MIN(t[SAMPLE_START], t[SAMPLE_END]);
+
+    if(fps <= 0.0)
+        return MAX(0, wav_anchor_ms);
+    return MAX(0, (int) lrint(wav_anchor_ms - (video_anchor - start) * 1000.0 / fps));
+}
+
+/* the mux form for the playing sample; parent is the box the caller packs it in */
+static GtkWidget *audio_mux_dialog_build(const int *t, double fps, audio_mux_dialog_t *d)
+{
+    const int bound = t[SAMPLE_AUDIO_SYNC_PROFILE];
+    const int routed = t[SAMPLE_AUDIO_SYNC_SOURCE] == SAMPLE_AUDIO_SYNC_SOURCE_WAV &&
+                       t[SAMPLE_AUDIO_SYNC_MODE] != SAMPLE_AUDIO_SYNC_OFF && bound > 0;
+    const int mask = t[VJ_STATUS_AUDIO_WAV_SLOT_MASK];
+    GtkWidget *grid = gtk_grid_new();
+    GtkWidget *title, *ms_box, *hint, *buttons, *cancel, *start;
+    char *text;
+    char id[8];
+    int row = 0;
+
+    d->sample_id = t[CURRENT_ID];
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 10);
+
+    text = g_strdup_printf("Mux a WAV into a new clip from sample %d", d->sample_id);
+    title = gtk_label_new(text);
+    g_free(text);
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(title), "record-card-title");
+    gtk_grid_attach(GTK_GRID(grid), title, 0, row++, 2, 1);
+
+    /* slot: the bound one first, then every slot that holds a file */
+    d->slot_combo = gtk_combo_box_text_new();
+    if(bound > 0) {
+        char *desc = audio_wav_slot_describe(bound);
+        text = desc ? g_strdup_printf("Bound slot %d \302\267 %s", bound, desc) : g_strdup_printf("Bound slot %d", bound);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(d->slot_combo), "0", text);
+        g_free(text);
+        g_free(desc);
+    }
+    for(int slot = 1; slot <= SAMPLE_AUDIO_SYNC_PROFILE_MAX; slot++) {
+        char *desc;
+        if(slot == bound || !(mask & (1 << (slot - 1))))
+            continue;
+        desc = audio_wav_slot_describe(slot);
+        text = desc ? g_strdup_printf("Slot %d \302\267 %s", slot, desc) : g_strdup_printf("Slot %d", slot);
+        snprintf(id, sizeof(id), "%d", slot);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(d->slot_combo), id, text);
+        g_free(text);
+        g_free(desc);
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(d->slot_combo), 0);
+    gtk_widget_set_hexpand(d->slot_combo, TRUE);
+    gtk_widget_set_tooltip_text(d->slot_combo, "The WAV profile slot whose audio goes into the new clip.");
+    gtk_grid_attach(GTK_GRID(grid), audio_mux_field_label("WAV slot"), 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), d->slot_combo, 1, row++, 1, 1);
+
+    /* where the WAV starts against the clip */
+    d->anchor_radio = gtk_radio_button_new_with_label(NULL, "From the anchor pair");
+    d->ms_radio = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(d->anchor_radio),
+                                                             "WAV time at the first frame");
+    d->ms_spin = gtk_spin_button_new_with_range(0, 24.0 * 3600.0 * 1000.0, 10);
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(d->ms_spin), 0);
+    gtk_entry_set_width_chars(GTK_ENTRY(d->ms_spin), 8);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(d->ms_spin), routed ? audio_mux_anchor_start_ms(t, fps) : 0);
+    gtk_widget_set_tooltip_text(d->anchor_radio,
+        "Place the WAV as the sample's audio route does: the anchor pair says which WAV time plays at which frame.");
+    gtk_widget_set_tooltip_text(d->ms_spin, "WAV time in milliseconds heard at the sample's first frame.");
+    ms_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_pack_start(GTK_BOX(ms_box), d->ms_radio, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ms_box), d->ms_spin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ms_box), gtk_label_new("ms"), FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), audio_mux_field_label("Start"), 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), d->anchor_radio, 1, row++, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), ms_box, 1, row++, 1, 1);
+    if(!routed) {
+        gtk_widget_set_sensitive(d->anchor_radio, FALSE);
+        gtk_widget_set_tooltip_text(d->anchor_radio,
+            "This sample has no WAV route with an anchor pair; give the WAV time at the first frame.");
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->ms_radio), TRUE);
+    }
+    gtk_widget_set_sensitive(d->ms_spin, !routed);
+    g_signal_connect(d->ms_radio, "toggled", G_CALLBACK(audio_mux_dialog_start_toggled), d);
+
+    d->mode_combo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(d->mode_combo), "Replace the clip's audio");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(d->mode_combo), "Mix with the original audio");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(d->mode_combo), 0);
+    gtk_grid_attach(GTK_GRID(grid), audio_mux_field_label("Audio"), 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), d->mode_combo, 1, row++, 1, 1);
+
+    hint = gtk_label_new("The mux runs in the background and adds the result as a new sample.");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), 44);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hint), "dim-label");
+    gtk_grid_attach(GTK_GRID(grid), hint, 0, row++, 2, 1);
+
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    cancel = gtk_button_new_with_label("Cancel");
+    start = gtk_button_new_with_label("Start");
+    gtk_style_context_add_class(gtk_widget_get_style_context(start), "suggested-action");
+    g_signal_connect(cancel, "clicked", G_CALLBACK(audio_mux_dialog_cancel), d);
+    g_signal_connect(start, "clicked", G_CALLBACK(audio_mux_dialog_start), d);
+    gtk_box_pack_start(GTK_BOX(buttons), cancel, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(buttons), start, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), buttons, 0, row++, 2, 1);
+
+    return grid;
+}
+
+static gboolean audio_mux_popover_destroy(gpointer data)
+{
+    gtk_widget_destroy(GTK_WIDGET(data));
+    g_object_unref(data);
+    return G_SOURCE_REMOVE;
+}
+
+/* a closed form is not reused: the next one reads the status afresh */
+static void audio_mux_popover_closed(GtkPopover *popover, gpointer data)
+{
+    (void) data;
+    if(audio_mux_popover != GTK_WIDGET(popover))
+        return;
+    audio_mux_popover = NULL;
+    g_idle_add(audio_mux_popover_destroy, g_object_ref(popover));
+}
+
+static void sample_audio_mux_open(GtkWidget *button)
+{
+    audio_mux_dialog_t *d;
+    GtkWidget *form;
+
+    if(!info || !GTK_IS_WIDGET(button))
+        return;
+    audio_mux_update_sensitivity();
+    if(!gtk_widget_is_sensitive(button))
+        return;
+    if(audio_mux_popover) {
+        GtkWidget *old = audio_mux_popover;
+        audio_mux_popover = NULL;
+        gtk_widget_destroy(old);
+    }
+
+    d = g_new0(audio_mux_dialog_t, 1);
+    form = audio_mux_dialog_build(info->status_tokens, info->el.fps, d);
+    audio_mux_popover = gtk_popover_new(button);
+    g_object_set_data_full(G_OBJECT(audio_mux_popover), "audio-mux-dialog", d, g_free);
+    gtk_popover_set_position(GTK_POPOVER(audio_mux_popover), GTK_POS_BOTTOM);
+    gtk_container_add(GTK_CONTAINER(audio_mux_popover), form);
+    g_signal_connect(audio_mux_popover, "closed", G_CALLBACK(audio_mux_popover_closed), NULL);
+    gtk_widget_show_all(form);
+    gtk_widget_show(audio_mux_popover);
+}
+
+static void audio_dynamics_mux_reset_connection(void)
+{
+    if(audio_dynamics_send_source) {
+        g_source_remove(audio_dynamics_send_source);
+        audio_dynamics_send_source = 0;
+    }
+    audio_dynamics_hold_until = 0;
+    audio_dynamics_advertised_seen = -1;
+    audio_mux_advertised_seen = -1;
+    audio_mux_result_seen = INT_MIN;
+    audio_mux_progress_seen = -1;
+    audio_mux_finish_wait = 0;
+    audio_mux_requested_us = 0;
+    audio_mux_auto_hold_until = 0;
+    if(audio_mux_popover)
+        gtk_widget_hide(audio_mux_popover);
+    if(info && info->main_window)
+        audio_mux_status_text("");
+}
+
+/* output meter, master volume, dynamics, mux and the slot list, from the status tokens */
 static void update_audio_output_status(int *history, int force)
 {
     const int *t = info->status_tokens;
@@ -21223,6 +21773,9 @@ static void update_audio_output_status(int *history, int force)
 
     if(force || history[SAMPLE_AUDIO_SYNC_PROFILE] != t[SAMPLE_AUDIO_SYNC_PROFILE])
         sample_audio_sync_view_slot_changed();
+
+    audio_dynamics_sync_from_status(force);
+    audio_mux_sync_from_status(force);
 }
 
 static void audio_sync_view_reset_connection(void)
@@ -21242,6 +21795,7 @@ static void audio_sync_view_reset_connection(void)
     }
     if(info && info->audio_meter)
         gvr_audio_meter_reset(GVR_AUDIO_METER(info->audio_meter));
+    audio_dynamics_mux_reset_connection();
 }
 
 static void audio_sync_view_create(void)
@@ -23010,6 +23564,8 @@ int vj_gui_switch_cached_track(int old_track,
     info->uc.reload_hint[HINT_ENTRY] = 1;
     info->uc.reload_hint[HINT_HISTORY] = 1;
     info->uc.reload_hint[HINT_KF] = 1;
+    /* slots, peaks, dynamics and mux results belong to the previous engine */
+    audio_sync_view_reset_connection();
 
     single_vims(VIMS_PROMOTION);
     vj_gui_update_sync_samplelist_sensitivity();

@@ -2599,6 +2599,67 @@ button.multi-track-switch image {
     color: #ef7d6c;
 }
 
+/* per-track audio strip: mute, route badge, output meter */
+.multi-track-audio-strip {
+    min-height: 18px;
+}
+
+button.multi-track-audio-mute {
+    min-width: 20px;
+    min-height: 16px;
+    padding: 0 3px;
+    margin: 0;
+    border-radius: 2px;
+}
+
+button.multi-track-audio-mute image {
+    min-width: 12px;
+    min-height: 12px;
+}
+
+button.multi-track-audio-mute:checked {
+    background-color: #5a2a26;
+    border-color: #b0544a;
+    color: #ffb3a8;
+}
+
+.multi-track-audio-route {
+    font-size: 78%;
+    font-weight: bold;
+    padding: 0 5px;
+    border: 1px solid @border-color;
+    border-radius: 3px;
+    background-color: shade(@panel-color, 1.12);
+    color: @text-muted;
+}
+
+.multi-track-audio-route.multi-track-audio-route-original {
+    color: @text-color;
+}
+
+.multi-track-audio-route.multi-track-audio-route-wav {
+    background-color: #24402f;
+    border-color: #4f9a72;
+    color: #d7f5e3;
+}
+
+.multi-track-audio-route.multi-track-audio-route-jack {
+    background-color: #27364f;
+    border-color: #5a7fb8;
+    color: #dce8ff;
+}
+
+.multi-track-audio-route.multi-track-audio-route-mix {
+    background-color: #43381f;
+    border-color: @warn-color;
+    color: #f3e3bd;
+}
+
+.multi-track-audio-on-air .multi-track-audio-route {
+    border-color: @slot-playing-color;
+    box-shadow: inset 0 0 0 1px alpha(@slot-playing-color, 0.35);
+}
+
 .multi-track-transition-controls {
     padding: 2px 4px 3px 4px;
     min-height: 26px;

@@ -32,6 +32,12 @@ G_BEGIN_DECLS
  * stays lit until the meter is clicked; a click also restarts the xrun
  * count shown next to it.
  *
+ * With master dynamics reported, a marker on the scale shows the output
+ * ceiling, a thin strip along the top of the bar grows down the scale from
+ * the ceiling by the gain the limiter takes off, and a GR readout holds the
+ * largest reduction for a moment.  The clip latch keeps meaning that the
+ * output clipped.
+ *
  * The meter holds no connection; the caller pushes engine values at status
  * rate.
  */
@@ -54,6 +60,16 @@ void gvr_audio_meter_set_counters(GvrAudioMeter *meter, guint clips, guint xruns
 void gvr_audio_meter_set_idle(GvrAudioMeter *meter);
 /* clear the clip latch and restart the xrun count, as a click does */
 void gvr_audio_meter_reset(GvrAudioMeter *meter);
+
+/* master dynamics on the output: mode -1 when the engine reports none (no
+ * ceiling marker, no gain reduction readout), 0 hard clip at full scale,
+ * 1 soft clip, 2 soft clip with look-ahead limiter; ceiling in 0.1 dBFS */
+void gvr_audio_meter_set_dynamics(GvrAudioMeter *meter, gint mode, gint ceiling_db10);
+/* largest gain reduction since the previous update, 0.1 dB, 0 = none */
+void gvr_audio_meter_set_gain_reduction(GvrAudioMeter *meter, gint gr_db10);
+/* compact: a slim bar with a clip lamp at its end and no scale or
+ * counters, for track headers */
+void gvr_audio_meter_set_compact(GvrAudioMeter *meter, gboolean compact);
 
 G_END_DECLS
 

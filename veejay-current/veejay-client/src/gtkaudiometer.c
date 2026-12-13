@@ -29,6 +29,12 @@
 #define AM_XRUN_FLASH_USEC  1200000
 #define AM_CLIP_W           38.0
 #define AM_XRUN_W           70.0
+#define AM_GR_W             62.0
+#define AM_GR_FALL_DB_S     12.0
+#define AM_GR_HOLD_USEC     1500000
+#define AM_GR_HOLD_FALL_DB_S 6.0
+#define AM_GR_STRIP_H        3.0
+#define AM_COMPACT_LAMP_W    6.0
 #define AM_GAP               6.0
 #define AM_LABEL_H          11.0
 #define AM_FRAME_MS         33
@@ -50,6 +56,13 @@ struct _GvrAudioMeter {
     guint xrun_base;
     gboolean clip_latched;
     gint64 xrun_flash_until;
+
+    gboolean compact;
+    gint dyn_mode;
+    gdouble ceiling_db;
+    gdouble gr_db;
+    gdouble gr_hold_db;
+    gint64 gr_hold_time;
 };
 
 struct _GvrAudioMeterClass {
@@ -151,10 +164,17 @@ static gboolean am_tick(gpointer data)
             m->hold_db = m->display_db;
     }
 
+    m->gr_db = MAX(0.0, m->gr_db - AM_GR_FALL_DB_S * dt);
+    if(now - m->gr_hold_time > AM_GR_HOLD_USEC) {
+        m->gr_hold_db -= AM_GR_HOLD_FALL_DB_S * dt;
+        if(m->gr_hold_db < m->gr_db)
+            m->gr_hold_db = m->gr_db;
+    }
+
     gtk_widget_queue_draw(widget);
 
     if(m->display_db <= AM_FLOOR_DB - 10.0 && m->hold_db <= AM_FLOOR_DB - 10.0 &&
-       now > m->xrun_flash_until) {
+       m->gr_hold_db <= 0.0 && now > m->xrun_flash_until) {
         m->timer_id = 0;
         m->last_tick = 0;
         return G_SOURCE_REMOVE;
@@ -230,7 +250,80 @@ void gvr_audio_meter_reset(GvrAudioMeter *m)
     m->xrun_base = m->xruns;
     m->xrun_flash_until = 0;
     m->hold_db = m->display_db;
+    m->gr_hold_db = m->gr_db;
     gtk_widget_queue_draw(GTK_WIDGET(m));
+}
+
+static void am_update_tooltip(GvrAudioMeter *m)
+{
+    const char *tip;
+
+    if(m->compact)
+        tip = "Output level of this track in dBFS. The lamp at the end lights when the output clipped "
+              "and stays lit until the meter is clicked.";
+    else if(m->dyn_mode >= 1)
+        tip = "Output level of the final mix in dBFS, with peak hold. The blue line marks the output ceiling; "
+              "the amber strip and GR show the gain the master dynamics take off, GR holding the largest reduction. "
+              "CLIP lights when the output clipped and stays lit; XRUN counts output dropouts. "
+              "Click to clear CLIP and restart the XRUN count.";
+    else
+        tip = "Output level of the final mix in dBFS, with peak hold. "
+              "CLIP lights when the output clipped and stays lit; XRUN counts output dropouts. "
+              "Click to clear CLIP and restart the XRUN count.";
+    gtk_widget_set_tooltip_text(GTK_WIDGET(m), tip);
+}
+
+void gvr_audio_meter_set_dynamics(GvrAudioMeter *m, gint mode, gint ceiling_db10)
+{
+    gdouble ceiling;
+
+    g_return_if_fail(GVR_IS_AUDIO_METER(m));
+
+    if(mode < 0 || mode > 2)
+        mode = -1;
+    ceiling = CLAMP(ceiling_db10, -120, 0) / 10.0;
+    if(mode == m->dyn_mode && ceiling == m->ceiling_db)
+        return;
+    m->dyn_mode = mode;
+    m->ceiling_db = ceiling;
+    if(mode < 1) {
+        m->gr_db = 0.0;
+        m->gr_hold_db = 0.0;
+    }
+    am_update_tooltip(m);
+    gtk_widget_queue_draw(GTK_WIDGET(m));
+}
+
+void gvr_audio_meter_set_gain_reduction(GvrAudioMeter *m, gint gr_db10)
+{
+    gdouble gr;
+
+    g_return_if_fail(GVR_IS_AUDIO_METER(m));
+
+    if(m->dyn_mode < 1)
+        return;
+    gr = CLAMP(gr_db10, 0, 600) / 10.0;
+    if(gr > m->gr_db)
+        m->gr_db = gr;
+    if(gr >= m->gr_hold_db && gr > 0.0) {
+        m->gr_hold_db = gr;
+        m->gr_hold_time = g_get_monotonic_time();
+    }
+    if(gr > 0.0)
+        am_animate(m);
+}
+
+void gvr_audio_meter_set_compact(GvrAudioMeter *m, gboolean compact)
+{
+    g_return_if_fail(GVR_IS_AUDIO_METER(m));
+
+    compact = compact ? TRUE : FALSE;
+    if(m->compact == compact)
+        return;
+    m->compact = compact;
+    gtk_widget_set_size_request(GTK_WIDGET(m), compact ? 36 : 220, compact ? 10 : 28);
+    am_update_tooltip(m);
+    gtk_widget_queue_resize(GTK_WIDGET(m));
 }
 
 void gvr_audio_meter_set_idle(GvrAudioMeter *m)
@@ -245,6 +338,8 @@ void gvr_audio_meter_set_idle(GvrAudioMeter *m)
     m->have_base = FALSE;
     m->clip_latched = FALSE;
     m->xrun_flash_until = 0;
+    m->gr_db = 0.0;
+    m->gr_hold_db = 0.0;
     gtk_widget_queue_draw(GTK_WIDGET(m));
 }
 
@@ -259,6 +354,138 @@ static void am_draw_text(cairo_t *cr, PangoLayout *layout, gdouble x, gdouble y)
     pango_cairo_show_layout(cr, layout);
 }
 
+/* LED zones: green, yellow from -18 dB, orange from -6 dB, red from -3 dB */
+static cairo_pattern_t *am_level_gradient(gdouble x, gdouble w)
+{
+    cairo_pattern_t *grad = cairo_pattern_create_linear(x, 0, x + w, 0);
+
+    cairo_pattern_add_color_stop_rgb(grad, 0.0,                 0.16, 0.66, 0.36);
+    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-18.0), 0.25, 0.82, 0.42);
+    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-18.0), 0.86, 0.80, 0.25);
+    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-6.0),  0.93, 0.80, 0.25);
+    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-6.0),  0.98, 0.55, 0.16);
+    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-3.0),  0.98, 0.55, 0.16);
+    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-3.0),  0.96, 0.24, 0.20);
+    cairo_pattern_add_color_stop_rgb(grad, 1.0,                 0.96, 0.24, 0.20);
+    return grad;
+}
+
+/* the segmented bar with its peak hold inside the well at x, y, w, h */
+static void am_draw_bar(GvrAudioMeter *m, cairo_t *cr, gboolean on, gdouble dim,
+                        gdouble x, gdouble y, gdouble w, gdouble h, gdouble cell)
+{
+    cairo_pattern_t *grad = am_level_gradient(x, w);
+    const gdouble lit = on ? am_deflection(m->display_db) : 0.0;
+
+    cairo_save(cr);
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_clip(cr);
+    cairo_new_path(cr);
+    for(gdouble cx = x; cx < x + w; cx += cell + 1.0)
+        cairo_rectangle(cr, cx, y, cell, h);
+    cairo_clip(cr);
+
+    /* unlit */
+    cairo_set_source(cr, grad);
+    cairo_paint_with_alpha(cr, 0.13 * dim);
+
+    if(lit > 0.0) {
+        cairo_rectangle(cr, x, y, w * lit, h);
+        cairo_clip(cr);
+        cairo_set_source(cr, grad);
+        cairo_paint(cr);
+    }
+    cairo_restore(cr);
+
+    /* peak hold */
+    if(on && m->hold_db > AM_FLOOR_DB) {
+        const gdouble hx = MAX(x, floor(x + w * am_deflection(m->hold_db)) - 1.0);
+        cairo_set_source(cr, grad);
+        cairo_rectangle(cr, hx, y, 2.0, h);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.35);
+        cairo_rectangle(cr, hx, y, 2.0, h);
+        cairo_fill(cr);
+    }
+    cairo_pattern_destroy(grad);
+}
+
+/* ceiling marker across the well, and the gain reduction strip in its own
+ * lane along the top of the well (strip_h > 0): the strip starts at the
+ * ceiling and grows down the scale by the reduction */
+static void am_draw_dynamics(GvrAudioMeter *m, cairo_t *cr, gboolean on, gdouble dim,
+                             gdouble x, gdouble y, gdouble w, gdouble h, gdouble strip_h)
+{
+    gdouble cx;
+
+    if(m->dyn_mode < 1)
+        return;
+
+    cx = floor(x + w * am_deflection(m->ceiling_db)) + 0.5;
+
+    if(strip_h > 0.0) {
+        cairo_set_source_rgba(cr, 0.98, 0.70, 0.22, 0.10 * dim);
+        cairo_rectangle(cr, x, y, cx - x, strip_h);
+        cairo_fill(cr);
+        if(on && m->gr_db > 0.05) {
+            const gdouble lx = x + w * am_deflection(m->ceiling_db - m->gr_db);
+            cairo_set_source_rgba(cr, 0.98, 0.70, 0.22, 1.0);
+            cairo_rectangle(cr, lx, y, cx - lx, strip_h);
+            cairo_fill(cr);
+        }
+        if(on && m->gr_hold_db > 0.05) {
+            const gdouble hx = floor(x + w * am_deflection(m->ceiling_db - m->gr_hold_db));
+            cairo_set_source_rgba(cr, 1.0, 0.88, 0.55, 1.0);
+            cairo_rectangle(cr, hx - 1.0, y, 2.0, strip_h);
+            cairo_fill(cr);
+        }
+    }
+
+    /* dark halo keeps the line visible over lit segments */
+    cairo_set_line_width(cr, 3.0);
+    cairo_set_source_rgba(cr, 0.05, 0.06, 0.08, 0.65 * dim);
+    cairo_move_to(cr, cx, y - 1.0);
+    cairo_line_to(cr, cx, y + h + 1.0);
+    cairo_stroke(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 0.72, 0.86, 1.0, 0.95 * dim);
+    cairo_move_to(cr, cx, y - 1.0);
+    cairo_line_to(cr, cx, y + h + 1.0);
+    cairo_stroke(cr);
+}
+
+static gboolean am_draw_compact(GvrAudioMeter *m, cairo_t *cr, gdouble w, gdouble h,
+                                gboolean on, gdouble dim, const GdkRGBA *bg, const GdkRGBA *border)
+{
+    const gdouble lamp_x = w - AM_COMPACT_LAMP_W - 0.5;
+    const gdouble well_w = MAX(8.0, lamp_x - 2.0 - 0.5);
+    const gdouble well_h = MAX(4.0, h - 1.0);
+
+    am_rounded_rect(cr, 0.5, 0.5, well_w, well_h, 2.0);
+    cairo_set_source_rgba(cr, bg->red * 0.6, bg->green * 0.6, bg->blue * 0.6, 1.0);
+    cairo_fill_preserve(cr);
+    am_set_rgba(cr, border, 1.0);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    am_draw_bar(m, cr, on, dim, 1.5, 1.5, well_w - 2.0, well_h - 2.0, 2.0);
+    am_draw_dynamics(m, cr, on, dim, 1.5, 1.5, well_w - 2.0, well_h - 2.0, 0.0);
+
+    am_rounded_rect(cr, lamp_x, 0.5, AM_COMPACT_LAMP_W, well_h, 2.0);
+    if(on && m->clip_latched) {
+        cairo_set_source_rgba(cr, 0.90, 0.20, 0.20, 1.0);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 1.0, 0.45, 0.42, 1.0);
+    }
+    else {
+        cairo_set_source_rgba(cr, bg->red * 0.6, bg->green * 0.6, bg->blue * 0.6, 1.0);
+        cairo_fill_preserve(cr);
+        am_set_rgba(cr, border, 1.0);
+    }
+    cairo_stroke(cr);
+    return FALSE;
+}
+
 static gboolean am_draw(GtkWidget *widget, cairo_t *cr)
 {
     GvrAudioMeter *m = GVR_AUDIO_METER(widget);
@@ -266,10 +493,9 @@ static gboolean am_draw(GtkWidget *widget, cairo_t *cr)
     const gdouble h = gtk_widget_get_allocated_height(widget);
     const gboolean on = m->valid && gtk_widget_is_sensitive(widget);
     const gdouble dim = on ? 1.0 : 0.45;
+    const gboolean has_gr = m->dyn_mode >= 0;
     GdkRGBA bg, border, text, muted;
-    gdouble bar_x, bar_y, bar_w, bar_h, clip_x, xrun_x;
-    gdouble lit;
-    cairo_pattern_t *grad;
+    gdouble bar_x, bar_y, bar_w, bar_h, clip_x, xrun_x, gr_x;
     PangoLayout *layout;
     gint tw, th;
     char buf[32];
@@ -281,11 +507,15 @@ static gboolean am_draw(GtkWidget *widget, cairo_t *cr)
     am_lookup(widget, "text-color", "theme_fg_color", 0.92, 0.92, 0.92, &text);
     am_lookup(widget, "text-muted", "insensitive_fg_color", 0.52, 0.54, 0.60, &muted);
 
+    if(m->compact)
+        return am_draw_compact(m, cr, w, h, on, dim, &bg, &border);
+
     xrun_x = w - AM_XRUN_W;
     clip_x = xrun_x - AM_GAP - AM_CLIP_W;
+    gr_x = has_gr ? clip_x - AM_GAP - AM_GR_W : clip_x;
     bar_x = 1.0;
     bar_y = 2.0;
-    bar_w = MAX(20.0, clip_x - AM_GAP - bar_x);
+    bar_w = MAX(20.0, gr_x - AM_GAP - bar_x);
     bar_h = MAX(6.0, h - AM_LABEL_H - bar_y - 1.0);
 
     /* well */
@@ -296,50 +526,14 @@ static gboolean am_draw(GtkWidget *widget, cairo_t *cr)
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
 
-    /* LED zones: green, yellow from -18 dB, orange from -6 dB, red from -3 dB */
-    grad = cairo_pattern_create_linear(bar_x, 0, bar_x + bar_w, 0);
-    cairo_pattern_add_color_stop_rgb(grad, 0.0,                 0.16, 0.66, 0.36);
-    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-18.0), 0.25, 0.82, 0.42);
-    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-18.0), 0.86, 0.80, 0.25);
-    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-6.0),  0.93, 0.80, 0.25);
-    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-6.0),  0.98, 0.55, 0.16);
-    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-3.0),  0.98, 0.55, 0.16);
-    cairo_pattern_add_color_stop_rgb(grad, am_deflection(-3.0),  0.96, 0.24, 0.20);
-    cairo_pattern_add_color_stop_rgb(grad, 1.0,                 0.96, 0.24, 0.20);
-
-    /* segment mask: 3 px cells with 1 px gaps */
-    cairo_save(cr);
-    cairo_rectangle(cr, bar_x + 1.0, bar_y + 1.0, bar_w - 2.0, bar_h - 2.0);
-    cairo_clip(cr);
-    cairo_new_path(cr);
-    for(gdouble x = bar_x + 1.0; x < bar_x + bar_w - 1.0; x += 4.0)
-        cairo_rectangle(cr, x, bar_y + 1.0, 3.0, bar_h - 2.0);
-    cairo_clip(cr);
-
-    /* unlit */
-    cairo_set_source(cr, grad);
-    cairo_paint_with_alpha(cr, 0.13 * dim);
-
-    lit = on ? am_deflection(m->display_db) : 0.0;
-    if(lit > 0.0) {
-        cairo_rectangle(cr, bar_x + 1.0, bar_y + 1.0, (bar_w - 2.0) * lit, bar_h - 2.0);
-        cairo_clip(cr);
-        cairo_set_source(cr, grad);
-        cairo_paint(cr);
+    /* segment cells: 3 px with 1 px gaps; with dynamics a gain reduction
+     * lane sits above them */
+    {
+        const gdouble lane = m->dyn_mode >= 1 ? AM_GR_STRIP_H + 1.0 : 0.0;
+        am_draw_bar(m, cr, on, dim, bar_x + 1.0, bar_y + 1.0 + lane, bar_w - 2.0, bar_h - 2.0 - lane, 3.0);
+        am_draw_dynamics(m, cr, on, dim, bar_x + 1.0, bar_y + 1.0, bar_w - 2.0, bar_h - 2.0,
+                         lane > 0.0 ? AM_GR_STRIP_H : 0.0);
     }
-    cairo_restore(cr);
-
-    /* peak hold */
-    if(on && m->hold_db > AM_FLOOR_DB) {
-        const gdouble hx = floor(bar_x + 1.0 + (bar_w - 2.0) * am_deflection(m->hold_db)) - 1.0;
-        cairo_set_source(cr, grad);
-        cairo_rectangle(cr, MAX(bar_x + 1.0, hx), bar_y + 1.0, 2.0, bar_h - 2.0);
-        cairo_fill(cr);
-        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.35);
-        cairo_rectangle(cr, MAX(bar_x + 1.0, hx), bar_y + 1.0, 2.0, bar_h - 2.0);
-        cairo_fill(cr);
-    }
-    cairo_pattern_destroy(grad);
 
     /* scale */
     {
@@ -361,6 +555,49 @@ static gboolean am_draw(GtkWidget *widget, cairo_t *cr)
             }
             g_object_unref(layout);
         }
+    }
+
+    /* gain reduction readout, holding the largest reduction */
+    if(has_gr) {
+        const gboolean active = on && m->dyn_mode >= 1 && m->gr_db > 0.05;
+        const gboolean shown = on && m->dyn_mode >= 1 && m->gr_hold_db > 0.05;
+        gdouble label_w;
+
+        am_rounded_rect(cr, gr_x, bar_y - 0.5, AM_GR_W, bar_h + 1.0, 3.0);
+        cairo_set_source_rgba(cr, bg.red * 0.6, bg.green * 0.6, bg.blue * 0.6, 1.0);
+        cairo_fill_preserve(cr);
+        if(active) {
+            cairo_set_source_rgba(cr, 0.98, 0.70, 0.22, 0.20);
+            cairo_fill_preserve(cr);
+            cairo_set_source_rgba(cr, 0.98, 0.70, 0.22, 0.75);
+        }
+        else
+            am_set_rgba(cr, &border, 1.0);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+
+        layout = am_layout(widget, "GR", 0.62, TRUE);
+        pango_layout_get_pixel_size(layout, &tw, &th);
+        am_set_rgba(cr, &muted, 0.9 * dim);
+        am_draw_text(cr, layout, gr_x + 4.0, bar_y + (bar_h - th) / 2.0);
+        label_w = tw;
+        g_object_unref(layout);
+
+        if(m->dyn_mode < 1)
+            g_snprintf(buf, sizeof(buf), "off");
+        else if(shown)
+            g_snprintf(buf, sizeof(buf), "\xe2\x88\x92%.1f", m->gr_hold_db);
+        else
+            g_snprintf(buf, sizeof(buf), "0.0");
+        layout = am_layout(widget, buf, 0.82, shown);
+        pango_layout_get_pixel_size(layout, &tw, &th);
+        if(shown)
+            cairo_set_source_rgba(cr, 0.98, 0.74, 0.25, 1.0);
+        else
+            am_set_rgba(cr, &text, 0.55 * dim);
+        am_draw_text(cr, layout, MAX(gr_x + label_w + 7.0, gr_x + AM_GR_W - tw - 4.0),
+                     bar_y + (bar_h - th) / 2.0);
+        g_object_unref(layout);
     }
 
     /* clip latch */
@@ -448,13 +685,12 @@ static void gvr_audio_meter_init(GvrAudioMeter *m)
     m->valid = FALSE;
     m->display_db = AM_FLOOR_DB - 10.0;
     m->hold_db = AM_FLOOR_DB - 10.0;
+    m->dyn_mode = -1;
+    m->ceiling_db = 0.0;
 
     gtk_widget_add_events(GTK_WIDGET(m), GDK_BUTTON_PRESS_MASK);
     gtk_widget_set_size_request(GTK_WIDGET(m), 220, 28);
-    gtk_widget_set_tooltip_text(GTK_WIDGET(m),
-        "Output level of the final mix in dBFS, with peak hold. "
-        "CLIP lights when the output clipped and stays lit; XRUN counts output dropouts. "
-        "Click to clear CLIP and restart the XRUN count.");
+    am_update_tooltip(m);
     gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(m)), "audio-meter");
 }
 

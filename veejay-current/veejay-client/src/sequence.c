@@ -72,6 +72,7 @@ typedef struct
 	int	 track_list[__MAX_TRACKS];
 	int	 track_items;
 	int	 status_tokens[VJ_STATUS_ARRAY_SIZE];
+	int  status_token_count;
 	int  active;
 	int  have_frame;
 	int	grey_scale;
@@ -129,6 +130,9 @@ static gpointer gvr_preview_worker( gpointer data );
 static void gvr_preview_request_frame( veejay_track_t *v );
 static void gvr_preview_observe_status( veejay_track_t *v );
 
+
+/* a follower track's status line must reach this far */
+#define GVR_TRACK_MIN_STATUS_TOKENS VJ_STATUS_GEOMETRY_LAST
 
 static int gvr_status_to_arr(const char *status, int *tokens)
 {
@@ -844,15 +848,19 @@ static int	veejay_process_status( veejay_preview_t *vp, veejay_track_t *v )
 
             int token_count = gvr_status_to_arr( (char*) v->status_buffer, v->status_tokens );
 
-			if( token_count < VIMS_STATUS_TOKENS )
+			/* the main controls need the full status line; another track
+			 * may run an older engine whose line ends earlier, as long as
+			 * it carries everything the multitrack view reads */
+			if( token_count < (v->is_master ? VIMS_STATUS_TOKENS : GVR_TRACK_MIN_STATUS_TOKENS) )
 			{
 				veejay_msg(VEEJAY_MSG_WARNING,
                            "Expected at least %d status tokens, got %d: %s",
-                           VIMS_STATUS_TOKENS,
+                           v->is_master ? VIMS_STATUS_TOKENS : GVR_TRACK_MIN_STATUS_TOKENS,
                            token_count,
                            v->status_buffer);
 				return 0;
 			}
+            v->status_token_count = token_count;
 
             gvr_preview_observe_status(v);
 
@@ -1158,6 +1166,12 @@ int		gvr_track_test( void *preview, int track_id )
 {
 	veejay_preview_t *vp = (veejay_preview_t*) preview;
 	return gvr_track_ptr(vp, track_id) ? 1 : 0;
+}
+
+int		gvr_track_status_token_count( void *preview, int track_id )
+{
+	veejay_track_t *v = gvr_track_ptr((veejay_preview_t*) preview, track_id);
+	return v ? v->status_token_count : 0;
 }
 
 static	int	track_find(  veejay_preview_t *vp )

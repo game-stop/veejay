@@ -188,6 +188,11 @@ typedef struct {
     int timeline_total_frames;
     multitrack_master_clip_t master_clips[120];
     unsigned int master_clip_count;
+
+    int audio_status_valid[__MAX_TRACKS];
+    int audio_follow;
+    int audio_follow_program;
+    int audio_follow_saved[__MAX_TRACKS];
 } multitracker_t;
 
 static char *mt_new_connection_dialog(multitracker_t *mt,
@@ -1768,6 +1773,17 @@ static void multitrack_set_current_track(multitracker_t *mt,
     port = gvr_track_get_portnum(mt->preview, track);
     old_track = mt->current_ui_track;
 
+    {
+        const int tokens = gvr_track_status_token_count(mt->preview, track);
+        if(tokens > 0 && tokens < VIMS_STATUS_TOKENS) {
+            status_print(mt,
+                         "Video %d runs an older veejay (%d status fields, %d needed); "
+                         "it plays in the multitrack but the main controls cannot operate it.",
+                         track + 1, tokens, VIMS_STATUS_TOKENS);
+            return;
+        }
+    }
+
     if(reconnect_main_ui) {
         if(!host_src || port <= 0)
             return;
@@ -2198,6 +2214,200 @@ static void multitrack_drift_lock_toggled(GtkWidget *widget,
     status_print(mt, "Drift Lock %s", enabled ? "enabled" : "disabled");
 }
 
+/*
+ * Per-track audio.  Every track is its own veejay with its own audio output;
+ * MT only reads each track's route and level from its status line and mutes
+ * or unmutes it with VIMS_AUDIO_TOGGLE_MUTE, which takes the state to set.
+ */
+
+static int multitrack_audio_sync_mode_plays(int mode)
+{
+    return mode == VJ_AUDIO_SYNC_MODE_MONITOR ||
+           mode == VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY ||
+           mode == VJ_AUDIO_SYNC_MODE_TEMPO_BRIDGE ||
+           mode == VJ_AUDIO_SYNC_MODE_TRACK_ALIGN;
+}
+
+/* what the engine plays besides the video's own audio, if anything */
+static GvrMultiTrackAudioRoute multitrack_audio_external_route(const int *status)
+{
+    if(!(status[AUDIO_SYNC_ENABLED] || status[AUDIO_SYNC_OPEN]) ||
+       !multitrack_audio_sync_mode_plays(status[AUDIO_SYNC_MODE]))
+        return GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN;
+    if(status[AUDIO_SYNC_SOURCE] == VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
+        return GVR_MULTI_TRACK_AUDIO_ROUTE_WAV;
+    if(status[AUDIO_SYNC_SOURCE] == VJ_AUDIO_SYNC_SOURCE_JACK)
+        return GVR_MULTI_TRACK_AUDIO_ROUTE_JACK;
+    return GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN;
+}
+
+/* the output override wins, then the playing sample's own route, then the
+ * global provider; the video's own audio otherwise */
+static GvrMultiTrackAudioRoute multitrack_audio_route(const int *status, int *wav_slot)
+{
+    const GvrMultiTrackAudioRoute external = multitrack_audio_external_route(status);
+    GvrMultiTrackAudioRoute route = GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN;
+    int slot = 0;
+
+    if(multitrack_mode_is_sample(status[PLAY_MODE]) &&
+       status[SAMPLE_AUDIO_SYNC_MODE] != SAMPLE_AUDIO_SYNC_OFF) {
+        switch(status[SAMPLE_AUDIO_SYNC_SOURCE]) {
+            case SAMPLE_AUDIO_SYNC_SOURCE_WAV:
+                if(status[SAMPLE_AUDIO_SYNC_PROFILE] > 0) {
+                    route = GVR_MULTI_TRACK_AUDIO_ROUTE_WAV;
+                    slot = status[SAMPLE_AUDIO_SYNC_PROFILE];
+                }
+                break;
+            case SAMPLE_AUDIO_SYNC_SOURCE_JACK:
+                route = GVR_MULTI_TRACK_AUDIO_ROUTE_JACK;
+                break;
+            case SAMPLE_AUDIO_SYNC_SOURCE_SILENCE:
+                route = GVR_MULTI_TRACK_AUDIO_ROUTE_SILENCE;
+                break;
+            case SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL:
+                route = GVR_MULTI_TRACK_AUDIO_ROUTE_ORIGINAL;
+                break;
+            default:
+                break;
+        }
+    }
+    if(route == GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN)
+        route = external != GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN ?
+                external : GVR_MULTI_TRACK_AUDIO_ROUTE_ORIGINAL;
+
+    switch(status[AUDIO_MIX_MODE]) {
+        case 1: /* original only */
+            route = GVR_MULTI_TRACK_AUDIO_ROUTE_ORIGINAL;
+            slot = 0;
+            break;
+        case 2: /* external only */
+            if(route != GVR_MULTI_TRACK_AUDIO_ROUTE_WAV && route != GVR_MULTI_TRACK_AUDIO_ROUTE_JACK) {
+                route = external != GVR_MULTI_TRACK_AUDIO_ROUTE_UNKNOWN ?
+                        external : GVR_MULTI_TRACK_AUDIO_ROUTE_SILENCE;
+                slot = 0;
+            }
+            break;
+        case 3: /* original and external */
+            route = GVR_MULTI_TRACK_AUDIO_ROUTE_MIX;
+            slot = 0;
+            break;
+        default:
+            break;
+    }
+
+    if(wav_slot)
+        *wav_slot = route == GVR_MULTI_TRACK_AUDIO_ROUTE_WAV ? slot : 0;
+    return route;
+}
+
+static void multitrack_audio_send_mute(multitracker_t *mt, int track, int muted)
+{
+    if(!gvr_track_test(mt->preview, track))
+        return;
+    gvr_queue_mvims(mt->preview, track, VIMS_AUDIO_TOGGLE_MUTE, muted ? 1 : 0);
+}
+
+/* bring one track in line with the program: on air unmuted, else muted;
+ * the first time a track is seen its own mute is kept for later */
+static void multitrack_audio_follow_track(multitracker_t *mt, int track)
+{
+    int muted;
+    int want;
+
+    if(!mt->audio_follow || mt->audio_follow_program < 0 ||
+       !mt->audio_status_valid[track] || !gvr_track_test(mt->preview, track))
+        return;
+
+    muted = mt->status_cache[track][AUDIO_MUTED] != 0;
+    if(mt->audio_follow_saved[track] < 0)
+        mt->audio_follow_saved[track] = muted;
+    want = track != mt->audio_follow_program;
+    if(muted != want)
+        multitrack_audio_send_mute(mt, track, want);
+}
+
+static void multitrack_audio_follow_program(multitracker_t *mt, int program_track, int force)
+{
+    if(!mt->audio_follow || program_track < 0)
+        return;
+    if(!force && program_track == mt->audio_follow_program)
+        return;
+
+    mt->audio_follow_program = program_track;
+    for(int track = 0; track < MAX_TRACKS; track++)
+        multitrack_audio_follow_track(mt, track);
+    gvr_multi_track_edit_set_audio_follow(mt->timeline, TRUE, program_track);
+}
+
+/* the track whose audio is on air: the program, or the transition target
+ * once the transition is past its midpoint; -1 while that is unresolved */
+static int multitrack_audio_program_track(multitracker_t *mt, const int *master_status)
+{
+    int program = multitrack_track_for_stream(mt, master_status[VJ_STATUS_MULTITRACK_PROGRAM_STREAM]);
+
+    if(master_status[VJ_STATUS_MULTITRACK_TRANSITION_ACTIVE] &&
+       master_status[VJ_STATUS_MULTITRACK_TRANSITION_PROGRESS] >= 128) {
+        const int target = multitrack_track_for_stream(mt, master_status[VJ_STATUS_MULTITRACK_PREVIEW_STREAM]);
+        if(target >= 0)
+            program = target;
+    }
+    return program;
+}
+
+static void multitrack_audio_mute_requested(GtkWidget *widget,
+                                            gint track,
+                                            gboolean muted,
+                                            gpointer user_data)
+{
+    multitracker_t *mt = user_data;
+    (void)widget;
+
+    if(!mt || track < 0 || track >= MAX_TRACKS || mt->audio_follow)
+        return;
+    multitrack_audio_send_mute(mt, track, muted);
+    status_print(mt, "%s Video %d", muted ? "Muting" : "Unmuting", track + 1);
+}
+
+static void multitrack_audio_follow_toggled(GtkWidget *widget,
+                                            gboolean enabled,
+                                            gpointer user_data)
+{
+    multitracker_t *mt = user_data;
+    int master;
+    (void)widget;
+
+    if(!mt || (mt->audio_follow != 0) == (enabled != 0))
+        return;
+
+    if(enabled) {
+        mt->audio_follow = 1;
+        mt->audio_follow_program = -1;
+        for(int track = 0; track < MAX_TRACKS; track++)
+            mt->audio_follow_saved[track] = -1;
+        master = mt->project_master_track;
+        gvr_multi_track_edit_set_audio_follow(mt->timeline, TRUE, -1);
+        if(master >= 0 && mt->audio_status_valid[master])
+            multitrack_audio_follow_program(mt,
+                                            multitrack_audio_program_track(mt, mt->status_cache[master]),
+                                            1);
+        status_print(mt, "Audio follows program: only the track on air is audible");
+        return;
+    }
+
+    mt->audio_follow = 0;
+    mt->audio_follow_program = -1;
+    for(int track = 0; track < MAX_TRACKS; track++) {
+        const int saved = mt->audio_follow_saved[track];
+        mt->audio_follow_saved[track] = -1;
+        if(saved < 0 || !mt->audio_status_valid[track])
+            continue;
+        if((mt->status_cache[track][AUDIO_MUTED] != 0) != saved)
+            multitrack_audio_send_mute(mt, track, saved);
+    }
+    gvr_multi_track_edit_set_audio_follow(mt->timeline, FALSE, -1);
+    status_print(mt, "Audio follows program is off; every track has its own mute back");
+}
+
 void multitrack_sync_start(void *data)
 {
     multitracker_t *mt = data;
@@ -2354,7 +2564,9 @@ void *multitrack_new(
     mt->drift_lock_enabled = 1;
     mt->fps = 25.0f;
     mt->quality = vj_gui_get_preview_quality();
+    mt->audio_follow_program = -1;
     for(int track = 0; track < __MAX_TRACKS; track++) {
+        mt->audio_follow_saved[track] = -1;
         mt->drift_last_source[track] = -1;
         mt->drift_last_mode[track] = -1;
         mt->drift_last_origin[track] = -1;
@@ -2428,6 +2640,14 @@ void *multitrack_new(
     g_signal_connect(mt->timeline,
                      "drift-lock-toggled",
                      G_CALLBACK(multitrack_drift_lock_toggled),
+                     mt);
+    g_signal_connect(mt->timeline,
+                     "audio-mute-requested",
+                     G_CALLBACK(multitrack_audio_mute_requested),
+                     mt);
+    g_signal_connect(mt->timeline,
+                     "audio-follow-toggled",
+                     G_CALLBACK(multitrack_audio_follow_toggled),
                      mt);
 
     multitrack_refresh_all_tracks(mt);
@@ -2652,6 +2872,8 @@ void multitrack_cleanup_track(void *data, int track)
     mt->track_status[track] = 0;
     mt->preview_enabled[track] = 0;
     mt->status_lock[track] = 0;
+    mt->audio_status_valid[track] = 0;
+    mt->audio_follow_saved[track] = -1;
     if(mt->pending_ui_track == track)
         mt->pending_ui_track = -1;
     veejay_memset(mt->status_cache[track],
@@ -3417,6 +3639,27 @@ int update_multitrack_widgets(void *data, int *array, int track)
         MAX(0, array[STREAM_BUFFER_FILLED]),
         MAX(0, array[STREAM_BUFFER_POSITION]));
 
+    {
+        const int tokens = gvr_track_status_token_count(mt->preview, track);
+        int wav_slot = 0;
+        const GvrMultiTrackAudioRoute route = multitrack_audio_route(array, &wav_slot);
+        /* engines before the output meter end their status line earlier */
+        const int meter = tokens > VJ_STATUS_AUDIO_XRUNS;
+
+        gvr_multi_track_edit_set_track_audio(
+            mt->timeline,
+            track,
+            route,
+            wav_slot,
+            meter,
+            meter ? CLAMP(array[VJ_STATUS_AUDIO_OUTPUT_PEAK], 0, 1000) : 0,
+            meter ? (guint) MAX(0, array[VJ_STATUS_AUDIO_OUTPUT_CLIPS]) : 0,
+            meter ? (guint) MAX(0, array[VJ_STATUS_AUDIO_XRUNS]) : 0);
+        mt->audio_status_valid[track] = 1;
+        if(mt->audio_follow && mt->audio_follow_saved[track] < 0)
+            multitrack_audio_follow_track(mt, track);
+    }
+
     if(track == mt->current_ui_track)
         multitrack_refresh_connection_topology(mt);
 
@@ -3455,6 +3698,7 @@ int update_multitrack_widgets(void *data, int *array, int track)
             mt->timeline,
             transition_active,
             array[VJ_STATUS_MULTITRACK_TRANSITION_PROGRESS]);
+        multitrack_audio_follow_program(mt, multitrack_audio_program_track(mt, array), 0);
     }
 
     if(track == mt->project_master_track)

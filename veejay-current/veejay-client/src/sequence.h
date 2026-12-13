@@ -89,6 +89,8 @@ char*        gvr_track_get_hostname( void *preview , int num );
 int          gvr_track_get_portnum( void *preview, int num);
 
 int		gvr_track_test( void *preview, int track_id );
+/* tokens in the last status line of a track, 0 before the first one */
+int		gvr_track_status_token_count( void *preview, int track_id );
 int		gvr_track_swap( void *preview, int track_a, int track_b );
 
 sync_info	*gvr_sync( void *preview , void *data);
