@@ -3734,8 +3734,15 @@ static gboolean timeline_draw(GtkWidget *widget, cairo_t *cr)
       cairo_set_font_size(cr, timeline_info_font_size(te));
       timeline_draw_plain_text(cr, text, 4.0, wav_info_row_y, &color, 0.74);
 
-      if (width > 455.0)
-          timeline_draw_right_text(cr, edit_hint, width - 4.0, wav_info_row_y, &dim_fg, te->audio_lane_drag ? 0.72 : 0.46);
+      if (width > 455.0) {
+          cairo_text_extents_t info_ext, hint_ext;
+
+          /* the hint gives way when the route text needs the room */
+          cairo_text_extents(cr, text, &info_ext);
+          cairo_text_extents(cr, edit_hint, &hint_ext);
+          if (4.0 + info_ext.x_advance + 16.0 + hint_ext.x_advance <= width - 4.0)
+              timeline_draw_right_text(cr, edit_hint, width - 4.0, wav_info_row_y, &dim_fg, te->audio_lane_drag ? 0.72 : 0.46);
+      }
 
       cairo_set_font_size(cr, timeline_label_font_size(te));
   }

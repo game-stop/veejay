@@ -1366,15 +1366,16 @@ static void as_draw_switch_handle(GvrAudioSync *as, cairo_t *cr, const AsGeom *g
     cairo_line_to(cr, x, bottom);
     cairo_stroke(cr);
 
-    /* grip tab at the top of the WAV lane */
-    as_rounded_rect(cr, x - 5.0, g->wav_y + 2.0, 10.0, 18.0, 2.5);
+    /* grip tab in the middle of the WAV lane, clear of the lane tag */
+    const gdouble grip_y = floor(g->wav_y + g->wav_h / 2.0 - 9.0);
+    as_rounded_rect(cr, x - 5.0, grip_y, 10.0, 18.0, 2.5);
     as_rgba(cr, &c->wav, active ? 1.0 : 0.92);
     cairo_fill(cr);
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.45);
     cairo_set_line_width(cr, 1.0);
     for(gint i = 0; i < 3; i++) {
-        cairo_move_to(cr, x - 2.5, g->wav_y + 7.5 + i * 3.0);
-        cairo_line_to(cr, x + 2.5, g->wav_y + 7.5 + i * 3.0);
+        cairo_move_to(cr, x - 2.5, grip_y + 5.5 + i * 3.0);
+        cairo_line_to(cr, x + 2.5, grip_y + 5.5 + i * 3.0);
     }
     cairo_stroke(cr);
 
