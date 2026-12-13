@@ -96,6 +96,7 @@
 #include <libveejay/vj-output-graph.h>
 #include <libveejay/vevo.h>
 #include <libveejay/vj-misc.h>
+#include <libveejay/vj-audio-peaks.h>
 #include <libvjxml/vj-xml.h>
 /* Highest possible SDL Key identifier */
 #define MAX_SDL_KEY (3 * SDL_SCANCODE_LAST) + 1  
@@ -960,6 +961,9 @@ extern int veejay_audio_sync_wav_profile_clear(veejay_t *info, int profile);
 extern int veejay_audio_sync_sample_profile_set(veejay_t *info, int sample_id, int source, int profile, int mode, long video_anchor, long wav_anchor_ms);
 extern int veejay_audio_sync_sample_profile_clear(veejay_t *info, int sample_id);
 extern int veejay_audio_sync_sample_profile_rearm(veejay_t *info, int sample_id);
+extern int veejay_audio_sync_sample_apply_lock(veejay_t *info, int sample_id);
+extern char *veejay_audio_sync_wav_slot_info(veejay_t *info);
+extern void veejay_audio_sync_wav_slot_peaks(veejay_t *info, int profile, long long from_ms, long long to_ms, int buckets, vj_audio_peaks_result_t *res);
 #endif
 
 enum {
@@ -1235,6 +1239,10 @@ struct {
     { VIMS_SAMPLE_AUDIO_SYNC_SET },
     { VIMS_SAMPLE_AUDIO_SYNC_CLEAR },
     { VIMS_SAMPLE_AUDIO_SYNC_REARM },
+    { VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK },
+    { VIMS_AUDIO_SYNC_WAV_SLOT_INFO },
+    { VIMS_AUDIO_SYNC_WAV_PEAKS },
+    { VIMS_SAMPLE_AUDIO_PEAKS },
     { VIMS_AUDIO_SYNC_TARGET },
     { VIMS_AUDIO_SYNC_CORRECTION },
     { VIMS_AUDIO_SYNC_PRINT },
@@ -4673,11 +4681,11 @@ void    vj_event_set_volume(void *ptr, const char format[], va_list ap)
 #ifdef HAVE_JACK
         if(vj_jack_set_volume(args[0]))
         {
-            veejay_msg(VEEJAY_MSG_INFO, "Volume set to %d", args[0]);
+            veejay_msg(VEEJAY_MSG_INFO, "Master volume set to %d", args[0]);
         }
         else
         {
-            veejay_msg(VEEJAY_MSG_WARNING, "Volume not set: audio playback is not active");
+            veejay_msg(VEEJAY_MSG_INFO, "Master volume %d stored; it applies when the JACK audio output opens", args[0]);
         }
 #else
         veejay_msg(VEEJAY_MSG_ERROR, "Audio support not compiled in");
@@ -12478,13 +12486,169 @@ void vj_event_sample_audio_sync_rearm(void *ptr, const char format[], va_list ap
 
     P_A(args, sizeof(args), NULL, 0, format, ap);
 
-    if(veejay_audio_sync_sample_profile_rearm(v, args[0]) < 0)
+    switch(veejay_audio_sync_sample_profile_rearm(v, args[0])) {
+        case 1:
+            break;
+        case 0:
+            veejay_msg(VEEJAY_MSG_DEBUG,
+                       "[AUDIO-SYNC][SAMPLE] sample=%d: nothing to re-arm",
+                       args[0]);
+            break;
+        default:
+            veejay_msg(VEEJAY_MSG_ERROR,
+                       "[AUDIO-SYNC][SAMPLE] failed to re-arm sample=%d",
+                       args[0]);
+            break;
+    }
+#else
+    (void)ptr; (void)format; (void)ap;
+#endif
+}
+
+void vj_event_sample_audio_sync_apply_lock(void *ptr, const char format[], va_list ap)
+{
+#ifdef HAVE_JACK
+    veejay_t *v = (veejay_t*) ptr;
+    int args[1] = { 0 };
+
+    P_A(args, sizeof(args), NULL, 0, format, ap);
+
+    if(args[0] == -1)
+        args[0] = sample_highest_valid_id();
+
+    if(veejay_audio_sync_sample_apply_lock(v, args[0]) < 0)
         veejay_msg(VEEJAY_MSG_ERROR,
-                   "[AUDIO-SYNC][SAMPLE] failed to re-arm sample=%d",
+                   "[AUDIO-SYNC][SAMPLE] unable to apply the Track Align correction of sample=%d",
                    args[0]);
 #else
     (void)ptr; (void)format; (void)ap;
 #endif
+}
+
+/* framed reply: 8 digit decimal length, then the payload */
+static void vj_event_send_framed_text(veejay_t *v, const char *payload)
+{
+    size_t len = payload ? strlen(payload) : 0;
+    char *packet;
+
+    if(len > 99999999) {
+        SEND_MSG(v, "00000000");
+        return;
+    }
+
+    packet = (char*) vj_malloc(len + 9);
+    if(!packet) {
+        SEND_MSG(v, "00000000");
+        return;
+    }
+
+    snprintf(packet, len + 9, "%08zu%s", len, payload ? payload : "");
+    SEND_MSG(v, packet);
+    free(packet);
+}
+
+static void vj_event_send_peaks(veejay_t *v, const vj_audio_peaks_result_t *res)
+{
+    size_t size = vj_audio_peaks_format_size(res);
+    char *payload = (char*) vj_malloc(size);
+
+    if(!payload || vj_audio_peaks_format(res, payload, size) < 0) {
+        if(payload)
+            free(payload);
+        SEND_MSG(v, "00000000");
+        return;
+    }
+
+    vj_event_send_framed_text(v, payload);
+    free(payload);
+}
+
+void vj_event_audio_sync_wav_slot_info(void *ptr, const char format[], va_list ap)
+{
+    veejay_t *v = (veejay_t*) ptr;
+    char *payload = NULL;
+
+    (void)format;
+    (void)ap;
+
+#ifdef HAVE_JACK
+    payload = veejay_audio_sync_wav_slot_info(v);
+#endif
+    if(!payload)
+        payload = vj_strdup("1 0 0 0 0 0 0 0 \n2 0 0 0 0 0 0 0 \n3 0 0 0 0 0 0 0 \n4 0 0 0 0 0 0 0 ");
+
+    vj_event_send_framed_text(v, payload);
+    if(payload)
+        free(payload);
+}
+
+void vj_event_audio_sync_wav_peaks(void *ptr, const char format[], va_list ap)
+{
+    veejay_t *v = (veejay_t*) ptr;
+    int args[4] = { 1, 0, 0, 1024 };
+    vj_audio_peaks_result_t *res;
+
+    P_A(args, sizeof(args), NULL, 0, format, ap);
+
+    res = (vj_audio_peaks_result_t*) vj_calloc(sizeof(vj_audio_peaks_result_t));
+    if(!res) {
+        SEND_MSG(v, "00000000");
+        return;
+    }
+
+    res->status = VJ_AUDIO_PEAKS_ERROR;
+    res->from = args[1] < 0 ? 0 : args[1];
+    res->to = args[2] < 0 ? 0 : args[2];
+
+#ifdef HAVE_JACK
+    veejay_audio_sync_wav_slot_peaks(v, args[0], args[1], args[2], args[3], res);
+#endif
+
+    vj_event_send_peaks(v, res);
+    free(res);
+}
+
+void vj_event_sample_audio_peaks(void *ptr, const char format[], va_list ap)
+{
+    veejay_t *v = (veejay_t*) ptr;
+    int args[4] = { 0, 0, 0, 1024 };
+    vj_audio_peaks_result_t *res;
+    int sample_id;
+
+    P_A(args, sizeof(args), NULL, 0, format, ap);
+
+    sample_id = args[0];
+    if(sample_id == -1)
+        sample_id = sample_highest_valid_id();
+    else if(sample_id == 0 && v->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE)
+        sample_id = v->uc->sample_id;
+
+    res = (vj_audio_peaks_result_t*) vj_calloc(sizeof(vj_audio_peaks_result_t));
+    if(!res) {
+        SEND_MSG(v, "00000000");
+        return;
+    }
+
+    res->status = VJ_AUDIO_PEAKS_ERROR;
+    res->from = args[1];
+    res->to = args[2];
+
+    if(sample_id > 0 && sample_exists(sample_id)) {
+        vj_audio_peaks_sample_query(sample_id,
+                                    sample_get_editlist(sample_id),
+                                    (long long)sample_get_startFrame(sample_id),
+                                    (long long)sample_get_endFrame(sample_id),
+                                    (long long)args[1],
+                                    (long long)args[2],
+                                    args[3],
+                                    res);
+    }
+    else {
+        p_no_sample(sample_id);
+    }
+
+    vj_event_send_peaks(v, res);
+    free(res);
 }
 
 void vj_event_audio_sync_target(void *ptr, const char format[], va_list ap)

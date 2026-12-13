@@ -278,6 +278,18 @@ typedef struct vj_audio_sync_shared_t
     volatile int wav_plain_lock_delta_frames;
     volatile int wav_plain_lock_confidence_pct;
 
+    /* WAV position map, under ring_lock: ring frame wav_map_abs holds WAV
+       file frame wav_map_file_frame (modulo wav_map_total_frames when the
+       WAV loops) */
+    int wav_map_valid;
+    int wav_map_loop;
+    long long wav_map_abs;
+    long long wav_map_file_frame;
+    long long wav_map_total_frames;
+    /* WAV position of the first frame of the last rendered output block */
+    volatile int wav_audible_ms;
+    volatile long wav_audible_stamp_ms;
+
 
 
     double fast_energy;
@@ -431,6 +443,11 @@ int  vj_audio_sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
                                               int force_retarget);
 
 void vj_audio_sync_reset_monitor_transport(vj_audio_sync_shared_t *s);
+
+/* Position in ms of the WAV frame the monitor/bridge renderer put into the
+ * last output block, or -1 when the source is not a WAV file, sync is
+ * disabled or nothing was rendered within max_age_ms. Lock free. */
+int  vj_audio_sync_wav_audible_ms(vj_audio_sync_shared_t *s, int max_age_ms);
 
 int  vj_audio_sync_get_snapshot(vj_audio_sync_shared_t *s,
                                 vj_audio_sync_snapshot_t *dst);

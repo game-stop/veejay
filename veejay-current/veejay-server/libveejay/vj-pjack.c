@@ -112,6 +112,10 @@ static volatile int driver_open = 0;
 static volatile int driver_input_channels = 0;
 static volatile int driver_output_channels = 0;
 
+/* master output gain 0..100 (VIMS_SET_VOLUME); kept here so that it
+   survives a reopen of the JACK output and can be reported in status */
+static volatile int master_volume = 100;
+
 /* device id when open, -1 otherwise */
 static inline int _vj_jack_dev(void)
 {
@@ -273,6 +277,9 @@ static int _vj_jack_start_ex(int bytes_per_frame,
         _vj_jack_clear_open_state();
         return 0;
     }
+
+    if(output_channels > 0)
+        JACK_SetAllVolume(dev, (unsigned int)atomic_load_int(&master_volume));
 
     _vj_jack_set_open_state(dev, input_channels, output_channels);
     return 1;
@@ -603,12 +610,32 @@ int vj_jack_get_rate(void)
     return JACK_GetSampleRateJack(dev);
 }
 
+/*
+ * Master output gain. bio2jack applies it in the JACK process callback to
+ * every output port, after the engine wrote its final mix, so it covers
+ * every audio source. Returns 1 when applied to an open output, 0 when the
+ * value is only remembered for the next time the output opens.
+ */
 int vj_jack_set_volume(int volume)
 {
-    int dev = _vj_jack_out_dev();
+    int dev;
+
+    if(volume < 0)
+        volume = 0;
+    else if(volume > 100)
+        volume = 100;
+
+    atomic_store_int(&master_volume, volume);
+
+    dev = _vj_jack_out_dev();
     if(dev < 0)
         return 0;
     return JACK_SetAllVolume(dev, (unsigned int)volume) == 0 ? 1 : 0;
+}
+
+int vj_jack_get_volume(void)
+{
+    return atomic_load_int(&master_volume);
 }
 
 void vj_jack_flush(void)

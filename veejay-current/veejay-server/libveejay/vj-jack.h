@@ -27,6 +27,7 @@ int vj_jack_read(void *data, int len);
 int vj_jack_capture_read(void *data, int len);
 int vj_jack_get_rate(void);
 int vj_jack_set_volume(int volume);
+int vj_jack_get_volume(void);
 void vj_jack_flush(void);
 int vj_jack_pause(void);
 int vj_jack_resume(void);

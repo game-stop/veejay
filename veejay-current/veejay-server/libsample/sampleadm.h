@@ -102,6 +102,11 @@
 #define XMLTAG_AUDIO_SYNC_WAV_ANCHOR_MS "audio_sync_wav_anchor_ms"
 #define XMLTAG_AUDIO_SYNC_LOCK_DELTA_FRAMES "audio_sync_lock_delta_frames"
 #define XMLTAG_AUDIO_SYNC_LOCK_CONFIDENCE "audio_sync_lock_confidence"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILES "audio_sync_wav_profiles"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILE "wav_profile"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILE_SLOT "slot"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILE_LOOP "loop"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILE_PATH "path"
 
 #endif
 #define SAMPLE_FREEZE_NONE 0

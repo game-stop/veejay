@@ -2350,6 +2350,88 @@ static void vj_perform_audio_source_transition_apply_fade(uint8_t *source, int l
 }
 
 
+/*
+ * Output meter: every block that leaves the engine goes through
+ * vj_perform_output_write(). The peak is the largest |sample| written since
+ * the status line last took it, the clip count is the number of written
+ * blocks with a sample at full scale. Both are taken before the master
+ * gain, which bio2jack applies afterwards in the JACK callback.
+ */
+static volatile int vj_audio_output_peak_ = 0;
+static volatile long vj_audio_output_clip_blocks_ = 0;
+
+static void vj_perform_meter_output(const uint8_t *buf, int frames)
+{
+    int channels = vj_jack_get_output_channels();
+    int frame_bytes = (int)vj_jack_get_bytes_per_frame();
+    int samples;
+    int peak = 0;
+    int clipped = 0;
+
+    if(!buf || frames <= 0 || channels <= 0 || frame_bytes <= 0)
+        return;
+
+    samples = frames * channels;
+
+    if(frame_bytes == channels * 2) {
+        for(int i = 0; i < samples; i++) {
+            int v = (int)(int16_t)((uint16_t)buf[i * 2] | ((uint16_t)buf[i * 2 + 1] << 8));
+            if(v < 0)
+                v = -v;
+            if(v > peak)
+                peak = v;
+        }
+        clipped = (peak >= 32767);
+    }
+    else if(frame_bytes == channels) {
+        for(int i = 0; i < samples; i++) {
+            int v = ((int)buf[i] - 128) * 256;
+            if(v < 0)
+                v = -v;
+            if(v > peak)
+                peak = v;
+        }
+        clipped = (peak >= 32512);
+    }
+    else {
+        return;
+    }
+
+    {
+        int old = __atomic_load_n(&vj_audio_output_peak_, __ATOMIC_RELAXED);
+        while(peak > old &&
+              !__atomic_compare_exchange_n(&vj_audio_output_peak_, &old, peak, 1,
+                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            ;
+    }
+
+    if(clipped)
+        __atomic_add_fetch(&vj_audio_output_clip_blocks_, 1, __ATOMIC_RELAXED);
+}
+
+/* peak since the previous call, 0..32768, and reset */
+int vj_perform_audio_output_peak_take(void)
+{
+    return __atomic_exchange_n(&vj_audio_output_peak_, 0, __ATOMIC_RELAXED);
+}
+
+long vj_perform_audio_output_clip_blocks(void)
+{
+    return __atomic_load_n(&vj_audio_output_clip_blocks_, __ATOMIC_RELAXED);
+}
+
+static int vj_perform_output_write(veejay_t *info, uint8_t *buf, int len)
+{
+    int written = vj_jack_play(buf, len);
+
+    if(written > 0) {
+        vj_perform_meter_output(buf, written);
+        vj_perform_record_output_audio_tap_write(info, buf, written);
+    }
+
+    return written;
+}
+
 int vj_perform_play_audio(veejay_t *info, video_playback_setup *settings, uint8_t *source, int len, uint8_t *silence )
 {
     int audio_muted = atomic_load_int(&settings->audio_mute);
@@ -2370,17 +2452,11 @@ int vj_perform_play_audio(veejay_t *info, video_playback_setup *settings, uint8_
     }
 
     if(output_reason == 1) {
-        int written = vj_jack_play(silence, len);
-        if(written > 0)
-            vj_perform_record_output_audio_tap_write(info, silence, written);
-        return written;
+        return vj_perform_output_write(info, silence, len);
     }
 
     if(output_reason == 4) {
-        int written = vj_jack_play(silence, len);
-        if(written > 0)
-            vj_perform_record_output_audio_tap_write(info, silence, written);
-        return written;
+        return vj_perform_output_write(info, silence, len);
     }
 
     if(output_reason == 3) {
@@ -2388,26 +2464,19 @@ int vj_perform_play_audio(veejay_t *info, video_playback_setup *settings, uint8_
         int total_frames = 0;
 
         if(frame_bytes <= 0) {
-            int written = vj_jack_play(silence, len);
-            if(written > 0)
-                vj_perform_record_output_audio_tap_write(info, silence, written);
-            return written;
+            return vj_perform_output_write(info, silence, len);
         }
 
         silence_take = (silence_take > len) ? len : silence_take;
         silence_take -= (silence_take % frame_bytes);
         if(silence_take <= 0) {
-            int written = vj_jack_play(silence, len);
-            if(written > 0)
-                vj_perform_record_output_audio_tap_write(info, silence, written);
-            return written;
+            return vj_perform_output_write(info, silence, len);
         }
 
-        int written = vj_jack_play(silence, silence_take);
+        int written = vj_perform_output_write(info, silence, silence_take);
         if(written <= 0)
             return written;
 
-        vj_perform_record_output_audio_tap_write(info, silence, written);
         total_frames += written;
 
         int written_bytes = written * frame_bytes;
@@ -2418,21 +2487,16 @@ int vj_perform_play_audio(veejay_t *info, video_playback_setup *settings, uint8_
             uint8_t *tail = source ? source + silence_take : source;
             int tail_len = len - silence_take;
             vj_perform_audio_source_transition_apply_fade(tail, tail_len);
-            written = vj_jack_play(tail, tail_len);
-            if(written > 0) {
-                vj_perform_record_output_audio_tap_write(info, tail ? tail : silence, written);
+            written = vj_perform_output_write(info, tail, tail_len);
+            if(written > 0)
                 total_frames += written;
-            }
         }
 
         return total_frames;
     }
 
     vj_perform_audio_source_transition_apply_fade(source, len);
-    int written = vj_jack_play(source, len);
-    if(written > 0)
-        vj_perform_record_output_audio_tap_write(info, source, written);
-    return written;
+    return vj_perform_output_write(info, source, len);
 }
 #endif
 

@@ -57,6 +57,8 @@ libveejay_la_SOURCES = \
     vj-pjack.c \
     vj-audio-beat.c \
     vj-audio-sync.c \
+    vj-audio-wav.c \
+    vj-audio-peaks.c \
     vj-share.c \
     vj-split.c \
     vj-output-mesh.c \

@@ -421,9 +421,51 @@ Monitor external passthrough.
 Tempo-follow controller.
 .RE
 
-Sync sources can be JACK input, a PCM WAV file, or a pushed controller/source
+Sync sources can be JACK input, a WAV file, or a pushed controller/source
 state, depending on the runtime command used. Tempo bridge and tempo follow use
 target BPM, beat phase, confidence, and correction-limit controls.
+
+.SS WAV profile slots
+
+A WAV file used as sync source or as the audio route of a sample is stored in
+one of four WAV profile slots. Supported files are RIFF WAVE files with
+integer PCM samples of 8, 16, 24 or 32 bits, or IEEE float samples of 32 or 64
+bits, mono or stereo, at 8000 to 384000 Hz, including the extensible format
+header. The header is parsed when a slot is stored; a file that cannot be
+played is refused with the reason in the log. Audio is played at 16 bits and
+resampled to the JACK rate.
+
+The slot table is saved with the sample list. Loading a sample list restores
+the slots it was saved with and clears the others; appending a sample list
+only fills empty slots. A sample list that has no slot table leaves the slots
+as they are.
+
+A sample with a WAV route maps its switch frame (video anchor) to a WAV
+position (WAV anchor). In track align mode the stored correction learned by
+the alignment servo is added to that mapping; applying the lock folds the
+correction into the WAV anchor (or, when that would start before the file,
+into a later switch frame) and clears it, so the mapping holds in every mode.
+
+The slot table and waveform peaks of a slot or of a sample's own audio can be
+queried by VIMS. Peaks are computed by a low priority worker thread and
+cached; a request that is not ready yet answers pending and is asked again.
+Peaks of a sample use the frame numbers of the sample start and end points.
+
+.SS Master volume and output status
+
+The JACK volume is the master volume. It is applied to the final JACK output,
+so it covers original audio, generated silence, monitor passthrough, tempo
+bridge, track align, WAV playback and transition audio. It can be set while
+audio playback is not running and applies when the JACK output opens.
+
+The status line reports, in tokens 185 to 191: the position in milliseconds of
+the WAV that is audible (-1 when none plays), the drift in milliseconds of that
+position from the position the playing sample's anchors expect (positive when
+the audio is ahead of the picture, 0 when no anchor applies), the output peak
+since the previous status line in permille of full scale after the master
+volume, the number of output blocks that contained a sample at full scale,
+the number of output xruns and underruns, the master volume (0..100), and a
+bit mask of the WAV profile slots in use (bit 0 is slot 1).
 
 .SS JACK beat detector and beat-driven FX
 

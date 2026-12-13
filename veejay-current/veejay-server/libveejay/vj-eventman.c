@@ -52,6 +52,10 @@ extern void vj_event_audio_sync_wav_profile_clear(void *ptr, const char format[]
 extern void vj_event_sample_audio_sync_set(void *ptr, const char format[], va_list ap);
 extern void vj_event_sample_audio_sync_clear(void *ptr, const char format[], va_list ap);
 extern void vj_event_sample_audio_sync_rearm(void *ptr, const char format[], va_list ap);
+extern void vj_event_sample_audio_sync_apply_lock(void *ptr, const char format[], va_list ap);
+extern void vj_event_audio_sync_wav_slot_info(void *ptr, const char format[], va_list ap);
+extern void vj_event_audio_sync_wav_peaks(void *ptr, const char format[], va_list ap);
+extern void vj_event_sample_audio_peaks(void *ptr, const char format[], va_list ap);
 extern void vj_event_el_move_range(void *ptr, const char format[], va_list ap);
 static	vevo_port_t **index_map_ = NULL;
 static  int *requires_id_map_ = NULL;
@@ -2749,7 +2753,7 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
                 2,
                 "Loop WAV source, 0 or 1",
                 0,
-                "Path to PCM WAV file",
+                "Path to WAV file (PCM 8/16/24/32-bit or 32/64-bit float, mono or stereo)",
                 NULL,
                 NULL );
 
@@ -2765,7 +2769,7 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
                 1,
                 "Loop WAV source, 0 or 1",
                 0,
-                "Path to PCM WAV file",
+                "Path to WAV file (PCM 8/16/24/32-bit or 32/64-bit float, mono or stereo)",
                 NULL,
                 NULL );
 
@@ -2821,6 +2825,60 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
                 VIMS_ALLOW_ANY,
                 SAMPLE_ID_HELP,
                 0,
+                NULL );
+
+    index_map_[VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK] = _new_event(
+                "%d",
+                VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK,
+                "Fold the stored Track Align correction of a WAV route into its anchors, clear it and re-arm once",
+                vj_event_sample_audio_sync_apply_lock,
+                1,
+                VIMS_ALLOW_ANY,
+                SAMPLE_ID_HELP,
+                0,
+                NULL );
+
+    index_map_[VIMS_AUDIO_SYNC_WAV_SLOT_INFO] = _new_event(
+                NULL,
+                VIMS_AUDIO_SYNC_WAV_SLOT_INFO,
+                "GUI: Get the WAV profile slots; one line per slot: slot used length_ms rate channels bits playable path_len path",
+                vj_event_audio_sync_wav_slot_info,
+                0,
+                VIMS_ALLOW_ANY,
+                NULL );
+
+    index_map_[VIMS_AUDIO_SYNC_WAV_PEAKS] = _new_event(
+                "%d %d %d %d",
+                VIMS_AUDIO_SYNC_WAV_PEAKS,
+                "GUI: Get waveform peaks of a WAV profile slot; reply: status generation from_ms to_ms buckets hex(min,max int8+128 per bucket); status 1 = pending, ask again",
+                vj_event_audio_sync_wav_peaks,
+                4,
+                VIMS_ALLOW_ANY,
+                "WAV profile slot, 1-4",
+                1,
+                "From position in milliseconds",
+                0,
+                "To position in milliseconds (exclusive)",
+                0,
+                "Number of buckets, 1-4096",
+                1024,
+                NULL );
+
+    index_map_[VIMS_SAMPLE_AUDIO_PEAKS] = _new_event(
+                "%d %d %d %d",
+                VIMS_SAMPLE_AUDIO_PEAKS,
+                "GUI: Get waveform peaks of the sample's original audio; frames as in the sample start/end and playback position, clamped to the sample range; reply as WAV peaks with from/to in frames",
+                vj_event_sample_audio_peaks,
+                4,
+                VIMS_ALLOW_ANY,
+                SAMPLE_ID_HELP,
+                0,
+                "Start frame (inclusive)",
+                0,
+                "End frame (inclusive)",
+                0,
+                "Number of buckets, 1-4096",
+                1024,
                 NULL );
 
     index_map_[VIMS_AUDIO_SYNC_TARGET] = _new_event(
@@ -3760,7 +3818,7 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
 	index_map_[VIMS_SET_VOLUME]			=	_new_event(
 				"%d",
 				VIMS_SET_VOLUME,
-				"Set audio volume",
+				"Set master output volume (gain of the JACK output, all audio sources)",
 				vj_event_set_volume,
 				1,
 				VIMS_REQUIRE_ALL_PARAMS,

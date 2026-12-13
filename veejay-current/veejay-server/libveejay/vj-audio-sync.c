@@ -37,6 +37,7 @@
 #include <veejaycore/vjmem.h>
 #include <libveejay/vj-jack.h>
 #include <libveejay/vj-audio-sync.h>
+#include <libveejay/vj-audio-wav.h>
 
 #ifndef VJ_AUDIO_SYNC_RING_SECONDS
 #define VJ_AUDIO_SYNC_RING_SECONDS 8
@@ -2221,6 +2222,8 @@ void vj_audio_sync_request_stop(vj_audio_sync_shared_t *s)
     sync_store_i(&s->enabled, 0);
 }
 
+static void sync_wav_forget_audible_locked(vj_audio_sync_shared_t *s);
+
 static int sync_prepare_ring_locked(vj_audio_sync_shared_t *s,
                                     int channels,
                                     int bits,
@@ -2267,6 +2270,7 @@ static int sync_prepare_ring_locked(vj_audio_sync_shared_t *s,
     s->ring_frames = ring_frames;
     s->ring_write_frame = 0;
     s->write_frame_abs = 0;
+    sync_wav_forget_audible_locked(s);
     s->analysis_read_frame = 0;
     s->beat_read_frame = 0;
     s->record_read_frame = 0;
@@ -2312,12 +2316,21 @@ static int sync_prepare_ring(vj_audio_sync_shared_t *s,
     return ok;
 }
 
-static void sync_publish_audio(vj_audio_sync_shared_t *s,
-                               const uint8_t *src,
-                               int frames,
-                               int channels,
-                               int bits,
-                               int rate)
+/*
+ * map_file_frame >= 0: the block comes from a WAV file and map_file_frame is
+ * the file frame that follows its last frame. It is recorded with the ring
+ * position under the same lock, so a ring frame can be traced back to the
+ * WAV position it holds (see sync_wav_note_audible_locked).
+ */
+static void sync_publish_audio_ex(vj_audio_sync_shared_t *s,
+                                  const uint8_t *src,
+                                  int frames,
+                                  int channels,
+                                  int bits,
+                                  int rate,
+                                  long long map_file_frame,
+                                  long long map_total_frames,
+                                  int map_loop)
 {
     int frame_bytes;
     int remaining;
@@ -2366,8 +2379,92 @@ static void sync_publish_audio(vj_audio_sync_shared_t *s,
         remaining -= n;
     }
 
+    if(map_file_frame >= 0) {
+        s->wav_map_abs = s->write_frame_abs;
+        s->wav_map_file_frame = map_file_frame;
+        s->wav_map_total_frames = map_total_frames;
+        s->wav_map_loop = map_loop ? 1 : 0;
+        s->wav_map_valid = 1;
+    }
+    else {
+        s->wav_map_valid = 0;
+    }
+
     sync_store_i(&s->open, 1);
     sync_unlock(s);
+}
+
+static void sync_publish_audio(vj_audio_sync_shared_t *s,
+                               const uint8_t *src,
+                               int frames,
+                               int channels,
+                               int bits,
+                               int rate)
+{
+    sync_publish_audio_ex(s, src, frames, channels, bits, rate, -1, 0, 0);
+}
+
+/*
+ * Called by the renderers with the ring position of the first frame they
+ * put into the output block. Publishes the WAV position of that frame for
+ * the status line (VJ_STATUS_AUDIO_WAV_POSITION_MS).
+ */
+static void sync_wav_note_audible_locked(vj_audio_sync_shared_t *s, double ring_pos)
+{
+    long long file_frame;
+    int rate;
+
+    if(!s->wav_map_valid || sync_load_i(&s->source) != VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
+        return;
+
+    rate = s->sample_rate;
+    if(rate <= 0)
+        return;
+
+    file_frame = s->wav_map_file_frame - (s->wav_map_abs - (long long)floor(ring_pos));
+    if(s->wav_map_loop && s->wav_map_total_frames > 0) {
+        file_frame %= s->wav_map_total_frames;
+        if(file_frame < 0)
+            file_frame += s->wav_map_total_frames;
+    }
+    else if(file_frame < 0) {
+        file_frame = 0;
+    }
+
+    {
+        long long ms = (file_frame * 1000LL) / (long long)rate;
+        if(ms > 2147483647LL)
+            ms = 2147483647LL;
+        sync_store_i(&s->wav_audible_ms, (int)ms);
+        sync_store_l(&s->wav_audible_stamp_ms, sync_now_ms());
+    }
+}
+
+static void sync_wav_forget_audible_locked(vj_audio_sync_shared_t *s)
+{
+    s->wav_map_valid = 0;
+    sync_store_l(&s->wav_audible_stamp_ms, 0);
+    sync_store_i(&s->wav_audible_ms, -1);
+}
+
+int vj_audio_sync_wav_audible_ms(vj_audio_sync_shared_t *s, int max_age_ms)
+{
+    long stamp;
+    long now;
+
+    if(!s || !sync_load_i(&s->enabled) ||
+       sync_load_i(&s->source) != VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
+        return -1;
+
+    stamp = sync_load_l(&s->wav_audible_stamp_ms);
+    if(stamp <= 0)
+        return -1;
+
+    now = sync_now_ms();
+    if(max_age_ms > 0 && (now - stamp) > (long)max_age_ms)
+        return -1;
+
+    return sync_load_i(&s->wav_audible_ms);
 }
 
 
@@ -3040,13 +3137,17 @@ static int sync_configure_jack(vj_audio_sync_shared_t *s)
 typedef struct
 {
     FILE *fp;
+    vj_audio_wav_info_t info;   /* layout of the file */
+    uint8_t *raw;               /* file bytes before conversion */
+    int raw_size;
     int channels;
-    int bits;
+    int bits;                   /* bits of the decoded stream: always 16 */
     int sample_rate;
-    int frame_bytes;
+    int frame_bytes;            /* bytes per decoded (s16) frame */
+    int src_frame_bytes;        /* bytes per frame in the file */
     long long data_start;
     long long data_bytes;
-    long long data_pos;
+    long long data_pos;         /* byte offset into the data chunk */
     long long total_frames;
     int have_last_sample;
     int last_sample[2];
@@ -3055,103 +3156,62 @@ typedef struct
     int loop_fade_total;
 } sync_wav_t;
 
-static uint32_t wav_u32le(const uint8_t b[4])
-{
-    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
-           ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
-}
-
-static uint16_t wav_u16le(const uint8_t b[2])
-{
-    return (uint16_t)b[0] | ((uint16_t)b[1] << 8);
-}
-
 static void sync_wav_close(sync_wav_t *w)
 {
-    if(w && w->fp) {
+    if(!w)
+        return;
+    if(w->fp) {
         fclose(w->fp);
         w->fp = NULL;
     }
+    if(w->raw) {
+        free(w->raw);
+        w->raw = NULL;
+    }
+    w->raw_size = 0;
 }
 
-static int sync_wav_open(sync_wav_t *w, const char *path)
+/*
+ * Every playable WAV (see vj-audio-wav.h) is decoded to signed 16-bit in
+ * sync_wav_read(): the ring, the monitor/bridge renderers and the analysis
+ * all work on 16-bit frames at the WAV's own sample rate; the renderers
+ * resample to the output rate.
+ */
+static int sync_wav_open(sync_wav_t *w, const char *path, char *reason, size_t reason_len)
 {
-    uint8_t hdr[12];
-    int got_fmt = 0;
-    int got_data = 0;
-    uint16_t audio_format = 0;
-    uint16_t channels = 0;
-    uint16_t bits = 0;
-    uint32_t sample_rate = 0;
+    if(reason && reason_len > 0)
+        reason[0] = '\0';
 
     if(!w || !path || !path[0])
         return 0;
 
+    sync_wav_close(w);
     memset(w, 0, sizeof(*w));
+
     w->fp = fopen(path, "rb");
-    if(!w->fp)
+    if(!w->fp) {
+        if(reason && reason_len > 0)
+            snprintf(reason, reason_len, "cannot open: %s", strerror(errno));
         return 0;
-
-    if(fread(hdr, 1, sizeof(hdr), w->fp) != sizeof(hdr))
-        goto fail;
-
-    if(memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0)
-        goto fail;
-
-    while(!got_data) {
-        uint8_t chdr[8];
-        uint32_t sz;
-        long long next;
-
-        if(fread(chdr, 1, sizeof(chdr), w->fp) != sizeof(chdr))
-            break;
-
-        sz = wav_u32le(chdr + 4);
-        next = (long long)ftell(w->fp) + (long long)sz + (long long)(sz & 1U);
-
-        if(memcmp(chdr, "fmt ", 4) == 0) {
-            uint8_t fmt[40];
-            size_t n = sz < sizeof(fmt) ? sz : sizeof(fmt);
-            if(fread(fmt, 1, n, w->fp) != n)
-                goto fail;
-            if(n >= 16) {
-                audio_format = wav_u16le(fmt + 0);
-                channels = wav_u16le(fmt + 2);
-                sample_rate = wav_u32le(fmt + 4);
-                bits = wav_u16le(fmt + 14);
-                got_fmt = 1;
-            }
-        }
-        else if(memcmp(chdr, "data", 4) == 0) {
-            if(!got_fmt)
-                goto fail;
-            w->data_start = (long long)ftell(w->fp);
-            w->data_bytes = (long long)sz;
-            w->data_pos = 0;
-            got_data = 1;
-        }
-
-        if(fseek(w->fp, (long)next, SEEK_SET) != 0)
-            break;
     }
 
-    if(!got_fmt || !got_data)
-        goto fail;
-    if(audio_format != 1 || (channels < 1 || channels > 2) ||
-       (bits != 8 && bits != 16) || sample_rate == 0)
-        goto fail;
+    if(!vj_audio_wav_probe_fp(w->fp, &w->info)) {
+        if(reason && reason_len > 0)
+            snprintf(reason, reason_len, "%s", w->info.reason);
+        sync_wav_close(w);
+        return 0;
+    }
 
-    w->channels = channels;
-    w->bits = bits;
-    w->sample_rate = (int)sample_rate;
-    w->frame_bytes = (bits / 8) * channels;
-    w->total_frames = (w->frame_bytes > 0) ? (w->data_bytes / (long long)w->frame_bytes) : 0;
-    fseek(w->fp, (long)w->data_start, SEEK_SET);
+    w->channels = w->info.channels;
+    w->bits = 16;
+    w->sample_rate = w->info.sample_rate;
+    w->frame_bytes = vj_audio_wav_s16_frame_bytes(&w->info);
+    w->src_frame_bytes = w->info.block_align;
+    w->data_start = w->info.data_start;
+    w->data_bytes = w->info.data_bytes;
+    w->data_pos = 0;
+    w->total_frames = w->info.total_frames;
     return 1;
-
-fail:
-    sync_wav_close(w);
-    return 0;
 }
 
 
@@ -3190,7 +3250,7 @@ static int sync_wav_seek_ms(sync_wav_t *w, long start_ms)
     long long start_frame;
     long long offset;
 
-    if(!w || !w->fp || w->sample_rate <= 0 || w->frame_bytes <= 0)
+    if(!w || !w->fp || w->sample_rate <= 0 || w->src_frame_bytes <= 0)
         return 0;
 
     if(start_ms < 0)
@@ -3204,19 +3264,28 @@ static int sync_wav_seek_ms(sync_wav_t *w, long start_ms)
     if(start_frame < 0)
         start_frame = 0;
 
-    offset = start_frame * (long long)w->frame_bytes;
+    offset = start_frame * (long long)w->src_frame_bytes;
     if(offset < 0)
         offset = 0;
     if(offset > w->data_bytes)
         offset = w->data_bytes;
-    offset -= offset % (long long)w->frame_bytes;
+    offset -= offset % (long long)w->src_frame_bytes;
 
-    if(fseek(w->fp, (long)(w->data_start + offset), SEEK_SET) != 0)
+    if(fseeko(w->fp, (off_t)(w->data_start + offset), SEEK_SET) != 0)
         return 0;
 
     w->data_pos = offset;
     return 1;
 }
+
+/* file frame that the next sync_wav_read() starts with */
+static long long sync_wav_next_frame(const sync_wav_t *w)
+{
+    if(!w || w->src_frame_bytes <= 0)
+        return 0;
+    return w->data_pos / (long long)w->src_frame_bytes;
+}
+
 
 static void sync_wav_plain_lock_clear(vj_audio_sync_shared_t *s)
 {
@@ -3326,53 +3395,79 @@ static void sync_wav_apply_loop_fade(sync_wav_t *w, uint8_t *dst, int bytes)
     }
 }
 
+/* reads up to max_bytes of decoded s16 audio; returns decoded bytes */
 static int sync_wav_read(sync_wav_t *w, uint8_t *dst, int max_bytes, int loop)
 {
+    int max_frames;
     int done = 0;
 
-    if(!w || !w->fp || !dst || max_bytes <= 0 || w->frame_bytes <= 0)
+    if(!w || !w->fp || !dst || max_bytes <= 0 ||
+       w->frame_bytes <= 0 || w->src_frame_bytes <= 0)
         return 0;
 
-    max_bytes -= max_bytes % w->frame_bytes;
-    if(max_bytes <= 0)
+    max_frames = max_bytes / w->frame_bytes;
+    if(max_frames <= 0)
         return 0;
 
-    while(done < max_bytes) {
-        long long left = w->data_bytes - w->data_pos;
+    if(w->raw_size < max_frames * w->src_frame_bytes) {
+        int want_size = max_frames * w->src_frame_bytes;
+        uint8_t *nb = (uint8_t*)vj_malloc((size_t)want_size);
+        if(!nb)
+            return 0;
+        if(w->raw)
+            free(w->raw);
+        w->raw = nb;
+        w->raw_size = want_size;
+    }
+
+    while(done < max_frames) {
+        long long left_frames = (w->data_bytes - w->data_pos) / (long long)w->src_frame_bytes;
         int want;
+        int got_bytes;
         int got;
+        uint8_t *out;
 
-        if(left <= 0) {
+        if(left_frames <= 0) {
             if(!loop)
                 break;
             sync_wav_begin_loop_fade(w);
             w->data_pos = 0;
-            fseek(w->fp, (long)w->data_start, SEEK_SET);
-            left = w->data_bytes;
+            if(fseeko(w->fp, (off_t)w->data_start, SEEK_SET) != 0)
+                break;
+            left_frames = w->data_bytes / (long long)w->src_frame_bytes;
+            if(left_frames <= 0)
+                break;
         }
 
-        want = max_bytes - done;
-        if((long long)want > left)
-            want = (int)left;
-        want -= want % w->frame_bytes;
-        if(want <= 0)
+        want = max_frames - done;
+        if((long long)want > left_frames)
+            want = (int)left_frames;
+
+        got_bytes = (int)fread(w->raw, 1, (size_t)want * (size_t)w->src_frame_bytes, w->fp);
+        got = got_bytes / w->src_frame_bytes;
+        if(got_bytes % w->src_frame_bytes) {
+            /* short read inside a frame: realign on the frame boundary */
+            long long pos = w->data_pos + (long long)got * (long long)w->src_frame_bytes;
+            if(fseeko(w->fp, (off_t)(w->data_start + pos), SEEK_SET) != 0) {
+                w->data_pos = pos;
+                break;
+            }
+        }
+        if(got <= 0)
             break;
 
-        got = (int)fread(dst + done, 1, (size_t)want, w->fp);
-        if(got <= 0)
-            break;
-        got -= got % w->frame_bytes;
-        if(got <= 0)
-            break;
-        sync_wav_apply_loop_fade(w, dst + done, got);
-        sync_wav_remember_last_sample(w, dst + done, got);
+        out = dst + (size_t)done * (size_t)w->frame_bytes;
+        vj_audio_wav_decode_s16(&w->info, w->raw, got, out);
+        sync_wav_apply_loop_fade(w, out, got * w->frame_bytes);
+        sync_wav_remember_last_sample(w, out, got * w->frame_bytes);
 
         done += got;
-        w->data_pos += got;
+        w->data_pos += (long long)got * (long long)w->src_frame_bytes;
     }
 
-    return done;
+    return done * w->frame_bytes;
 }
+
 
 static int sync_frames_available_locked(vj_audio_sync_shared_t *s, long long cursor)
 {
@@ -4153,6 +4248,8 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
         }
     }
 
+    sync_wav_note_audible_locked(s, read_pos);
+
     for(int i = 0; i < dst_frames; i++) {
         uint8_t *df = dst + ((size_t)i * (size_t)dst_frame_bytes);
         if(dst_channels == 1) {
@@ -4345,6 +4442,8 @@ static int sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
         }
     }
 
+    sync_wav_note_audible_locked(s, read_pos);
+
     for(int i = 0; i < dst_frames; i++) {
         uint8_t *df = dst + ((size_t)i * (size_t)dst_frame_bytes);
         int l, r;
@@ -4525,6 +4624,7 @@ void *vj_audio_sync_thread(void *arg)
             sync_store_i(&s->bridge_state, VJ_AUDIO_SYNC_BRIDGE_STATE_WAIT_SOURCE);
             s->write_frame_abs = 0;
             s->ring_write_frame = 0;
+            sync_wav_forget_audible_locked(s);
             sync_clear_clock(s);
             sync_clear_target_queue_locked(s);
             sync_unlock(s);
@@ -4603,16 +4703,19 @@ void *vj_audio_sync_thread(void *arg)
             int gen = sync_load_i(&s->file_generation);
             if(!wav.fp || gen != last_file_generation) {
                 char path[VJ_AUDIO_SYNC_PATH_MAX];
+                char reason[160];
+                char format_name[64];
                 sync_lock(s);
                 strncpy(path, s->wav_path, sizeof(path) - 1);
                 path[sizeof(path) - 1] = '\0';
                 sync_unlock(s);
 
                 sync_wav_close(&wav);
-                if(!sync_wav_open(&wav, path)) {
+                if(!sync_wav_open(&wav, path, reason, sizeof(reason))) {
                     veejay_msg(VEEJAY_MSG_WARNING,
-                               "[AUDIO-SYNC] unable to open WAV source '%s'",
-                               path);
+                               "[AUDIO-SYNC] unable to open WAV source '%s': %s",
+                               path,
+                               reason);
                     sync_store_i(&s->open, 0);
                     sync_sleep_us(1000000);
                     continue;
@@ -4643,8 +4746,9 @@ void *vj_audio_sync_thread(void *arg)
                     continue;
                 }
                 veejay_msg(VEEJAY_MSG_INFO,
-                           "[AUDIO-SYNC] WAV source ready: '%s' %dch %dHz %dbit start=%ldms",
-                           path, wav.channels, wav.sample_rate, wav.bits,
+                           "[AUDIO-SYNC] WAV source ready: '%s' %s start=%ldms",
+                           path,
+                           vj_audio_wav_format_name(&wav.info, format_name, sizeof(format_name)),
                            sync_wav_start_ms_get(s));
             }
 
@@ -4708,7 +4812,13 @@ void *vj_audio_sync_thread(void *arg)
 
         if(got > 0 && frame_bytes > 0) {
             int frames = got / frame_bytes;
-            sync_publish_audio(s, buffer, frames, ch, bits, rate);
+            if(source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
+                sync_publish_audio_ex(s, buffer, frames, ch, bits, rate,
+                                      sync_wav_next_frame(&wav),
+                                      wav.total_frames,
+                                      sync_load_i(&s->wav_loop));
+            else
+                sync_publish_audio(s, buffer, frames, ch, bits, rate);
             sync_update_clock_from_block(s, buffer, frames, frame_bytes, ch, bits, rate);
             if(sync_load_i(&s->mode) == VJ_AUDIO_SYNC_MODE_TEMPO_FOLLOW)
                 sync_tempo_follow_publish(s);
@@ -4961,6 +5071,7 @@ void vj_audio_sync_set_source_push(vj_audio_sync_shared_t *s,
     s->bridge_target_bpm_latched = 0.0;
     s->bridge_bpm_latch_valid = 0;
     sync_clear_monitor_transport_locked(s);
+    sync_wav_forget_audible_locked(s);
     sync_store_i(&s->bridge_state, VJ_AUDIO_SYNC_BRIDGE_STATE_WAIT_SOURCE);
     sync_clear_clock(s);
     sync_track_align_clear_locked(s);
@@ -5060,6 +5171,7 @@ int vj_audio_sync_set_source_wav_limited_at(vj_audio_sync_shared_t *s,
     s->bridge_target_bpm_latched = 0.0;
     s->bridge_bpm_latch_valid = 0;
     sync_clear_monitor_transport_locked(s);
+    sync_wav_forget_audible_locked(s);
     sync_store_i(&s->bridge_state, VJ_AUDIO_SYNC_BRIDGE_STATE_WAIT_SOURCE);
     sync_clear_clock(s);
     sync_track_align_clear_locked(s);
@@ -5086,6 +5198,7 @@ void vj_audio_sync_wav_restart(vj_audio_sync_shared_t *s)
     s->bridge_target_bpm_latched = 0.0;
     s->bridge_bpm_latch_valid = 0;
     sync_clear_monitor_transport_locked(s);
+    sync_wav_forget_audible_locked(s);
     sync_store_i(&s->bridge_state, VJ_AUDIO_SYNC_BRIDGE_STATE_WAIT_SOURCE);
     sync_clear_clock(s);
     sync_track_align_clear_locked(s);
