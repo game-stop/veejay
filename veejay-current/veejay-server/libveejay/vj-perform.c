@@ -1821,6 +1821,11 @@ static volatile int vj_audio_source_transition_frame_bytes_ = 0;
 #define VJ_RECORD_OUTPUT_AUDIO_TAP_SECONDS 8
 #endif
 
+/* how far back a recording starts reading the tap: two blocks at 25 fps */
+#ifndef VJ_RECORD_AUDIO_TAP_PRIME_MS
+#define VJ_RECORD_AUDIO_TAP_PRIME_MS 80
+#endif
+
 static void vj_audio_record_tap_configure(vj_record_audio_tap_t *tap,
                                           int frame_bytes,
                                           int sample_rate)
@@ -1832,6 +1837,7 @@ static void vj_audio_record_tap_configure(vj_record_audio_tap_t *tap,
     if(capacity_frames < 8192)
         capacity_frames = 8192;
 
+    atomic_store_int(&tap->sample_rate, sample_rate);
     if(tap->buffer &&
        tap->capacity_frames == capacity_frames &&
        atomic_load_int(&tap->frame_bytes) == frame_bytes)
@@ -1864,10 +1870,25 @@ static void vj_audio_record_tap_configure(vj_record_audio_tap_t *tap,
     atomic_store_int(&tap->active, 1);
 }
 
+/* The audio thread writes the tap all the time, a block at a time and not
+   in step with the frames the recorder takes it out for: a reader that
+   starts at the newest frame finds the next block missing whenever the
+   audio thread is a little late, and has to fill the frame with silence.
+   A recording starts VJ_RECORD_AUDIO_TAP_PRIME_MS back instead, with audio
+   just heard, so the audio thread may run that much late without a gap:
+   the recording's audio lies that much later against its picture, for the
+   whole recording. */
 static void vj_audio_record_tap_reset(vj_record_audio_tap_t *tap)
 {
-    long long write_pos = atomic_load_long_long(&tap->write_pos);
-    atomic_store_long_long(&tap->read_pos, write_pos);
+    const long long write_pos = atomic_load_long_long(&tap->write_pos);
+    const int rate = atomic_load_int(&tap->sample_rate);
+    long long read_pos = write_pos - ((long long)rate * VJ_RECORD_AUDIO_TAP_PRIME_MS) / 1000LL;
+
+    if(read_pos < write_pos - (long long)tap->capacity_frames + 1)
+        read_pos = write_pos - (long long)tap->capacity_frames + 1;
+    if(read_pos < 0)
+        read_pos = 0;
+    atomic_store_long_long(&tap->read_pos, read_pos);
     atomic_store_long_long(&tap->underruns, 0);
 }
 

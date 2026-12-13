@@ -523,6 +523,10 @@ int  vj_audio_sync_wav_audible_ms(vj_audio_sync_shared_t *s, int max_age_ms);
  * seek). For the thread that rendered the block. */
 double vj_audio_sync_wav_block_pos(vj_audio_sync_shared_t *s);
 
+/* The monitor renderer's interpolation between two 16-bit samples a and b
+ * at frac (0..1) past a, clipped. */
+int vj_audio_sync_lerp_s16(int a, int b, double frac);
+
 /* WAV seeks without reopening the stream. Lock free, any thread.
  *
  * vj_audio_sync_wav_seek: the next block the monitor or bridge renderer

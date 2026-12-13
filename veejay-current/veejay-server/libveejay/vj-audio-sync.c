@@ -3796,6 +3796,11 @@ static int sync_sample_at_locked(vj_audio_sync_shared_t *s,
         b = sync_read_sample(f1 + c * sample_bytes, sample_bytes);
     }
 
+    return vj_audio_sync_lerp_s16(a, b, frac);
+}
+
+int vj_audio_sync_lerp_s16(int a, int b, double frac)
+{
     return sync_clip16((int)((double)a + ((double)b - (double)a) * frac));
 }
 

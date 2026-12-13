@@ -706,9 +706,11 @@ static void mux_seat_set(mux_seat_t *s, double pos, long long j0, int same_rate)
     s->offset = s->direct ? (long long)floor(pos + 0.5) - j0 : 0;
 }
 
-/* WAV frame of output sample j in the run, in the WAV's channels */
+/* WAV frame of output sample j in the run, in the WAV's channels: with
+   the windowed sinc, or (linear) as the engine's monitor renderer
+   interpolates the WAV it plays (vj_audio_sync_lerp_s16) */
 static void mux_seat_render(mux_wav_t *w, const mux_seat_t *s, long long j,
-                            double step, int half, double fc, float *in)
+                            double step, int half, double fc, int linear, float *in)
 {
     for(int c = 0; c < w->chans; c++)
         in[c] = 0.0f;
@@ -719,6 +721,24 @@ static void mux_seat_render(mux_wav_t *w, const mux_seat_t *s, long long j,
             for(int c = 0; c < w->chans; c++)
                 in[c] = (float)f[c] / 32768.0f;
         }
+        return;
+    }
+
+    if(linear) {
+        const double p = s->pos + (double)(j - s->j0) * step;
+        const long long base = (long long)floor(p);
+        const double frac = p - (double)base;
+        const int16_t *f = mux_wav_frame(w, base);
+        int a[VJ_AUDIO_WAV_MAX_CHANNELS];
+
+        if(!f)
+            return;
+        /* the next frame may slide the window under f */
+        for(int c = 0; c < w->chans; c++)
+            a[c] = f[c];
+        f = mux_wav_frame(w, base + 1);
+        for(int c = 0; c < w->chans; c++)
+            in[c] = (float)vj_audio_sync_lerp_s16(a[c], f ? f[c] : a[c], frac) / 32768.0f;
         return;
     }
 
@@ -922,6 +942,9 @@ static int mux_run(mux_job_t *job)
     long lates = 0;
     void *xsim = NULL;      /* the engine's transport stage, offline */
     long seed_frame = 0;    /* the first frame it renders */
+    /* a recording's route played the WAV through the engine's monitor
+       renderer: resample it as that does */
+    const int linear = (job->rq.map != NULL);
     int by_block = 0;       /* re-seats go where the audio thread served them */
     double seed_pos = -1.0; /* the WAV frame the stream was at in that block */
     mux_lseat_t *lseats = NULL;
@@ -1301,7 +1324,7 @@ static int mux_run(mux_job_t *job)
                         float *o = seam + (size_t)i * (size_t)chans;
                         for(int c = 0; c < chans; c++)
                             o[c] = 0.0f;
-                        mux_seat_render(&wav, &seat, cum0 + i, step, half, fc, in);
+                        mux_seat_render(&wav, &seat, cum0 + i, step, half, fc, linear, in);
                         mux_map_channels(in, wav.chans, o, chans, 1.0f);
                     }
                     seam_len = seam_frames;
@@ -1419,7 +1442,7 @@ static int mux_run(mux_job_t *job)
 
                 for(int c = 0; c < chans; c++)
                     wv[c] = 0.0f;
-                mux_seat_render(&wav, &seat, j, step, half, fc, in);
+                mux_seat_render(&wav, &seat, j, step, half, fc, linear, in);
                 mux_map_channels(in, wav.chans, wv, chans, 1.0f);
 
                 /* the engine's seam: raised cosine gains that sum to one */

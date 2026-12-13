@@ -392,6 +392,11 @@ External sync source, for example JACK or WAV sync/monitor source when active.
 Silence.
 .RE
 
+Where the recorder writes the audio the audio thread played, the recorded
+audio starts with the last 80 ms played before the recording started and runs
+on from there, so the audio thread may fall up to that much behind the
+recorder without a gap in the recording.
+
 Use
 .B veejay -u
 or

@@ -278,6 +278,7 @@ typedef struct {
     volatile int last_source;
     volatile int last_mode;
     volatile long long underruns;
+    volatile int sample_rate;
 } vj_record_audio_tap_t;
 
 typedef struct {
