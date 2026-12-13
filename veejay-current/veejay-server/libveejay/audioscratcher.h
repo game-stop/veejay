@@ -76,6 +76,7 @@ typedef struct {
 
 void* vj_scratch_init(int channels, int sample_rate, float fps);
 void  vj_scratch_free(void *ptr);
+int   vj_scratch_copy_state(void *dst, const void *src);
 void  vj_scratch_reset(void *ptr);
 
 int vj_scratch_process(void *ptr,
@@ -98,6 +99,14 @@ void vj_audio_declick_apply(const void *owner,
                             int dir,
                             int edge_type,
                             int direction_flipped);
+/* the same with a state of the caller's (vj_audio_declick_state_new), for
+   use away from the audio thread */
+void *vj_audio_declick_state_new(void);
+void vj_audio_declick_state_free(void *state);
+void vj_audio_declick_apply_state(void *state, uint8_t *buf, int samples, int frame_bytes,
+                                  int path, int speed, int dir, int edge_type, int direction_flipped);
+void vj_audio_declick_observe_state(void *state, const uint8_t *buf, int samples,
+                                    int frame_bytes, int path, int speed, int dir);
 
 void vj_audio_declick_forget_owner(const void *owner);
 

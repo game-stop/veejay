@@ -527,6 +527,24 @@ void* vj_scratch_init(int channels, int sample_rate, float fps)
     return s;
 }
 
+/* make dst play on as src would (same channels, rate and size) */
+int vj_scratch_copy_state(void *dst, const void *src)
+{
+    vj_scratch_t *d = (vj_scratch_t*)dst;
+    const vj_scratch_t *s = (const vj_scratch_t*)src;
+    short *buffer;
+
+    if(!d || !s || d->buffer_frames != s->buffer_frames || d->channels != s->channels ||
+       d->sample_rate != s->sample_rate)
+        return 0;
+
+    buffer = d->buffer;
+    *d = *s;
+    d->buffer = buffer;
+    memcpy(d->buffer, s->buffer, (size_t)s->buffer_frames * (size_t)s->channels * sizeof(short));
+    return 1;
+}
+
 static void scratch_reset_common(vj_scratch_t *s, int keep_tail, int fade_frames)
 {
     if (s == NULL)
@@ -1099,6 +1117,16 @@ static void vj_audio_declick_cubic_splice(vj_audio_declick_state_t *st,
         *clip_count = clips;
 }
 
+static void vj_audio_declick_apply_st(vj_audio_declick_state_t *st,
+                                      uint8_t *buf,
+                                      int samples,
+                                      int frame_bytes,
+                                      int path,
+                                      int speed,
+                                      int dir,
+                                      int edge_type,
+                                      int direction_flipped);
+
 void vj_audio_declick_apply(const void *owner,
                             uint8_t *buf,
                             int samples,
@@ -1116,7 +1144,54 @@ void vj_audio_declick_apply(const void *owner,
     if ((frame_bytes & 1) != 0)
         return;
 
-    vj_audio_declick_state_t *st = vj_audio_declick_get(owner);
+    vj_audio_declick_apply_st(vj_audio_declick_get(owner), buf, samples, frame_bytes,
+                              path, speed, dir, edge_type, direction_flipped);
+}
+
+/* a declick state of its own, outside the shared table (an offline
+   renderer on another thread) */
+void *vj_audio_declick_state_new(void)
+{
+    vj_audio_declick_state_t *st = (vj_audio_declick_state_t*)calloc(1, sizeof(vj_audio_declick_state_t));
+    if (st)
+        st->last_path = AUDIO_PATH_SILENCE;
+    return st;
+}
+
+void vj_audio_declick_state_free(void *state)
+{
+    free(state);
+}
+
+void vj_audio_declick_apply_state(void *state,
+                                  uint8_t *buf,
+                                  int samples,
+                                  int frame_bytes,
+                                  int path,
+                                  int speed,
+                                  int dir,
+                                  int edge_type,
+                                  int direction_flipped)
+{
+    if (state == NULL || buf == NULL || samples <= 0 ||
+        frame_bytes <= 0 || frame_bytes > AUDIO_DECLICK_MAX_BYTES ||
+        (frame_bytes & 1) != 0)
+        return;
+
+    vj_audio_declick_apply_st((vj_audio_declick_state_t*)state, buf, samples, frame_bytes,
+                              path, speed, dir, edge_type, direction_flipped);
+}
+
+static void vj_audio_declick_apply_st(vj_audio_declick_state_t *st,
+                                      uint8_t *buf,
+                                      int samples,
+                                      int frame_bytes,
+                                      int path,
+                                      int speed,
+                                      int dir,
+                                      int edge_type,
+                                      int direction_flipped)
+{
 
     const int frame_compatible =
         (st->valid && st->frame_bytes == frame_bytes);
@@ -1225,6 +1300,14 @@ void vj_audio_declick_apply(const void *owner,
 }
 
 
+static void vj_audio_declick_observe_st(vj_audio_declick_state_t *st,
+                                        const uint8_t *buf,
+                                        int samples,
+                                        int frame_bytes,
+                                        int path,
+                                        int speed,
+                                        int dir);
+
 void vj_audio_declick_observe(const void *owner,
                               const uint8_t *buf,
                               int samples,
@@ -1240,7 +1323,33 @@ void vj_audio_declick_observe(const void *owner,
     if ((frame_bytes & 1) != 0)
         return;
 
-    vj_audio_declick_state_t *st = vj_audio_declick_get(owner);
+    vj_audio_declick_observe_st(vj_audio_declick_get(owner), buf, samples, frame_bytes, path, speed, dir);
+}
+
+void vj_audio_declick_observe_state(void *state,
+                                    const uint8_t *buf,
+                                    int samples,
+                                    int frame_bytes,
+                                    int path,
+                                    int speed,
+                                    int dir)
+{
+    if (state == NULL || buf == NULL || samples <= 0 ||
+        frame_bytes <= 0 || frame_bytes > AUDIO_DECLICK_MAX_BYTES ||
+        (frame_bytes & 1) != 0)
+        return;
+
+    vj_audio_declick_observe_st((vj_audio_declick_state_t*)state, buf, samples, frame_bytes, path, speed, dir);
+}
+
+static void vj_audio_declick_observe_st(vj_audio_declick_state_t *st,
+                                        const uint8_t *buf,
+                                        int samples,
+                                        int frame_bytes,
+                                        int path,
+                                        int speed,
+                                        int dir)
+{
 
     if (samples > 1) {
         veejay_memcpy(st->prev_frame,

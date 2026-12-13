@@ -47,6 +47,7 @@
 #include <veejaycore/mpegtimecode.h>
 #include <veejaycore/yuvconv.h>
 #include <veejaycore/atomic.h>
+#include <sched.h>
 #include <libveejay/vj-geometry.h>
 #include <veejaycore/vj-msg.h>
 #include <libveejay/vj-perform.h>
@@ -826,6 +827,7 @@ typedef struct
     size_t external_audio_history_filled;
     int external_audio_history_frame_bytes;
     long long external_audio_history_abs_write;
+    int external_audio_history_gen;     /* counts the resets */
     double external_audio_read_pos;
     double external_audio_read_vel;
     long long external_audio_tape_feed_abs;
@@ -836,6 +838,7 @@ typedef struct
     uint8_t *external_audio_context;
     size_t external_audio_context_capacity;
     int external_audio_transport_active;
+    void *external_audio_declick_state; /* offline renderer: its own declick state */
     int audio_mix_last_effective_mode;
     int audio_mix_external_entry_ramp_left;
     int audio_mix_external_last_frame_bytes;
@@ -10687,6 +10690,662 @@ static int vj_audio_mixer_finish_external(veejay_t *info,
 }
 #endif
 
+static void vj_external_audio_declick_apply(performer_t *p, uint8_t *buf, int samples, int frame_bytes,
+                                            int path, int speed, int dir, int edge_type, int direction_flipped)
+{
+    if(p && p->external_audio_declick_state)
+        vj_audio_declick_apply_state(p->external_audio_declick_state, buf, samples, frame_bytes,
+                                     path, speed, dir, edge_type, direction_flipped);
+    else
+        vj_audio_declick_apply(p, buf, samples, frame_bytes, path, speed, dir, edge_type, direction_flipped);
+}
+
+static void vj_external_audio_declick_observe(performer_t *p, const uint8_t *buf, int samples, int frame_bytes,
+                                              int path, int speed, int dir)
+{
+    if(p && p->external_audio_declick_state)
+        vj_audio_declick_observe_state(p->external_audio_declick_state, buf, samples, frame_bytes, path, speed, dir);
+    else
+        vj_audio_declick_observe(p, buf, samples, frame_bytes, path, speed, dir);
+}
+
+/*
+ * The transport stage of an external route (trick-play monitor, track
+ * align, tempo bridge): fresh is the route's 1x stream for this block, which
+ * the caller has appended to the history; the block in audio_payload_chunk
+ * follows the transport (pitched slow motion, tape deck, reverse deck) or
+ * is the 1x stream. Shared by live playback and the offline renderer of the
+ * automatic mux (vj_perform_wav_transport_block).
+ */
+static void vj_external_audio_transport_stage(performer_t *p,
+                                              uint8_t *audio_payload_chunk,
+                                              uint8_t *fresh,
+                                              int client_frames_to_write,
+                                              int frame_bytes,
+                                              size_t out_bytes,
+                                              int speed,
+                                              int speed_abs,
+                                              double effective_rate,
+                                              int sync_mode,
+                                              int transport_driven_external_playback,
+                                              int direct_jack_passthrough,
+                                              int external_transport_requested,
+                                              int client_rate)
+{
+    const double speed_dir = (speed < 0) ? -1.0 : ((speed > 0) ? 1.0 : 0.0);
+    const int speed_mag = (speed_abs < 1) ? 1 : speed_abs;
+    double transport_rate = speed_dir * (double)speed_mag * effective_rate;
+
+    const int wants_transport =
+        (transport_driven_external_playback && !direct_jack_passthrough)
+            ? external_transport_requested
+            : 0;
+
+    if (!wants_transport || !p) {
+        const int was_transporting = (p && p->external_audio_transport_active);
+
+
+        if (fresh != audio_payload_chunk)
+            veejay_memcpy(audio_payload_chunk, fresh, out_bytes);
+
+        if(p)
+            p->external_audio_transport_active = 0;
+
+        if(was_transporting) {
+            vj_external_audio_declick_apply(p,
+                                   audio_payload_chunk,
+                                   client_frames_to_write,
+                                   frame_bytes,
+                                   AUDIO_PATH_DIRECT,
+                                   speed,
+                                   (speed < 0) ? -1 : 1,
+                                   AUDIO_EDGE_JUMP,
+                                   1);
+            vj_external_audio_smooth_block_start(p,
+                                                 audio_payload_chunk,
+                                                 client_frames_to_write,
+                                                 frame_bytes,
+                                                 1);
+        } else {
+            vj_external_audio_store_tail(p,
+                                         audio_payload_chunk,
+                                         client_frames_to_write,
+                                         frame_bytes);
+        }
+
+        return;
+    }
+
+
+    if (speed == 0 || fabs(transport_rate) < 0.0001) {
+        veejay_memset(audio_payload_chunk, 0, out_bytes);
+        vj_external_audio_smooth_block_start(p,
+                                             audio_payload_chunk,
+                                             client_frames_to_write,
+                                             frame_bytes,
+                                             1);
+        p->external_audio_transport_active = 0;
+        return;
+    }
+
+
+    const double transport_rate_abs = fabs(transport_rate);
+
+    if(speed < 0) {
+        const int use_reverse_deck =
+            (sync_mode != VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY) ||
+            (transport_rate_abs > 1.0005);
+
+        if(use_reverse_deck) {
+            double reverse_rate = transport_rate_abs;
+            int rendered = 0;
+            int edge_reset = 0;
+
+            if(reverse_rate < 1.0)
+                reverse_rate = 1.0;
+            if(reverse_rate > (double)MAX_SPEED)
+                reverse_rate = (double)MAX_SPEED;
+
+            if(sync_mode == VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY) {
+                rendered = vj_external_audio_render_live_reverse_deck(
+                    p,
+                    audio_payload_chunk,
+                    client_frames_to_write,
+                    frame_bytes,
+                    reverse_rate,
+                    client_rate,
+                    VJ_EXTERNAL_AUDIO_LIVE_REVERSE_LATENCY_MS,
+                    VJ_EXTERNAL_AUDIO_LIVE_REVERSE_PREROLL_MS,
+                    &edge_reset
+                );
+            } else {
+                p->external_audio_live_reverse_valid = 0;
+                rendered = vj_external_audio_render_reverse_deck(
+                    p,
+                    audio_payload_chunk,
+                    client_frames_to_write,
+                    frame_bytes,
+                    reverse_rate,
+                    client_rate,
+                    VJ_EXTERNAL_AUDIO_REVERSE_LATENCY_MS,
+                    0,
+                    &edge_reset
+                );
+            }
+
+            if(rendered > 0) {
+                vj_external_audio_smooth_block_start(p,
+                                                     audio_payload_chunk,
+                                                     client_frames_to_write,
+                                                     frame_bytes,
+                                                     edge_reset);
+                vj_external_audio_declick_observe(p,
+                                         audio_payload_chunk,
+                                         client_frames_to_write,
+                                         frame_bytes,
+                                         AUDIO_PATH_DIRECT,
+                                         speed,
+                                         -1);
+                return;
+            }
+        }
+    }
+
+    const int external_pitch_route =
+        (transport_rate_abs > 1.0005) &&
+        (speed > 0 || sync_mode != VJ_AUDIO_SYNC_MODE_TEMPO_BRIDGE);
+
+    if (external_pitch_route) {
+        double pitch_rate = transport_rate_abs;
+        int pitch_ready;
+        int rendered;
+
+        if (pitch_rate < 1.0)
+            pitch_rate = 1.0;
+        if (pitch_rate > (double)MAX_SPEED)
+            pitch_rate = (double)MAX_SPEED;
+
+        pitch_ready = (int)ceil((double)client_frames_to_write * pitch_rate) + 8;
+
+        if (vj_external_audio_history_ready(p, pitch_ready, frame_bytes)) {
+
+
+            rendered = vj_external_audio_render_tape_deck(p,
+                                                       audio_payload_chunk,
+                                                       client_frames_to_write,
+                                                       frame_bytes,
+                                                       pitch_rate,
+                                                       (speed < 0),
+                                                       client_rate);
+            if (rendered > 0) {
+
+
+                p->external_audio_transport_active = 1;
+                vj_external_audio_smooth_block_start(p,
+                                                     audio_payload_chunk,
+                                                     client_frames_to_write,
+                                                     frame_bytes,
+                                                     0);
+                vj_external_audio_declick_observe(p,
+                                         audio_payload_chunk,
+                                         client_frames_to_write,
+                                         frame_bytes,
+                                         AUDIO_PATH_DIRECT,
+                                         speed,
+                                         (speed < 0) ? -1 : 1);
+                return;
+            }
+        }
+    }
+
+    int min_ready = vj_external_audio_min_ready_frames(
+        client_frames_to_write,
+        transport_rate,
+        client_rate
+    );
+
+    if (!vj_external_audio_history_ready(p, min_ready, frame_bytes)) {
+        const int was_transporting = p->external_audio_transport_active;
+
+        if (fresh != audio_payload_chunk)
+            veejay_memcpy(audio_payload_chunk, fresh, out_bytes);
+
+        p->external_audio_transport_active = 0;
+
+        if(was_transporting) {
+            vj_external_audio_declick_apply(p,
+                                   audio_payload_chunk,
+                                   client_frames_to_write,
+                                   frame_bytes,
+                                   AUDIO_PATH_DIRECT,
+                                   speed,
+                                   (speed < 0) ? -1 : 1,
+                                   AUDIO_EDGE_JUMP,
+                                   1);
+            vj_external_audio_smooth_block_start(p,
+                                                 audio_payload_chunk,
+                                                 client_frames_to_write,
+                                                 frame_bytes,
+                                                 1);
+        } else {
+            vj_external_audio_store_tail(p,
+                                         audio_payload_chunk,
+                                         client_frames_to_write,
+                                         frame_bytes);
+        }
+
+        return;
+    }
+
+    int rendered = vj_external_audio_render_transport(p,
+                                                      audio_payload_chunk,
+                                                      client_frames_to_write,
+                                                      frame_bytes,
+                                                      transport_rate,
+                                                      client_rate);
+    if (rendered > 0) {
+        vj_external_audio_smooth_block_start(p,
+                                             audio_payload_chunk,
+                                             client_frames_to_write,
+                                             frame_bytes,
+                                             0);
+        vj_external_audio_declick_observe(p,
+                                 audio_payload_chunk,
+                                 client_frames_to_write,
+                                 frame_bytes,
+                                 AUDIO_PATH_DIRECT,
+                                 speed,
+                                 (speed < 0) ? -1 : 1);
+        return;
+    }
+
+    if (fresh != audio_payload_chunk)
+        veejay_memcpy(audio_payload_chunk, fresh, out_bytes);
+
+
+    vj_external_audio_declick_apply(p,
+                           audio_payload_chunk,
+                           client_frames_to_write,
+                           frame_bytes,
+                           AUDIO_PATH_DIRECT,
+                           speed,
+                           (speed < 0) ? -1 : 1,
+                           AUDIO_EDGE_JUMP,
+                           1);
+    vj_external_audio_smooth_block_start(p,
+                                         audio_payload_chunk,
+                                         client_frames_to_write,
+                                         frame_bytes,
+                                         1);
+    p->external_audio_transport_active = 0;
+    return;
+}
+
+/*
+ * Offline renderer of the transport stage for the automatic mux: a
+ * performer of its own (history, decks, declick state) that takes the
+ * route's 1x stream block by block, as the audio thread does, and gives
+ * the block live playback produced from it. It starts from the state the
+ * playing performer had when the recording began (vj_perform_wav_transport_seed):
+ * the cursor positions and the part of the history they read.
+ */
+typedef struct
+{
+    performer_t *p;
+    int rate;
+    int frame_bytes;
+    volatile int seeded;
+    double seed_lag;        /* seconds the cursor read behind the newest frame */
+    int seed_cut;           /* the history it read reached further back than copied */
+    long long seed_from;    /* the oldest frame copied */
+    long long seed_oldest;  /* the oldest frame the playing history held */
+    int seed_gen;
+} wav_transport_t;
+
+#define VJ_WAV_TRANSPORT_SEED_MAX_SECONDS 60.0
+#define VJ_WAV_TRANSPORT_SEED_MIN_SECONDS 8.0
+
+static volatile uintptr_t wav_seed_pending = 0;
+static volatile int wav_seed_busy = 0;
+
+void *vj_perform_wav_transport_new(int audio_rate, int audio_chans, int audio_bps, double video_fps)
+{
+    wav_transport_t *t;
+    performer_t *p;
+    double history_seconds = VJ_EXTERNAL_AUDIO_HISTORY_SECONDS;
+    uint32_t runtime_audio_len, top_audio_len, history_len;
+
+    if(audio_rate <= 0 || audio_chans <= 0 || audio_bps <= 0 || video_fps <= 0.0)
+        return NULL;
+
+    t = (wav_transport_t*) vj_calloc(sizeof(wav_transport_t));
+    p = (performer_t*) vj_calloc(sizeof(performer_t));
+    if(!t || !p) {
+        free(t);
+        free(p);
+        return NULL;
+    }
+    t->p = p;
+    t->rate = audio_rate;
+    t->frame_bytes = audio_bps;
+
+    /* the sizes vj_perform_init_audio gives the playing performer */
+    runtime_audio_len = (uint32_t)(ceil((double)audio_rate * 2.0) * audio_bps) + 4096;
+    top_audio_len = (runtime_audio_len > (8 * PERFORM_AUDIO_SIZE)) ? runtime_audio_len : (8 * PERFORM_AUDIO_SIZE);
+    if(history_seconds < 8.0)
+        history_seconds = 8.0;
+    else if(history_seconds > VJ_EXTERNAL_AUDIO_HISTORY_MAX_SECONDS)
+        history_seconds = VJ_EXTERNAL_AUDIO_HISTORY_MAX_SECONDS;
+    history_len = (uint32_t)(ceil((double)audio_rate * history_seconds) * audio_bps) + top_audio_len;
+
+    p->external_audio_history = (uint8_t*) vj_calloc(sizeof(uint8_t) * history_len);
+    p->external_audio_history_capacity = history_len;
+    p->external_audio_context = (uint8_t*) vj_calloc(sizeof(uint8_t) * top_audio_len);
+    p->external_audio_context_capacity = top_audio_len;
+    p->audio_scratcher = vj_scratch_init(audio_chans, audio_rate, (float)video_fps);
+    p->external_audio_declick_state = vj_audio_declick_state_new();
+    p->external_audio_last_sync_key = -1;
+
+    if(!p->external_audio_history || !p->external_audio_context ||
+       !p->audio_scratcher || !p->external_audio_declick_state) {
+        vj_perform_wav_transport_free(t);
+        return NULL;
+    }
+    return t;
+}
+
+void vj_perform_wav_transport_free(void *ptr)
+{
+    wav_transport_t *t = (wav_transport_t*)ptr;
+    performer_t *p;
+
+    if(!t)
+        return;
+    vj_perform_wav_transport_unseed(t);
+    p = t->p;
+    if(p) {
+        free(p->external_audio_history);
+        free(p->external_audio_context);
+        if(p->audio_scratcher)
+            vj_scratch_free(p->audio_scratcher);
+        vj_audio_declick_state_free(p->external_audio_declick_state);
+        free(p);
+    }
+    free(t);
+}
+
+/* ask the audio thread to copy its transport state into the renderer at
+   its next block of the external route */
+void vj_perform_wav_transport_seed(void *ptr)
+{
+    wav_transport_t *t = (wav_transport_t*)ptr;
+    wav_transport_t *old;
+
+    if(!t)
+        return;
+    t->seeded = 0;
+    old = (wav_transport_t*) atomic_exchange_ptr(&wav_seed_pending, (uintptr_t)t);
+    (void)old; /* a renderer not served before stays unseeded */
+}
+
+/* withdraw a request; once it returns the audio thread no longer touches
+   the renderer. Returns 1 when the renderer was seeded. */
+int vj_perform_wav_transport_unseed(void *ptr)
+{
+    wav_transport_t *t = (wav_transport_t*)ptr;
+    uintptr_t expected = (uintptr_t)t;
+
+    if(!t)
+        return 0;
+    __atomic_compare_exchange_n(&wav_seed_pending, &expected, (uintptr_t)0, 0,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    while(atomic_load_int(&wav_seed_busy))
+        sched_yield();
+    return atomic_load_int(&t->seeded);
+}
+
+/* does the renderer take blocks of this format? */
+int vj_perform_wav_transport_format(void *ptr, int rate, int frame_bytes)
+{
+    wav_transport_t *t = (wav_transport_t*)ptr;
+    return t && t->rate == rate && t->frame_bytes == frame_bytes;
+}
+
+void vj_perform_wav_transport_seed_info(void *ptr, double *lag_seconds, int *cut)
+{
+    wav_transport_t *t = (wav_transport_t*)ptr;
+    *lag_seconds = t ? t->seed_lag : 0.0;
+    *cut = t ? t->seed_cut : 0;
+}
+
+/*
+ * Copy older history of the playing performer into a seeded renderer: a
+ * cursor that runs backwards reads further back while the recording lasts.
+ * Not on the audio thread: it reads frames the audio thread wrote before
+ * the seed and does not write again until its ring comes round, which is
+ * checked, as is a reset of that history since.
+ */
+void vj_perform_wav_transport_extend(void *ptr, veejay_t *info, double seconds)
+{
+    wav_transport_t *t = (wav_transport_t*)ptr;
+    performer_global_t *g = info ? (performer_global_t*)info->performer : NULL;
+    performer_t *live = g ? g->A : NULL;
+    performer_t *p;
+    long long cap_frames, abs_now, lo, margin;
+    const int fb = t ? t->frame_bytes : 0;
+
+    if(!t || !live || !live->external_audio_history || !atomic_load_int(&t->seeded) || seconds <= 0.0)
+        return;
+    p = t->p;
+    if(__atomic_load_n(&live->external_audio_history_gen, __ATOMIC_ACQUIRE) != t->seed_gen ||
+       live->external_audio_history_capacity != p->external_audio_history_capacity)
+        return;
+
+    cap_frames = (long long)(p->external_audio_history_capacity / (size_t)fb);
+    abs_now = __atomic_load_n(&live->external_audio_history_abs_write, __ATOMIC_ACQUIRE);
+    margin = (long long)(live->external_audio_context_capacity / (size_t)fb) + t->rate;
+
+    lo = t->seed_from - (long long)(seconds * (double)t->rate);
+    if(lo < t->seed_oldest)
+        lo = t->seed_oldest;
+    if(lo < abs_now - cap_frames + margin)
+        lo = abs_now - cap_frames + margin;
+    if(lo >= t->seed_from)
+        return;
+
+    for(long long a = lo; a < t->seed_from; ) {
+        const long long idx = a % cap_frames;
+        long long run = cap_frames - idx;
+        if(run > t->seed_from - a)
+            run = t->seed_from - a;
+        veejay_memcpy(p->external_audio_history + idx * fb,
+                      live->external_audio_history + idx * fb,
+                      (size_t)run * (size_t)fb);
+        a += run;
+    }
+
+    /* the copy is good only if the ring did not come round meanwhile */
+    abs_now = __atomic_load_n(&live->external_audio_history_abs_write, __ATOMIC_ACQUIRE);
+    if(__atomic_load_n(&live->external_audio_history_gen, __ATOMIC_ACQUIRE) != t->seed_gen ||
+       lo < abs_now - cap_frames + (long long)(live->external_audio_context_capacity / (size_t)fb))
+        return;
+
+    t->seed_from = lo;
+    p->external_audio_history_filled = (size_t)(p->external_audio_history_abs_write - lo) * (size_t)fb;
+}
+
+#ifdef HAVE_JACK
+/* on the audio thread, before the block's history append */
+static void vj_perform_wav_transport_serve(performer_t *live, int frame_bytes, int rate)
+{
+    wav_transport_t *t;
+
+    if(__atomic_load_n(&wav_seed_pending, __ATOMIC_SEQ_CST) == 0)
+        return;
+
+    atomic_store_int(&wav_seed_busy, 1);
+    t = (wav_transport_t*) atomic_exchange_ptr(&wav_seed_pending, 0);
+    if(t && live && live->external_audio_history && t->p->external_audio_history &&
+       t->frame_bytes == frame_bytes && t->rate == rate &&
+       live->external_audio_history_frame_bytes == frame_bytes &&
+       live->external_audio_history_capacity == t->p->external_audio_history_capacity)
+    {
+        performer_t *p = t->p;
+        const size_t cap = live->external_audio_history_capacity;
+        const long long cap_frames = (long long)(cap / (size_t)frame_bytes);
+        const long long abs_write = live->external_audio_history_abs_write;
+        const long long avail = (long long)(live->external_audio_history_filled / (size_t)frame_bytes);
+        const long long oldest = abs_write - avail;
+        long long need = abs_write - (long long)(VJ_WAV_TRANSPORT_SEED_MIN_SECONDS * rate);
+        long long from;
+
+        if(live->external_audio_transport_active && live->external_audio_read_pos < (double)need)
+            need = (long long)floor(live->external_audio_read_pos);
+        if(live->external_audio_live_reverse_valid && live->external_audio_live_reverse_start < need)
+            need = live->external_audio_live_reverse_start;
+        if(live->external_audio_tape_feed_valid && live->external_audio_tape_feed_abs < need)
+            need = live->external_audio_tape_feed_abs;
+        need -= rate;
+
+        from = need;
+        if(from < oldest)
+            from = oldest;
+        if(from < abs_write - (long long)(VJ_WAV_TRANSPORT_SEED_MAX_SECONDS * rate)) {
+            from = abs_write - (long long)(VJ_WAV_TRANSPORT_SEED_MAX_SECONDS * rate);
+            t->seed_cut = 1;
+        }
+
+        /* the ring holds frame a at a % cap_frames in both */
+        for(long long a = from; a < abs_write; ) {
+            const long long idx = a % cap_frames;
+            long long run = cap_frames - idx;
+            if(run > abs_write - a)
+                run = abs_write - a;
+            veejay_memcpy(p->external_audio_history + idx * frame_bytes,
+                          live->external_audio_history + idx * frame_bytes,
+                          (size_t)run * (size_t)frame_bytes);
+            a += run;
+        }
+
+        t->seed_from = from;
+        t->seed_oldest = oldest;
+        t->seed_gen = live->external_audio_history_gen;
+        p->external_audio_history_write = live->external_audio_history_write;
+        p->external_audio_history_filled = (size_t)(abs_write - from) * (size_t)frame_bytes;
+        p->external_audio_history_frame_bytes = frame_bytes;
+        p->external_audio_history_abs_write = abs_write;
+        p->external_audio_read_pos = live->external_audio_read_pos;
+        p->external_audio_read_vel = live->external_audio_read_vel;
+        p->external_audio_tape_feed_abs = live->external_audio_tape_feed_abs;
+        p->external_audio_tape_feed_valid = live->external_audio_tape_feed_valid;
+        p->external_audio_live_reverse_valid = live->external_audio_live_reverse_valid;
+        p->external_audio_live_reverse_start = live->external_audio_live_reverse_start;
+        p->external_audio_live_reverse_end = live->external_audio_live_reverse_end;
+        p->external_audio_transport_active = live->external_audio_transport_active;
+        p->external_audio_last_speed = live->external_audio_last_speed;
+        p->external_audio_last_rate_key = live->external_audio_last_rate_key;
+        p->external_audio_last_sync_key = live->external_audio_last_sync_key & 0xffff;
+        p->external_audio_prev_valid = live->external_audio_prev_valid;
+        p->external_audio_prev_frame_bytes = live->external_audio_prev_frame_bytes;
+        veejay_memcpy(p->external_audio_prev_frame, live->external_audio_prev_frame,
+                      sizeof(p->external_audio_prev_frame));
+        if(live->audio_scratcher && p->audio_scratcher)
+            vj_scratch_copy_state(p->audio_scratcher, live->audio_scratcher);
+        t->seed_lag = live->external_audio_transport_active
+            ? ((double)abs_write - live->external_audio_read_pos) / (double)rate : 0.0;
+        atomic_store_int(&t->seeded, 1);
+    }
+    atomic_store_int(&wav_seed_busy, 0);
+}
+#endif
+
+/* one block of frames: fresh is the route's 1x stream, out receives what
+   live playback outputs for it in sync_mode (a VJ_AUDIO_SYNC_MODE_*) at
+   this speed, frame repeat (sfd) and runtime rate (output fps / clip fps) */
+int vj_perform_wav_transport_block(void *ptr,
+                                   uint8_t *out,
+                                   const uint8_t *fresh,
+                                   int frames,
+                                   int frame_bytes,
+                                   int sync_mode,
+                                   int speed,
+                                   int sfd,
+                                   double runtime_rate,
+                                   int client_rate)
+{
+    wav_transport_t *t = (wav_transport_t*)ptr;
+    performer_t *p = t ? t->p : NULL;
+    double effective_rate;
+    int key_mode;
+    int sync_key;
+    int external_playback_mode;
+
+    if(!p || !out || !fresh || frames <= 0 || frame_bytes <= 0)
+        return 0;
+
+    /* vj_perform_queue_audio_chunk_ext: the history follows the mode (the
+       reset counter of the live key is left out) */
+    key_mode = (sync_mode == VJ_AUDIO_SYNC_MODE_MONITOR ||
+                sync_mode == VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY) ? VJ_AUDIO_SYNC_MODE_MONITOR : sync_mode;
+    sync_key = ((key_mode & 0xff) << 8) | (VJ_AUDIO_SYNC_SOURCE_WAV_FILE & 0xff);
+    if(p->external_audio_last_sync_key != sync_key ||
+       p->external_audio_history_frame_bytes != frame_bytes) {
+        vj_external_audio_history_reset(p, frame_bytes);
+        p->external_audio_last_sync_key = sync_key;
+    }
+
+    vj_external_audio_history_append(p, fresh, frames, frame_bytes);
+
+    /* vj_perform_runtime_audio_rate, vj_perform_runtime_effective_audio_rate */
+    effective_rate = runtime_rate;
+    if(effective_rate < 0.01)
+        effective_rate = 0.01;
+    else if(effective_rate > 16.0)
+        effective_rate = 16.0;
+    if(sfd > 1)
+        effective_rate /= (double)sfd;
+    if(effective_rate < 0.01)
+        effective_rate = 0.01;
+    else if(effective_rate > 16.0)
+        effective_rate = 16.0;
+
+    external_playback_mode = (sync_mode != VJ_AUDIO_SYNC_MODE_TEMPO_FOLLOW) &&
+                             vj_audio_sync_mode_uses_external_playback(sync_mode);
+
+    vj_external_audio_transport_stage(p,
+                                      out,
+                                      (uint8_t*)fresh,
+                                      frames,
+                                      frame_bytes,
+                                      (size_t)frames * (size_t)frame_bytes,
+                                      speed,
+                                      speed < 0 ? -speed : speed,
+                                      effective_rate,
+                                      sync_mode,
+                                      external_playback_mode &&
+                                      vj_audio_sync_mode_uses_transport_driven_playback(sync_mode),
+                                      0,
+                                      (speed != 1) || (sfd > 1) ||
+                                      !vj_perform_external_jack_rate_is_neutral(effective_rate),
+                                      client_rate);
+    return frames;
+}
+
+/* the transport inputs the audio thread reads for the playing source */
+void vj_perform_audio_transport_inputs(veejay_t *info, int *speed, int *sfd, double *runtime_rate)
+{
+    editlist *el = (info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE)
+        ? sample_get_editlist(info->uc->sample_id)
+        : info->edit_list;
+
+    if(el == NULL)
+        el = info->current_edit_list;
+
+    *speed = atomic_load_int(&info->settings->current_playback_speed);
+    *sfd = vj_perform_runtime_sfd(info);
+    *runtime_rate = vj_perform_runtime_audio_rate(info, el);
+}
+
 int vj_perform_queue_audio_chunk_ext(
     veejay_t *info,
     int client_frames_to_write,
@@ -11341,323 +12000,39 @@ int vj_perform_queue_audio_chunk_ext(
                                                 frame_bytes,
                                                 audio_mix_mode == VJ_AUDIO_MIX_ORIGINAL_EXTERNAL);
 
-            if (p && fresh != NULL)
+            if (p && fresh != NULL) {
+                vj_perform_wav_transport_serve(p, frame_bytes, el->audio_rate);
                 vj_external_audio_history_append(p,
                                                  fresh,
                                                  client_frames_to_write,
                                                  frame_bytes);
-
-
-            const double speed_dir = (speed < 0) ? -1.0 : ((speed > 0) ? 1.0 : 0.0);
-            const int speed_mag = (speed_abs < 1) ? 1 : speed_abs;
-            double transport_rate = speed_dir * (double)speed_mag * effective_rate;
-
-            const int wants_transport =
-                (transport_driven_external_playback && !direct_jack_passthrough)
-                    ? external_transport_requested
-                    : 0;
-
-            if (!wants_transport || !p) {
-                const int was_transporting = (p && p->external_audio_transport_active);
-
-
-                if (fresh != audio_payload_chunk)
-                    veejay_memcpy(audio_payload_chunk, fresh, out_bytes);
-
-                if(p)
-                    p->external_audio_transport_active = 0;
-
-                if(was_transporting) {
-                    vj_audio_declick_apply(p,
-                                           audio_payload_chunk,
-                                           client_frames_to_write,
-                                           frame_bytes,
-                                           AUDIO_PATH_DIRECT,
-                                           speed,
-                                           (speed < 0) ? -1 : 1,
-                                           AUDIO_EDGE_JUMP,
-                                           1);
-                    vj_external_audio_smooth_block_start(p,
-                                                         audio_payload_chunk,
-                                                         client_frames_to_write,
-                                                         frame_bytes,
-                                                         1);
-                } else {
-                    vj_external_audio_store_tail(p,
-                                                 audio_payload_chunk,
-                                                 client_frames_to_write,
-                                                 frame_bytes);
-                }
-
-                return vj_audio_mixer_finish_external(info,
-                                                       mix_original_bus,
-                                                       mix_original_ready,
-                                                       audio_payload_chunk,
-                                                       client_frames_to_write,
-                                                       frame_bytes,
-                                                       el->audio_chans,
-                                                       sync_source_now,
-                                                       sync_mode,
-                                                       audio_mix_mode);
             }
 
 
-            if (speed == 0 || fabs(transport_rate) < 0.0001) {
-                veejay_memset(audio_payload_chunk, 0, out_bytes);
-                vj_external_audio_smooth_block_start(p,
-                                                     audio_payload_chunk,
-                                                     client_frames_to_write,
-                                                     frame_bytes,
-                                                     1);
-                p->external_audio_transport_active = 0;
-                return vj_audio_mixer_finish_external(info,
-                                                       mix_original_bus,
-                                                       mix_original_ready,
-                                                       audio_payload_chunk,
-                                                       client_frames_to_write,
-                                                       frame_bytes,
-                                                       el->audio_chans,
-                                                       sync_source_now,
-                                                       sync_mode,
-                                                       audio_mix_mode);
-            }
-
-
-            const double transport_rate_abs = fabs(transport_rate);
-
-            if(speed < 0) {
-                const int use_reverse_deck =
-                    (sync_mode != VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY) ||
-                    (transport_rate_abs > 1.0005);
-
-                if(use_reverse_deck) {
-                    double reverse_rate = transport_rate_abs;
-                    int rendered = 0;
-                    int edge_reset = 0;
-
-                    if(reverse_rate < 1.0)
-                        reverse_rate = 1.0;
-                    if(reverse_rate > (double)MAX_SPEED)
-                        reverse_rate = (double)MAX_SPEED;
-
-                    if(sync_mode == VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY) {
-                        rendered = vj_external_audio_render_live_reverse_deck(
-                            p,
-                            audio_payload_chunk,
-                            client_frames_to_write,
-                            frame_bytes,
-                            reverse_rate,
-                            client_rate,
-                            VJ_EXTERNAL_AUDIO_LIVE_REVERSE_LATENCY_MS,
-                            VJ_EXTERNAL_AUDIO_LIVE_REVERSE_PREROLL_MS,
-                            &edge_reset
-                        );
-                    } else {
-                        p->external_audio_live_reverse_valid = 0;
-                        rendered = vj_external_audio_render_reverse_deck(
-                            p,
-                            audio_payload_chunk,
-                            client_frames_to_write,
-                            frame_bytes,
-                            reverse_rate,
-                            client_rate,
-                            VJ_EXTERNAL_AUDIO_REVERSE_LATENCY_MS,
-                            0,
-                            &edge_reset
-                        );
-                    }
-
-                    if(rendered > 0) {
-                        vj_external_audio_smooth_block_start(p,
-                                                             audio_payload_chunk,
-                                                             client_frames_to_write,
-                                                             frame_bytes,
-                                                             edge_reset);
-                        vj_audio_declick_observe(p,
-                                                 audio_payload_chunk,
-                                                 client_frames_to_write,
-                                                 frame_bytes,
-                                                 AUDIO_PATH_DIRECT,
-                                                 speed,
-                                                 -1);
-                        return vj_audio_mixer_finish_external(info,
-                                                           mix_original_bus,
-                                                           mix_original_ready,
-                                                           audio_payload_chunk,
-                                                           client_frames_to_write,
-                                                           frame_bytes,
-                                                           el->audio_chans,
-                                                           sync_source_now,
-                                                           sync_mode,
-                                                           audio_mix_mode);
-                    }
-                }
-            }
-
-            const int external_pitch_route =
-                (transport_rate_abs > 1.0005) &&
-                (speed > 0 || sync_mode != VJ_AUDIO_SYNC_MODE_TEMPO_BRIDGE);
-
-            if (external_pitch_route) {
-                double pitch_rate = transport_rate_abs;
-                int pitch_ready;
-                int rendered;
-
-                if (pitch_rate < 1.0)
-                    pitch_rate = 1.0;
-                if (pitch_rate > (double)MAX_SPEED)
-                    pitch_rate = (double)MAX_SPEED;
-
-                pitch_ready = (int)ceil((double)client_frames_to_write * pitch_rate) + 8;
-
-                if (vj_external_audio_history_ready(p, pitch_ready, frame_bytes)) {
-
-
-                    rendered = vj_external_audio_render_tape_deck(p,
-                                                               audio_payload_chunk,
-                                                               client_frames_to_write,
-                                                               frame_bytes,
-                                                               pitch_rate,
-                                                               (speed < 0),
-                                                               client_rate);
-                    if (rendered > 0) {
-
-
-                        p->external_audio_transport_active = 1;
-                        vj_external_audio_smooth_block_start(p,
-                                                             audio_payload_chunk,
-                                                             client_frames_to_write,
-                                                             frame_bytes,
-                                                             0);
-                        vj_audio_declick_observe(p,
-                                                 audio_payload_chunk,
-                                                 client_frames_to_write,
-                                                 frame_bytes,
-                                                 AUDIO_PATH_DIRECT,
-                                                 speed,
-                                                 (speed < 0) ? -1 : 1);
-                        return vj_audio_mixer_finish_external(info,
-                                                       mix_original_bus,
-                                                       mix_original_ready,
-                                                       audio_payload_chunk,
-                                                       client_frames_to_write,
-                                                       frame_bytes,
-                                                       el->audio_chans,
-                                                       sync_source_now,
-                                                       sync_mode,
-                                                       audio_mix_mode);
-                    }
-                }
-            }
-
-            int min_ready = vj_external_audio_min_ready_frames(
-                client_frames_to_write,
-                transport_rate,
-                client_rate
-            );
-
-            if (!vj_external_audio_history_ready(p, min_ready, frame_bytes)) {
-                const int was_transporting = p->external_audio_transport_active;
-
-                if (fresh != audio_payload_chunk)
-                    veejay_memcpy(audio_payload_chunk, fresh, out_bytes);
-
-                p->external_audio_transport_active = 0;
-
-                if(was_transporting) {
-                    vj_audio_declick_apply(p,
-                                           audio_payload_chunk,
-                                           client_frames_to_write,
-                                           frame_bytes,
-                                           AUDIO_PATH_DIRECT,
-                                           speed,
-                                           (speed < 0) ? -1 : 1,
-                                           AUDIO_EDGE_JUMP,
-                                           1);
-                    vj_external_audio_smooth_block_start(p,
-                                                         audio_payload_chunk,
-                                                         client_frames_to_write,
-                                                         frame_bytes,
-                                                         1);
-                } else {
-                    vj_external_audio_store_tail(p,
-                                                 audio_payload_chunk,
-                                                 client_frames_to_write,
-                                                 frame_bytes);
-                }
-
-                return vj_audio_mixer_finish_external(info,
-                                                       mix_original_bus,
-                                                       mix_original_ready,
-                                                       audio_payload_chunk,
-                                                       client_frames_to_write,
-                                                       frame_bytes,
-                                                       el->audio_chans,
-                                                       sync_source_now,
-                                                       sync_mode,
-                                                       audio_mix_mode);
-            }
-
-            int rendered = vj_external_audio_render_transport(p,
-                                                              audio_payload_chunk,
-                                                              client_frames_to_write,
-                                                              frame_bytes,
-                                                              transport_rate,
-                                                              client_rate);
-            if (rendered > 0) {
-                vj_external_audio_smooth_block_start(p,
-                                                     audio_payload_chunk,
-                                                     client_frames_to_write,
-                                                     frame_bytes,
-                                                     0);
-                vj_audio_declick_observe(p,
-                                         audio_payload_chunk,
-                                         client_frames_to_write,
-                                         frame_bytes,
-                                         AUDIO_PATH_DIRECT,
-                                         speed,
-                                         (speed < 0) ? -1 : 1);
-                return vj_audio_mixer_finish_external(info,
-                                                       mix_original_bus,
-                                                       mix_original_ready,
-                                                       audio_payload_chunk,
-                                                       client_frames_to_write,
-                                                       frame_bytes,
-                                                       el->audio_chans,
-                                                       sync_source_now,
-                                                       sync_mode,
-                                                       audio_mix_mode);
-            }
-
-            if (fresh != audio_payload_chunk)
-                veejay_memcpy(audio_payload_chunk, fresh, out_bytes);
-
-
-            vj_audio_declick_apply(p,
-                                   audio_payload_chunk,
-                                   client_frames_to_write,
-                                   frame_bytes,
-                                   AUDIO_PATH_DIRECT,
-                                   speed,
-                                   (speed < 0) ? -1 : 1,
-                                   AUDIO_EDGE_JUMP,
-                                   1);
-            vj_external_audio_smooth_block_start(p,
-                                                 audio_payload_chunk,
-                                                 client_frames_to_write,
-                                                 frame_bytes,
-                                                 1);
-            p->external_audio_transport_active = 0;
+            vj_external_audio_transport_stage(p,
+                                              audio_payload_chunk,
+                                              fresh,
+                                              client_frames_to_write,
+                                              frame_bytes,
+                                              out_bytes,
+                                              speed,
+                                              speed_abs,
+                                              effective_rate,
+                                              sync_mode,
+                                              transport_driven_external_playback,
+                                              direct_jack_passthrough,
+                                              external_transport_requested,
+                                              client_rate);
             return vj_audio_mixer_finish_external(info,
-                                                       mix_original_bus,
-                                                       mix_original_ready,
-                                                       audio_payload_chunk,
-                                                       client_frames_to_write,
-                                                       frame_bytes,
-                                                       el->audio_chans,
-                                                       sync_source_now,
-                                                       sync_mode,
-                                                       audio_mix_mode);
+                                                   mix_original_bus,
+                                                   mix_original_ready,
+                                                   audio_payload_chunk,
+                                                   client_frames_to_write,
+                                                   frame_bytes,
+                                                   el->audio_chans,
+                                                   sync_source_now,
+                                                   sync_mode,
+                                                   audio_mix_mode);
         }
     }
 #endif
@@ -12091,7 +12466,8 @@ static void vj_external_audio_history_reset(performer_t *p, int frame_bytes)
     p->external_audio_history_write = 0;
     p->external_audio_history_filled = 0;
     p->external_audio_history_frame_bytes = frame_bytes;
-    p->external_audio_history_abs_write = 0;
+    __atomic_store_n(&p->external_audio_history_abs_write, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&p->external_audio_history_gen, 1, __ATOMIC_RELEASE);
     p->external_audio_read_pos = 0.0;
     p->external_audio_read_vel = 0.0;
     p->external_audio_live_reverse_valid = 0;
@@ -12151,7 +12527,8 @@ static void vj_external_audio_history_append(performer_t *p,
         (p->external_audio_history_filled + bytes > cap)
             ? cap
             : (p->external_audio_history_filled + bytes);
-    p->external_audio_history_abs_write += frames;
+    __atomic_store_n(&p->external_audio_history_abs_write,
+                     p->external_audio_history_abs_write + frames, __ATOMIC_RELEASE);
 }
 
 static int vj_external_audio_history_read_latest(performer_t *p,
