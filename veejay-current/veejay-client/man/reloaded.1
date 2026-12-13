@@ -172,6 +172,14 @@ Move the playhead by about two seconds.
 The speed slider controls playback speed. The slow-motion slider divides the
 current frame rate by the selected multiplier. Ctrl-clicking these sliders
 resets them to neutral.
+.PP
+The Slow selector next to the frame duplication control of the sample panel
+chooses how a sample slowed by frame duplication fills the repeated frames.
+Blend crossfades between the frames and is the default, Hold repeats each frame
+unchanged, and Motion creates motion-compensated in-between frames. The
+selector belongs to the playing sample, follows changes made by other clients,
+is disabled while no sample plays and is hidden when the backend does not
+support it.
 .SH EDIT LIST
 The Edit List page is a visual editor for the current edit decision list. It
 shows the source files opened by the backend, the timeline segments that

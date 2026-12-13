@@ -77,6 +77,7 @@
 #include <libvje/libvje.h>
 #include <veejaycore/vims.h>
 #include <libveejay/audioscratcher.h>
+#include <libveejay/vj-slowmotion.h>
 #ifdef STRICT_CHECKING
 #include <assert.h>
 #endif
@@ -805,6 +806,24 @@ typedef struct
     ycbcr_frame *frame;
 } performer_cache_t;
 
+/* slow motion (frame repeat) of one pair of source buffers (p0, p1): the
+   pair they hold, the in-between shown last and the motion state */
+typedef struct {
+    int valid;
+    int sample_id;
+    editlist *el;
+    int frames;                 /* frame repeat N of the pair */
+    long long p0_frame;
+    long long p1_frame;
+    int p1_loaded;              /* p1 decoded (Hold does not need it) */
+    int phase;                  /* 0 .. N-1, in-between shown last */
+    vj_slowmo_t *motion;        /* allocated when Motion mode is first used */
+} vj_perform_slow_t;
+
+/* slow[] of performer_t: the primary source, then chain entry n at 1 + n */
+#define VJ_PERFORM_SLOW_PRIMARY 0
+#define VJ_PERFORM_SLOW_SLOTS (SAMPLE_MAX_EFFECTS + 1)
+
 typedef struct
 {
     varcache_t pvar_;
@@ -934,6 +953,7 @@ typedef struct
     int sample_source_cache_valid;
     performer_cache_t source_cached_frames[CACHE_SIZE];
     int source_n_cached_frames;
+    vj_perform_slow_t slow[VJ_PERFORM_SLOW_SLOTS];
 } performer_t;
 
 static void vj_perform_track_align_clear_candidate(performer_t *p);
@@ -1239,7 +1259,7 @@ int vj_perform_get_audio_mix_effective_mode(veejay_t *info)
 
 
 static  int vj_perform_preprocess_secundary( veejay_t *info, performer_t *p, int id, int mode,int parent_sub_format,int chain_entry, VJFrame **frames, VJFrameInfo *frameinfo );
-static int vj_perform_get_frame_fx(veejay_t *info, int s1, long long nframe, VJFrame *src, VJFrame *dst, uint8_t *p0plane, uint8_t *p1plane);
+static int vj_perform_get_frame_fx(veejay_t *info, int s1, long long nframe, VJFrame *src, VJFrame *dst, uint8_t *p0plane, uint8_t *p1plane, vj_perform_slow_t *slow);
 static int vj_perform_sample_get_frame_cached(veejay_t *info, performer_t *p, int sample_id, int chain_entry, VJFrame *src, VJFrame *dst, uint8_t *p0_ref, uint8_t *p1_ref, int *dst_alpha_valid);
 
 static void vj_perform_pre_chain(veejay_t *info, performer_t *p, VJFrame *frame, int *alpha_valid);
@@ -4505,6 +4525,11 @@ static void vj_perform_free_performer(performer_t *p)
    free(p->rgba_frame[0]);
    free(p->rgba_frame[1]);
 
+   for(c = 0; c < VJ_PERFORM_SLOW_SLOTS; c++) {
+       vj_slowmo_free(p->slow[c].motion);
+       p->slow[c].motion = NULL;
+       p->slow[c].valid = 0;
+   }
 }
 
 void vj_perform_free(veejay_t * info)
@@ -7451,7 +7476,161 @@ static void vj_perform_set_decoded_chroma(VJFrame *frame,
         vj_perform_set_422(frame);
 }
 
-static  int vj_perform_get_frame_( veejay_t *info, int s1, long long nframe, VJFrame *src, VJFrame *dst, uint8_t *p0_buffer[4], uint8_t *p1_buffer[4], int check_sample )
+/*
+ * Slow motion (frame repeat N): every source pair (p0, p1) is shown as N
+ * frames at the phases n/N, n = 0 .. N-1. Phase 0 is p0 itself and the next
+ * pair opens with p1, so no source frame is shown twice in a cycle.
+ *
+ * vj_perform_slow_next_frame  the frame the transport shows after nframe,
+ *                             mirroring vj_perform_inc_frame (playing
+ *                             sample) and vj_calc_next_sample_offset (mixing
+ *                             source); -1 when it cannot be known (random)
+ * vj_perform_slow_phase       which pair and which phase this render shows
+ * vj_perform_slow_render      fills dst for (pair, phase) per slow mode
+ */
+static long long vj_perform_slow_next_frame(long long nframe, long long step,
+                                            long long start, long long end,
+                                            int looptype)
+{
+    if(looptype == 3)
+        return -1;
+
+    long long next = nframe + step;
+    if(next > end)
+        next = (looptype == 1) ? start : end;
+    else if(next < start)
+        next = (looptype == 1) ? end : start;
+    return next;
+}
+
+typedef struct {
+    int new_pair;
+    int continuous;             /* the new p0 is the previous pair's p1 */
+    long long p0_frame;
+    long long p1_frame;
+    int phase;
+} vj_perform_slow_phase_t;
+
+static void vj_perform_slow_phase(veejay_t *info, int s1, editlist *el,
+                                  long long nframe, int frames,
+                                  int check_sample, vj_perform_slow_t *slow,
+                                  vj_perform_slow_phase_t *ph)
+{
+    int start = 0, end = 0, looptype = 1, speed = 0;
+    long long step;
+    int phase = 0;
+    int clock_phase = -1;
+
+    if(check_sample) {
+        /* a mixing source: vj_calc_next_subframe ticked it for this render
+           and holds the phase, 0 when it moved on */
+        int cur_sfd = 0, max_sfd = 0;
+        if(sample_get_long_info(s1, &start, &end, &looptype, &speed, &cur_sfd, &max_sfd) != 0)
+            cur_sfd = 0;
+        performer_global_t *g = (performer_global_t*) info->performer;
+        const int dir = g->A->sample_b.direction;
+        step = (long long) abs(speed) * (dir ? dir : (speed < 0 ? -1 : 1));
+        phase = cur_sfd < 0 ? 0 : (cur_sfd >= frames ? frames - 1 : cur_sfd);
+    }
+    else {
+        /* the playing sample: the cursor (nframe) moves every N ticks of
+           the transport; the phase counts the renders of this pair and
+           holds at N-1 when the cursor is late */
+        sample_get_short_info(s1, &start, &end, &looptype, &speed);
+        step = speed;
+        /* the sample clock presents one move per render and knows its
+           slice: the pair opens at slice 0 and the phase is the slice */
+        clock_phase = vj_perform_sample_clock_dup_phase(s1, nframe, frames);
+    }
+
+    const int same = slow && slow->valid && slow->sample_id == s1 &&
+                     slow->el == el && slow->frames == frames &&
+                     slow->p0_frame == nframe;
+
+    if(check_sample)
+        ph->new_pair = !same || phase == 0;
+    else if(clock_phase >= 0) {
+        ph->new_pair = !same || clock_phase == 0;
+        phase = clock_phase;
+    }
+    else {
+        ph->new_pair = !same;
+        if(!ph->new_pair && slow->phase + 1 >= frames &&
+           slow->p1_frame == slow->p0_frame) {
+            /* a held pair that ran its N renders while the cursor stays
+               (the repeated frame of a ping pong turn): once the next frame
+               differs, start the pair toward it; its phase 0 is the frame
+               already on screen */
+            long long next = vj_perform_slow_next_frame(nframe, step, start, end, looptype);
+            if(next >= 0 && next != nframe)
+                ph->new_pair = 1;
+        }
+        if(!ph->new_pair)
+            phase = slow->phase + 1 < frames ? slow->phase + 1 : frames - 1;
+    }
+
+    if(ph->new_pair) {
+        long long next = vj_perform_slow_next_frame(nframe, step, start, end, looptype);
+        ph->p0_frame = nframe;
+        ph->p1_frame = next < 0 ? nframe : next;
+        ph->continuous = slow && slow->valid && slow->sample_id == s1 &&
+                         slow->el == el && slow->p1_frame == nframe;
+        if(!check_sample && clock_phase < 0)
+            phase = 0;
+    }
+    else {
+        ph->p0_frame = slow->p0_frame;
+        ph->p1_frame = slow->p1_frame;
+        ph->continuous = 1;
+    }
+    ph->phase = phase;
+}
+
+static vj_slowmo_t *vj_perform_slow_motion_state(vj_perform_slow_t *slow, VJFrame *dst)
+{
+    if(!slow)
+        return NULL;
+    if(!slow->motion)
+        slow->motion = vj_slowmo_new();
+    if(!slow->motion)
+        return NULL;
+    /* the slow path decodes planar 4:2:2 */
+    if(!vj_slowmo_configure(slow->motion, dst->width, dst->height, 1, 0))
+        return NULL;
+    return slow->motion;
+}
+
+static void vj_perform_slow_render(vj_perform_slow_t *slow, int mode,
+                                   uint8_t *p0_buffer[4], uint8_t *p1_buffer[4],
+                                   VJFrame *dst, int len, int uv_len,
+                                   int phase, int frames, int hold)
+{
+    if(phase == 0 || hold || mode == SAMPLE_SLOW_MODE_HOLD) {
+        vj_perform_copy3(p0_buffer, dst->data, len, uv_len, 0);
+        return;
+    }
+
+    const int T = (256 * phase + frames / 2) / frames;
+    vj_slowmo_t *mc = (mode == SAMPLE_SLOW_MODE_MOTION) ?
+                      vj_perform_slow_motion_state(slow, dst) : NULL;
+    const int estimate = mc && !vj_slowmo_estimated(mc);
+
+#ifdef _OPENMP
+    const int n_threads = vje_advise_num_threads(len);
+#pragma omp parallel num_threads(n_threads) shared(mc, p0_buffer, p1_buffer, dst)
+#endif
+    {
+        if(mc) {
+            if(estimate)
+                vj_slowmo_estimate(mc, p0_buffer, p1_buffer);
+            vj_slowmo_render(mc, p0_buffer, p1_buffer, dst->data, T);
+        }
+        else
+            vj_slowmo_crossfade(p0_buffer, p1_buffer, dst->data, len, uv_len, T);
+    }
+}
+
+static  int vj_perform_get_frame_( veejay_t *info, int s1, long long nframe, VJFrame *src, VJFrame *dst, uint8_t *p0_buffer[4], uint8_t *p1_buffer[4], int check_sample, vj_perform_slow_t *slow )
 {
     if( vj_perform_get_feedback_frame(info, src,dst, check_sample, s1) )
         return 1;
@@ -7469,7 +7648,12 @@ static  int vj_perform_get_frame_( veejay_t *info, int s1, long long nframe, VJF
         }
     }
 
-    if( max_sfd <= 1 ) {
+    const int speed = (s1 ? sample_get_speed(s1) :
+                       atomic_load_int(&info->settings->current_playback_speed));
+
+    /* no frame repeat, a paused sample, or plain playback (frame repeat
+       there only holds each frame) */
+    if( max_sfd <= 1 || speed == 0 || s1 == 0 ) {
         vj_el_chroma actual_chroma = VJ_EL_CHROMA_422;
         int res = vj_el_get_video_frame_ex(el,
                                            (long)nframe,
@@ -7478,76 +7662,61 @@ static  int vj_perform_get_frame_( veejay_t *info, int s1, long long nframe, VJF
                                            &actual_chroma);
         if(res)
             vj_perform_set_decoded_chroma(dst, actual_chroma);
+        if(slow)
+            slow->valid = 0;
         return res;
     }
 
-    /* the slice of the sample clock's move when it presents this frame */
-    int cur_sfd = vj_perform_sample_clock_dup_phase(s1, nframe, max_sfd);
-    if(cur_sfd < 0)
-        cur_sfd = (s1 ? sample_get_framedups(s1 ) : 0);
-    int speed = (s1 ? sample_get_speed(s1) :
-                 atomic_load_int(&info->settings->current_playback_speed));
-    if(speed == 0) {
-        vj_el_chroma actual_chroma = VJ_EL_CHROMA_422;
-        int res = vj_el_get_video_frame_ex(el,
-                                           (long)nframe,
-                                           dst->data,
-                                           vj_perform_decode_chroma(info, s1),
-                                           &actual_chroma);
+    /* the slow path decodes planar 4:2:2 into p0 / p1 */
+    const int len = dst->width * dst->height;
+    const int uv_len = (dst->width / 2) * dst->height;
 
-        if(res)
-            vj_perform_set_decoded_chroma(dst, actual_chroma);
+    const int mode = sample_get_slow_mode(s1);
+    vj_perform_slow_phase_t ph;
+    vj_perform_slow_phase(info, s1, el, nframe, max_sfd, check_sample, slow, &ph);
 
-        return res;
-    }
+    /* Hold never shows p1: it is decoded when a mode needs it */
+    const int need_p1 = (ph.p1_frame != ph.p0_frame) &&
+                        (mode != SAMPLE_SLOW_MODE_HOLD || !slow);
 
-    int uv_len = dst->uv_len;
+    if(ph.new_pair) {
+        vj_el_get_video_frame( el, ph.p0_frame, p0_buffer );
+        if(need_p1)
+            vj_el_get_video_frame( el, ph.p1_frame, p1_buffer );
 
-    long p0_frame = 0;
-    long p1_frame = 0;
-
-    long    start = ( s1 ? sample_get_startFrame(s1) : info->settings->min_frame_num);
-    long    end   = ( s1 ? sample_get_endFrame(s1) : info->settings->max_frame_num );
-
-    if( cur_sfd == 0 ) {
-        p0_frame = nframe;
-        vj_el_get_video_frame( el, p0_frame, p0_buffer );
-        p1_frame = nframe + speed;
-
-        if(p1_frame > end )
-            p1_frame = end;
-        else if ( p1_frame < start )
-            p1_frame = start;
-
-        if( p1_frame != p0_frame )
-            vj_el_get_video_frame( el, p1_frame, p1_buffer );
-
-        vj_perform_copy3( p0_buffer, dst->data, dst->len, uv_len,0 );
-    } else {
-        const uint32_t N = max_sfd;
-        const uint32_t n1 = cur_sfd;
-
-        const float frac = (float)n1 / (float)(N - 1);
-
-        vj_frame_slow_single( p0_buffer, p1_buffer, dst->data, dst->len, uv_len, frac );
-
-        if( (n1 + 1 ) == N ) {
-            vj_perform_copy3( dst->data, p0_buffer, dst->len,uv_len,0);
+        if(slow) {
+            if(slow->motion) {
+                if(ph.continuous)
+                    vj_slowmo_new_pair(slow->motion);
+                else
+                    vj_slowmo_reset(slow->motion);
+            }
+            slow->valid = 1;
+            slow->sample_id = s1;
+            slow->el = el;
+            slow->frames = max_sfd;
+            slow->p0_frame = ph.p0_frame;
+            slow->p1_frame = ph.p1_frame;
+            slow->p1_loaded = need_p1;
         }
     }
+    else if(need_p1 && slow && !slow->p1_loaded) {
+        vj_el_get_video_frame( el, ph.p1_frame, p1_buffer );
+        slow->p1_loaded = 1;
+    }
+    if(slow)
+        slow->phase = ph.phase;
+
+    vj_perform_slow_render(slow, mode, p0_buffer, p1_buffer,
+                           dst, len, uv_len, ph.phase, max_sfd,
+                           ph.p1_frame == ph.p0_frame);
 
     vj_perform_set_422(dst);
-
-    cur_sfd ++;
-    if( cur_sfd == max_sfd)
-        cur_sfd = 0;
-
-    sample_set_framedups(s1, cur_sfd);
 
     return 1;
 }
 
-static int vj_perform_get_frame_fx(veejay_t *info, int s1, long long nframe, VJFrame *src, VJFrame *dst, uint8_t *p0plane, uint8_t *p1plane)
+static int vj_perform_get_frame_fx(veejay_t *info, int s1, long long nframe, VJFrame *src, VJFrame *dst, uint8_t *p0plane, uint8_t *p1plane, vj_perform_slow_t *slow)
 {
     uint8_t *p0_buffer[4] = {
         p0plane,
@@ -7562,7 +7731,7 @@ static int vj_perform_get_frame_fx(veejay_t *info, int s1, long long nframe, VJF
         p1plane + dst->len + dst->len + dst->len
     };
 
-    return vj_perform_get_frame_(info, s1, nframe,src,dst,p0_buffer,p1_buffer,1 );
+    return vj_perform_get_frame_(info, s1, nframe,src,dst,p0_buffer,p1_buffer,1, slow );
 }
 
 static int vj_perform_sample_get_frame_cached(veejay_t *info,
@@ -7600,7 +7769,14 @@ static int vj_perform_sample_get_frame_cached(veejay_t *info,
         vj_perform_sample_ticked(g, sample_id, chain_entry, nframe);
     }
 
-    int len = vj_perform_get_frame_fx(info, sample_id, nframe, src, dst, p0_ref, p1_ref);
+    /* chain entries keep their slow motion state with their own buffers;
+       the sub-render buffers are shared, they get none */
+    vj_perform_slow_t *slow = NULL;
+    if(chain_entry >= 0 && chain_entry < SAMPLE_MAX_EFFECTS &&
+       p0_ref == p->frame_buffer[chain_entry]->P0)
+        slow = &p->slow[1 + chain_entry];
+
+    int len = vj_perform_get_frame_fx(info, sample_id, nframe, src, dst, p0_ref, p1_ref, slow);
     if(len <= 0)
         return 0;
 
@@ -8490,10 +8666,12 @@ static void vj_perform_plain_fill_buffer(veejay_t * info, performer_t *p,VJFrame
 
     if(mode == VJ_PLAYBACK_MODE_SAMPLE)
     {
-        vj_perform_get_frame_(info, sample_id, frame_num,&frame,&frame, p0_buffer,p1_buffer,0 );
+        vj_perform_get_frame_(info, sample_id, frame_num,&frame,&frame, p0_buffer,p1_buffer,0,
+                              &p->slow[VJ_PERFORM_SLOW_PRIMARY] );
     }
     else if ( mode == VJ_PLAYBACK_MODE_PLAIN ) {
-        vj_perform_get_frame_(info, 0, frame_num,&frame,&frame, p0_buffer, p1_buffer,0 );
+        vj_perform_get_frame_(info, 0, frame_num,&frame,&frame, p0_buffer, p1_buffer,0,
+                              &p->slow[VJ_PERFORM_SLOW_PRIMARY] );
     }
 
     vj_copy_frame_holder(&frame, NULL, dst);

@@ -662,6 +662,48 @@ Beat auto-FX mode values are 0 for off, 1 for primary, 2 for primary plus
 motion, 3 for primary plus motion plus memory, and 4 for chaos. Individual FX
 chain entries can also have beat control enabled or disabled at runtime.
 
+.SH SLOW MOTION
+Frame repeat (VIMS selector 021,
+.BR video.set.slow )
+slows a sample by showing each source frame N times.  Every pair of
+consecutive source frames, the frame on screen (p0) and the frame the sample
+shows next (p1), spans N output frames at the phases 0, 1/N, ..., (N-1)/N; the
+first is p0 itself and the next pair starts with p1, so every source frame is
+shown once per cycle.  The next frame follows the loop: at a loop edge it is
+the start (or end) of the loop, at a ping pong turn the same frame.  Where it
+cannot be known (random loop) the repeated frames hold p0.
+.PP
+How the repeated frames are filled is a setting of the sample, its slow motion
+mode, saved with the sample list and copied with the sample:
+.TP
+.B 0 Blend
+An opacity crossfade from p0 to p1 by the phase.  This is the default.
+.TP
+.B 1 Hold
+Every repeated frame is p0, unchanged.
+.TP
+.B 2 Motion
+Motion-compensated in-between frames.  Once per pair veejay searches the
+motion between p0 and p1 on a downscaled luma plane (about 480x270 for 1080p)
+in 8x8 blocks, and gives every block a confidence from how well it matches and
+whether its vector agrees with its neighbours.  Each in-between frame takes p0
+moved forward and p1 moved back along the vectors to the phase, blended by the
+phase.  Where the confidence is low (occlusions, objects entering or leaving,
+flashes) the output fades smoothly to the crossfade; a pair that is a cut, or
+whose brightness jumps, is a plain crossfade.  Thin lines, fine repetitive
+texture and motion beyond about 48 downscaled pixels per frame (about 190
+pixels at 1080p) are not tracked and fall back to the crossfade.  The search
+runs on the CPU, spread over the OpenMP worker threads.
+.PP
+The mode is set with VIMS selector 294:
+.BI 294: " sample_id mode" ;
+where sample_id 0 selects the playing sample and -1 the last created one, and
+mode is 0, 1 or 2 (OSC
+.BR /sample/slowmode ,
+sendVIMS
+.BR sample.set.slow.mode ).
+Status token 199 reports the slow motion mode of the playing sample, -1 when no
+sample plays.  In plain video mode repeated frames are held.
 .SH FX TIMELINE TRANSPORT
 Every sample and stream owns an FX timeline transport.  Its cursor is the frame
 at which the FX chain is evaluated: parameter keyframe curves, the chain
@@ -1990,8 +2032,8 @@ Set playback speed to 1, 2, 3, 4, 5, 6, 7, 8, or 9.
 
 .TP
 .B [ALT] + [a|s|d|f|g|h|j|k|l]
-Adjust frame duplicator to 1, 2, 3, 4, 5, 6, 7, 8, or 9. Missing frames are
-interpolated.
+Adjust frame duplicator to 1, 2, 3, 4, 5, 6, 7, 8, or 9. The repeated frames
+are filled as the slow motion mode of the sample sets (see SLOW MOTION).
 
 .TP
 .B [SHIFT] + [a,s,d,f,g,h,j,k,l]
@@ -2000,7 +2042,8 @@ Set current mixing channel speed to 1, 2, 3, 4, 5, 6, 7, 8, or 9.
 .TP
 .B [SHIFT] + [ALT] + [a|s|d|f|g|h|j|k|l]
 Adjust current mixing channel frame duplicator to 1, 2, 3, 4, 5, 6, 7, 8, or
-9. Missing frames are interpolated.
+9. The repeated frames are filled as the slow motion mode of that sample sets
+(see SLOW MOTION).
 
 .TP
 .B [0..9]

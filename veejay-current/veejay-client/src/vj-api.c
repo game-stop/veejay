@@ -23020,10 +23020,33 @@ static void update_record_audio_source_from_status(int *history)
     record_audio_source_sync_groups(info->status_tokens[RECORD_AUDIO_SOURCE]);
 }
 
+/* Slow mode selector: follows the playing sample, disabled without a sample
+ * or when the engine does not know VIMS_SAMPLE_SET_SLOW_MODE */
+static void slow_mode_sync_from_status(void)
+{
+    GtkWidget *combo = glade_xml_get_widget_(info->main_window, "slow_mode_combo");
+    GtkWidget *label = glade_xml_get_widget_(info->main_window, "slow_mode_label");
+    if(!GTK_IS_COMBO_BOX(combo))
+        return;
+
+    const int advertised = vims_event_advertised(VIMS_SAMPLE_SET_SLOW_MODE);
+    const int mode = advertised ? info->status_tokens[VJ_STATUS_SLOW_MODE] : -1;
+    const gboolean usable = (mode >= 0 && mode <= 2);
+
+    gtk_widget_set_visible(combo, advertised);
+    if(GTK_IS_WIDGET(label))
+        gtk_widget_set_visible(label, advertised);
+    gtk_widget_set_sensitive(combo, usable);
+    if(usable && gtk_combo_box_get_active(GTK_COMBO_BOX(combo)) != mode)
+        gtk_combo_box_set_active(GTK_COMBO_BOX(combo), mode);
+}
+
 void update_gui(void)
 {
     int old_status_lock = info->status_lock;
     info->status_lock = 1;
+
+    slow_mode_sync_from_status();
 
     int raw_pm = info->status_tokens[PLAY_MODE];
     int raw_last_pm = info->prev_mode;

@@ -6652,6 +6652,30 @@ void vj_event_sample_set_loop_type(void *ptr, const char format[], va_list ap)
     }
 }
 
+void vj_event_sample_set_slow_mode(void *ptr, const char format[], va_list ap)
+{
+    int args[2] = { 0, 0 };
+    veejay_t *v = (veejay_t*) ptr;
+    static const char *names[] = { "Blend", "Hold", "Motion" };
+    P_A(args,sizeof(args),NULL,0,format,ap);
+
+    SAMPLE_DEFAULTS(args[0]);
+
+    if(!sample_exists(args[0])) {
+        p_no_sample(args[0]);
+        return;
+    }
+
+    if(sample_set_slow_mode(args[0], args[1]) != 1) {
+        veejay_msg(VEEJAY_MSG_ERROR,
+                   "Slow motion mode must be 0 (blend), 1 (hold) or 2 (motion)");
+        return;
+    }
+
+    veejay_msg(VEEJAY_MSG_INFO, "Sample %d slow motion mode is now %s",
+               args[0], names[args[1]]);
+}
+
 void    vj_event_sample_set_position( void *ptr, const char format[], va_list ap )
 {
     int args[3];
