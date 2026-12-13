@@ -15095,7 +15095,7 @@
                                               <object class="GtkLabel" id="label707">
                                                 <property name="visible">True</property>
                                                 <property name="can-focus">False</property>
-                                                <property name="tooltip-text" translatable="yes">Duplicate and interpolate each frame for slow-motion playback</property>
+                                                <property name="tooltip-text" translatable="yes">Repeat each frame for slow-motion playback; the Slow mode selects how the repeats are filled</property>
                                                 <property name="label" translatable="yes">Frame duplication</property>
                                                 <property name="width-chars">15</property>
                                                 <property name="xalign">0</property>
@@ -15104,16 +15104,50 @@
                                               <packing><property name="left-attach">0</property><property name="top-attach">1</property></packing>
                                             </child>
                                             <child>
-                                              <object class="GtkSpinButton" id="spin_framedelay">
+                                              <object class="GtkBox" id="slow_mode_box">
                                                 <property name="visible">True</property>
-                                                <property name="can-focus">True</property>
+                                                <property name="can-focus">False</property>
                                                 <property name="halign">start</property>
-                                                <property name="width-chars">7</property>
-                                                <property name="adjustment">frame_dup</property>
-                                                <property name="climb-rate">1</property>
-                                                <signal name="value-changed" handler="on_spin_framedelay_value_changed" swapped="no"/>
+                                                <property name="spacing">8</property>
+                                                <child>
+                                                  <object class="GtkSpinButton" id="spin_framedelay">
+                                                    <property name="visible">True</property>
+                                                    <property name="can-focus">True</property>
+                                                    <property name="halign">start</property>
+                                                    <property name="width-chars">7</property>
+                                                    <property name="adjustment">frame_dup</property>
+                                                    <property name="climb-rate">1</property>
+                                                    <signal name="value-changed" handler="on_spin_framedelay_value_changed" swapped="no"/>
+                                                  </object>
+                                                  <packing><property name="expand">False</property><property name="fill">False</property><property name="position">0</property></packing>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkLabel" id="slow_mode_label">
+                                                    <property name="visible">True</property>
+                                                    <property name="can-focus">False</property>
+                                                    <property name="tooltip-text" translatable="yes">How the repeated frames are filled when the sample is slowed by frame duplication</property>
+                                                    <property name="label" translatable="yes">Slow</property>
+                                                    <style><class name="property-label"/></style>
+                                                  </object>
+                                                  <packing><property name="expand">False</property><property name="fill">False</property><property name="position">1</property></packing>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkComboBoxText" id="slow_mode_combo">
+                                                    <property name="visible">True</property>
+                                                    <property name="can-focus">False</property>
+                                                    <property name="tooltip-text" translatable="yes">How the repeated frames are filled when the sample is slowed by frame duplication. Blend: crossfade between frames. Hold: repeat each frame unchanged. Motion: motion-compensated in-between frames.</property>
+                                                    <property name="active">0</property>
+                                                    <items>
+                                                      <item translatable="yes">Blend</item>
+                                                      <item translatable="yes">Hold</item>
+                                                      <item translatable="yes">Motion</item>
+                                                    </items>
+                                                    <signal name="changed" handler="on_slow_mode_combo_changed" swapped="no"/>
+                                                  </object>
+                                                  <packing><property name="expand">False</property><property name="fill">False</property><property name="position">2</property></packing>
+                                                </child>
                                               </object>
-                                              <packing><property name="left-attach">1</property><property name="top-attach">1</property></packing>
+                                              <packing><property name="left-attach">1</property><property name="top-attach">1</property><property name="width">2</property></packing>
                                             </child>
                                             <child>
                                               <object class="GtkLabel" id="sample_volume_label">
@@ -15159,7 +15193,7 @@
                                                 <property name="can-focus">False</property>
                                                 <property name="xalign">0</property>
                                                 <property name="wrap">True</property>
-                                                <property name="label" translatable="yes">Negative speed reverses playback. Frame duplication adds interpolated slow motion without changing the sample range.</property>
+                                                <property name="label" translatable="yes">Negative speed reverses playback. Frame duplication slows the sample; Slow sets how repeated frames are filled.</property>
                                                 <style><class name="property-hint"/></style>
                                               </object>
                                               <packing><property name="left-attach">0</property><property name="top-attach">3</property><property name="width">3</property></packing>

@@ -8847,6 +8847,17 @@ void 	on_spin_framedelay_value_changed(GtkWidget *w, gpointer user_data)
 	vj_midi_learning_vims_spin( info->midi, "spin_framedelay", VIMS_VIDEO_SET_SLOW );
 }
 
+void	on_slow_mode_combo_changed(GtkWidget *w, gpointer user_data)
+{
+	if( info->status_lock )
+		return;
+	gint mode = gtk_combo_box_get_active( GTK_COMBO_BOX(w) );
+	if( mode < 0 )
+		return;
+	multi_vims( VIMS_SAMPLE_SET_SLOW_MODE, "%d %d", 0, mode );
+	vj_midi_learning_vims_msg2( info->midi, NULL, VIMS_SAMPLE_SET_SLOW_MODE, 0, mode );
+}
+
 void	on_alpha_effects_toggled(GtkWidget *w, gpointer user_data)
 {
 	 GtkWidget *n = glade_xml_get_widget_( info->main_window, "effectspanel" );
