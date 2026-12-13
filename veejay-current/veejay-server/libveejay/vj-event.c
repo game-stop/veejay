@@ -2720,26 +2720,36 @@ int vj_event_parse_msg( void *ptr, char *msg, int msg_len )
     memcpy(id_buf, msg, 3);
     net_id = atoi(id_buf);
 
+    /* the selector is three digits ("019:30;"); a shorter one ("19:30;")
+       ends at its ':' and the arguments start after it */
+    int id_len = 0;
+    while(id_len < 3 && id_len < effective_len && isdigit((unsigned char)msg[id_len]))
+        id_len++;
+    if(id_len < 3 && id_len > 0 && id_len < effective_len && msg[id_len] == ':')
+        v1_offset = id_len + 1;
+    else
+        id_len = 3;
+
     const char *current_msg = msg;
     int current_len = effective_len;
 
     int remote_id, remote_fx_list_entry;
 
     /* optional rmodes parsing: support "%03d:%d %d %d:" */
-    if (current_len > 5 && current_msg[3] == ':')
+    if (current_len > id_len + 2 && current_msg[id_len] == ':')
     {
         int rmode = -1;
         int parsed_offset = 0;
         int parsed_remote_id = 0;
 
-        if (sscanf(current_msg + 4,
+        if (sscanf(current_msg + v1_offset,
            "%d %d %d:%n",
            &rmode,
            &remote_id,
            &remote_fx_list_entry,
            &parsed_offset) == 3 && parsed_offset > 0)
         {
-            sscanf((current_msg + 4) + parsed_offset, "%d", &parsed_remote_id);
+            sscanf((current_msg + v1_offset) + parsed_offset, "%d", &parsed_remote_id);
         }
 
         if (parsed_offset > 0)
@@ -2759,8 +2769,8 @@ int vj_event_parse_msg( void *ptr, char *msg, int msg_len )
             
             v->uc->key_effect = remote_fx_list_entry;
 
-            current_msg += (4 + parsed_offset);
-            current_len -= (4 + parsed_offset);
+            current_msg += (v1_offset + parsed_offset);
+            current_len -= (v1_offset + parsed_offset);
 
             v1_offset = 0;
         }
