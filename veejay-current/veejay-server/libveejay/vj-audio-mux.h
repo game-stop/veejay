@@ -100,6 +100,8 @@ void vj_audio_mux_note_transport(veejay_t *info);
  * to frame; edge: a loop edge of the playing sample landed there */
 void vj_audio_mux_note_advance(long long frame, int edge);
 void vj_audio_mux_record_frame(veejay_t *info, int sample_id);
+/* frames of the current recording captured so far (any thread) */
+long vj_audio_mux_captured_frames(void);
 void vj_audio_mux_record_committed(veejay_t *info, int sample_id, int new_sample_id);
 
 /* cancels and joins a running job, removes its partial file */

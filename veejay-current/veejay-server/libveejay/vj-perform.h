@@ -109,15 +109,19 @@ int vj_perform_play_audio(veejay_t *info,
 int vj_perform_queue_audio_chunk_ext(veejay_t *info, int client_frames_to_write, long long target_frame, int fade_in, uint8_t *dst_buf);
 void vj_perform_audio_transport_inputs(veejay_t *info, int *speed, int *sfd, double *runtime_rate);
 /* offline renderer of the external route transport (the automatic mux) */
-void *vj_perform_wav_transport_new(int audio_rate, int audio_chans, int audio_bps, double video_fps);
+#define VJ_WAV_TRANSPORT_OTHER_SOURCE 15
+void *vj_perform_wav_seed_new(int channels);
+void vj_perform_wav_seed_request(void *seed);
+int vj_perform_wav_seed_withdraw(void *seed);
+void vj_perform_wav_seed_free(void *seed);
+long vj_perform_wav_seed_frame(void *seed);
+void vj_perform_wav_seed_reach_back(void *seed, double seconds);
+void *vj_perform_wav_transport_new(int audio_rate, int audio_chans, int audio_bps, double video_fps,
+                                   void *seed, int *seeded, double *lag_seconds, int *cut);
 void vj_perform_wav_transport_free(void *ptr);
-void vj_perform_wav_transport_seed(void *ptr);
-int vj_perform_wav_transport_unseed(void *ptr);
-void vj_perform_wav_transport_seed_info(void *ptr, double *lag_seconds, int *cut);
-int vj_perform_wav_transport_format(void *ptr, int rate, int frame_bytes);
-void vj_perform_wav_transport_extend(void *ptr, veejay_t *info, double seconds);
 int vj_perform_wav_transport_block(void *ptr, uint8_t *out, const uint8_t *fresh, int frames, int frame_bytes,
-                                   int sync_mode, int speed, int sfd, double runtime_rate, int client_rate);
+                                   int sync_mode, int reset_seq, int speed, int sfd, double runtime_rate,
+                                   int client_rate);
 int vj_perform_queue_audio_chunk_crossfade(
     veejay_t *info,
     int client_frames_to_write,

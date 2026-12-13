@@ -604,13 +604,18 @@ mode a queue route plays in) and in Track Align it is reshaped with the
 picture, pitched down by the frame repeat, played faster above speed 1,
 backwards at negative speed, reading the audio already heard with the same
 cursor, interpolation and crossfades as live. A mode change during the
-recording takes effect at the frame it was in force. That stage keeps a
-history of the stream heard before: its cursor, the history it reads, its
-deck state and the audio of the last seconds are taken from the playing route
-when the recording starts, so the muxed audio continues where live playback
-was; a cursor reading more than a minute behind is cut to the last minute,
-and for a reverse recording the history reaches back as far as the recording
-is long. The tempo bridge mode is muxed as a 1x stream.
+recording takes effect at the frame it was in force, and a change of mode,
+of source or of the Track Align reset clears the history as it does live.
+That stage keeps a history of the stream heard before: its cursors and deck
+state are taken from the playing route at the first audio block of the
+recording, and the mux copies the history they read from the playing route
+when it runs, so the muxed audio continues where live playback was. Frames
+recorded before that block keep their recorded audio. For a reverse
+recording the history reaches back as far as the recording is long. The
+playing route keeps its history for about four minutes; when the history
+needed was overwritten or cleared before the mux ran, or the clip's audio
+rate differs from the JACK rate, the stage starts afresh. The tempo bridge mode is muxed as a 1x
+stream.
 At a re-seat the old position fades out over
 8 ms while the new one fades in, with the gains of the live seam. Frames that showed a source frame before the
 switch frame keep their recorded audio, and the WAV starts again at the first

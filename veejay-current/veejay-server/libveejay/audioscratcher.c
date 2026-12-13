@@ -527,21 +527,108 @@ void* vj_scratch_init(int channels, int sample_rate, float fps)
     return s;
 }
 
-/* make dst play on as src would (same channels, rate and size) */
-int vj_scratch_copy_state(void *dst, const void *src)
+/*
+ * A snapshot of a resampler: its state and the frames it can read next
+ * (the read head and a relocation run near the newest frame), at most
+ * max_frames of them. Taken on the audio thread, so small; applied to
+ * another resampler of the same channels, rate and size.
+ */
+typedef struct {
+    vj_scratch_t st;
+    int valid;
+    int max_frames;
+    int64_t from;
+    int frames;
+    short data[];
+} vj_scratch_snapshot_t;
+
+void *vj_scratch_snapshot_new(int channels, int max_frames)
 {
-    vj_scratch_t *d = (vj_scratch_t*)dst;
-    const vj_scratch_t *s = (const vj_scratch_t*)src;
+    vj_scratch_snapshot_t *n;
+    size_t bytes;
+
+    if(channels <= 0 || channels > MAX_CHANNELS || max_frames <= 0)
+        return NULL;
+    bytes = sizeof(vj_scratch_snapshot_t) + (size_t)max_frames * (size_t)channels * sizeof(short);
+    n = (vj_scratch_snapshot_t*) malloc(bytes);
+    if(n) {
+        /* touch every page here, not on the audio thread */
+        memset(n, 0, bytes);
+        n->max_frames = max_frames;
+    }
+    return n;
+}
+
+void vj_scratch_snapshot_free(void *snap)
+{
+    free(snap);
+}
+
+int vj_scratch_snapshot_take(void *snap, const void *ptr)
+{
+    vj_scratch_snapshot_t *n = (vj_scratch_snapshot_t*)snap;
+    const vj_scratch_t *s = (const vj_scratch_t*)ptr;
+    int64_t lo, from;
+
+    if(!n || !s || !s->buffer || s->channels <= 0 || s->channels > MAX_CHANNELS)
+        return 0;
+
+    n->st = *s;
+    n->st.buffer = NULL;
+    n->valid = 0;
+
+    lo = s->write_pos - (int64_t)s->filled_frames;
+    from = s->write_pos - (int64_t)SCRATCH_MIN_BUFFER_FRAMES;
+    if(s->read_pos >= 0.0 && (int64_t)floor(s->read_pos) < from)
+        from = (int64_t)floor(s->read_pos);
+    if(s->reloc_xfade_remaining > 0 && (int64_t)floor(s->reloc_pos) < from)
+        from = (int64_t)floor(s->reloc_pos);
+    from -= SCRATCH_SAFE_MARGIN_FRAMES;
+    if(from < lo)
+        from = lo;
+    if(from < s->write_pos - (int64_t)n->max_frames)
+        from = s->write_pos - (int64_t)n->max_frames;
+
+    n->from = from;
+    n->frames = (int)(s->write_pos - from);
+    for(int64_t f = from; f < s->write_pos; ) {
+        const int idx = scratch_ring_index(s, f);
+        int run = s->buffer_frames - idx;
+        if(run > (int)(s->write_pos - f))
+            run = (int)(s->write_pos - f);
+        memcpy(n->data + (size_t)(f - from) * (size_t)s->channels,
+               s->buffer + (size_t)idx * (size_t)s->channels,
+               (size_t)run * (size_t)s->channels * sizeof(short));
+        f += run;
+    }
+    n->valid = 1;
+    return 1;
+}
+
+int vj_scratch_snapshot_apply(void *ptr, const void *snap)
+{
+    vj_scratch_t *d = (vj_scratch_t*)ptr;
+    const vj_scratch_snapshot_t *n = (const vj_scratch_snapshot_t*)snap;
     short *buffer;
 
-    if(!d || !s || d->buffer_frames != s->buffer_frames || d->channels != s->channels ||
-       d->sample_rate != s->sample_rate)
+    if(!d || !n || !n->valid || d->buffer_frames != n->st.buffer_frames ||
+       d->channels != n->st.channels || d->sample_rate != n->st.sample_rate)
         return 0;
 
     buffer = d->buffer;
-    *d = *s;
+    *d = n->st;
     d->buffer = buffer;
-    memcpy(d->buffer, s->buffer, (size_t)s->buffer_frames * (size_t)s->channels * sizeof(short));
+    memset(d->buffer, 0, (size_t)d->buffer_frames * (size_t)d->channels * sizeof(short));
+    for(int64_t f = n->from; f < n->from + n->frames; ) {
+        const int idx = scratch_ring_index(d, f);
+        int run = d->buffer_frames - idx;
+        if(run > (int)(n->from + n->frames - f))
+            run = (int)(n->from + n->frames - f);
+        memcpy(d->buffer + (size_t)idx * (size_t)d->channels,
+               n->data + (size_t)(f - n->from) * (size_t)d->channels,
+               (size_t)run * (size_t)d->channels * sizeof(short));
+        f += run;
+    }
     return 1;
 }
 

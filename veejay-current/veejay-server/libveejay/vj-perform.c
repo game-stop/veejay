@@ -4127,6 +4127,8 @@ int vj_perform_init(veejay_t * info)
     return 1;
 }
 
+static void vj_perform_wav_live_lock(int lock);
+
 static void vj_perform_close_audio(performer_t *p) {
     if (!p) return;
 
@@ -4149,8 +4151,12 @@ static void vj_perform_close_audio(performer_t *p) {
         p->top_audio_buffer_capacity = 0;
     }
     if (p->external_audio_history) {
+        /* an automatic mux may be copying from it */
+        vj_perform_wav_live_lock(1);
         free(p->external_audio_history);
         p->external_audio_history = NULL;
+        __atomic_add_fetch(&p->external_audio_history_gen, 1, __ATOMIC_RELEASE);
+        vj_perform_wav_live_lock(0);
         p->external_audio_history_capacity = 0;
         p->external_audio_history_write = 0;
         p->external_audio_history_filled = 0;
@@ -4312,6 +4318,7 @@ int vj_perform_init_audio(veejay_t * info, int AorB)
     p->external_audio_history_filled = 0;
     p->external_audio_history_frame_bytes = 0;
     p->external_audio_history_abs_write = 0;
+    __atomic_add_fetch(&p->external_audio_history_gen, 1, __ATOMIC_RELEASE);
     p->external_audio_read_pos = 0.0;
     p->external_audio_read_vel = 0.0;
     p->external_audio_tape_feed_abs = 0;
@@ -10985,35 +10992,321 @@ static void vj_external_audio_transport_stage(performer_t *p,
  * Offline renderer of the transport stage for the automatic mux: a
  * performer of its own (history, decks, declick state) that takes the
  * route's 1x stream block by block, as the audio thread does, and gives
- * the block live playback produced from it. It starts from the state the
- * playing performer had when the recording began (vj_perform_wav_transport_seed):
- * the cursor positions and the part of the history they read.
+ * the block live playback produced from it.
+ *
+ * It starts from the state the playing performer had when the recording
+ * began. That state is taken in two steps: the audio thread, at its next
+ * block of a WAV route, copies the small part (cursors, deck state, the
+ * resampler and the frames it reads next) into a seed made beforehand
+ * (vj_perform_wav_seed_*); the mux worker later copies the history the
+ * cursors read from the playing ring, which keeps those frames until it
+ * comes round (about four minutes), checked before and after the copy.
  */
+#define VJ_WAV_SEED_MIN_SECONDS     8.0     /* history copied at least */
+#define VJ_WAV_SEED_SCRATCH_FRAMES  16384   /* resampler frames copied at most */
+
+typedef struct
+{
+    volatile int seeded;
+    long seed_frame;            /* the recorded frame the state was taken at */
+    int client_rate;
+    int frame_bytes;
+    int sync_key;
+    int gen;
+    performer_t *live;
+    long long abs_write;
+    long long oldest;
+    long long need;             /* the oldest frame a cursor reads */
+    double back_seconds;        /* further history a reverse cursor reads */
+    /* the transport fields of performer_t */
+    double read_pos;
+    double read_vel;
+    long long tape_feed_abs;
+    int tape_feed_valid;
+    int live_reverse_valid;
+    long long live_reverse_start;
+    long long live_reverse_end;
+    int transport_active;
+    int last_speed;
+    int last_rate_key;
+    uint8_t prev_frame[64];
+    int prev_valid;
+    int prev_frame_bytes;
+    void *scratch;              /* vj_scratch_snapshot_* */
+} wav_seed_t;
+
 typedef struct
 {
     performer_t *p;
     int rate;
     int frame_bytes;
-    volatile int seeded;
-    double seed_lag;        /* seconds the cursor read behind the newest frame */
-    int seed_cut;           /* the history it read reached further back than copied */
-    long long seed_from;    /* the oldest frame copied */
-    long long seed_oldest;  /* the oldest frame the playing history held */
-    int seed_gen;
 } wav_transport_t;
 
-#define VJ_WAV_TRANSPORT_SEED_MAX_SECONDS 60.0
-#define VJ_WAV_TRANSPORT_SEED_MIN_SECONDS 8.0
+/* the mode tape deck keys its state with (vj_external_audio_render_tape_deck):
+   its read position is in its context buffer, the history position is the feed */
+#define VJ_TAPE_DECK_MODE_KEY 2
 
 static volatile uintptr_t wav_seed_pending = 0;
 static volatile int wav_seed_busy = 0;
 
-void *vj_perform_wav_transport_new(int audio_rate, int audio_chans, int audio_bps, double video_fps)
+/* held while a renderer copies from the playing history, and while that
+   history is freed */
+static pthread_mutex_t wav_live_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void vj_perform_wav_live_lock(int lock)
+{
+    if(lock)
+        pthread_mutex_lock(&wav_live_lock);
+    else
+        pthread_mutex_unlock(&wav_live_lock);
+}
+
+void *vj_perform_wav_seed_new(int channels)
+{
+    wav_seed_t *s = (wav_seed_t*) vj_calloc(sizeof(wav_seed_t));
+
+    if(!s)
+        return NULL;
+    s->scratch = vj_scratch_snapshot_new(channels, VJ_WAV_SEED_SCRATCH_FRAMES);
+    if(!s->scratch) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+
+/* ask the audio thread to take its transport state at its next block of a
+   WAV route */
+void vj_perform_wav_seed_request(void *ptr)
+{
+    wav_seed_t *s = (wav_seed_t*)ptr;
+
+    if(!s)
+        return;
+    atomic_store_int(&s->seeded, 0);
+    (void) atomic_exchange_ptr(&wav_seed_pending, (uintptr_t)s);
+}
+
+/* withdraw a request; once it returns the audio thread no longer touches
+   the seed. Returns 1 when the state was taken. */
+int vj_perform_wav_seed_withdraw(void *ptr)
+{
+    wav_seed_t *s = (wav_seed_t*)ptr;
+    uintptr_t expected = (uintptr_t)s;
+
+    if(!s)
+        return 0;
+    __atomic_compare_exchange_n(&wav_seed_pending, &expected, (uintptr_t)0, 0,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    while(atomic_load_int(&wav_seed_busy))
+        sched_yield();
+    return atomic_load_int(&s->seeded);
+}
+
+void vj_perform_wav_seed_free(void *ptr)
+{
+    wav_seed_t *s = (wav_seed_t*)ptr;
+
+    if(!s)
+        return;
+    vj_perform_wav_seed_withdraw(s);
+    vj_scratch_snapshot_free(s->scratch);
+    free(s);
+}
+
+/* the recorded frame the state was taken at, -1 when it was not taken */
+long vj_perform_wav_seed_frame(void *ptr)
+{
+    wav_seed_t *s = (wav_seed_t*)ptr;
+    return (s && atomic_load_int(&s->seeded)) ? s->seed_frame : -1;
+}
+
+/* a cursor that runs backwards reads this much further back */
+void vj_perform_wav_seed_reach_back(void *ptr, double seconds)
+{
+    wav_seed_t *s = (wav_seed_t*)ptr;
+    if(s && seconds > 0.0)
+        s->back_seconds = seconds;
+}
+
+#ifdef HAVE_JACK
+/* on the audio thread, before the block's history append: only the small
+   state, the history stays where it is */
+static void vj_perform_wav_seed_serve(performer_t *live, int frame_bytes, int client_rate, int sync_source)
+{
+    wav_seed_t *s;
+
+    if(__atomic_load_n(&wav_seed_pending, __ATOMIC_ACQUIRE) == 0)
+        return;
+    if(sync_source != VJ_AUDIO_SYNC_SOURCE_WAV_FILE || !live || !live->external_audio_history ||
+       live->external_audio_history_frame_bytes != frame_bytes || client_rate <= 0)
+        return;
+
+    atomic_store_int(&wav_seed_busy, 1);
+    s = (wav_seed_t*) atomic_exchange_ptr(&wav_seed_pending, 0);
+    if(s) {
+        const long long abs_write = live->external_audio_history_abs_write;
+        const long long avail = (long long)(live->external_audio_history_filled / (size_t)frame_bytes);
+        long long need = abs_write;
+
+        if(live->external_audio_transport_active) {
+            if(live->external_audio_last_speed == VJ_TAPE_DECK_MODE_KEY) {
+                if(live->external_audio_tape_feed_valid)
+                    need = live->external_audio_tape_feed_abs;
+            }
+            else if(live->external_audio_read_pos < (double)need)
+                need = (long long)floor(live->external_audio_read_pos);
+        }
+        if(live->external_audio_live_reverse_valid && live->external_audio_live_reverse_start < need)
+            need = live->external_audio_live_reverse_start;
+
+        /* the recorded frame on screen: the last one captured */
+        s->seed_frame = vj_audio_mux_captured_frames() - 1;
+        if(s->seed_frame < 0)
+            s->seed_frame = 0;
+        s->client_rate = client_rate;
+        s->frame_bytes = frame_bytes;
+        s->sync_key = live->external_audio_last_sync_key;
+        s->gen = __atomic_load_n(&live->external_audio_history_gen, __ATOMIC_ACQUIRE);
+        s->live = live;
+        s->abs_write = abs_write;
+        s->oldest = abs_write - avail;
+        s->need = need;
+        s->read_pos = live->external_audio_read_pos;
+        s->read_vel = live->external_audio_read_vel;
+        s->tape_feed_abs = live->external_audio_tape_feed_abs;
+        s->tape_feed_valid = live->external_audio_tape_feed_valid;
+        s->live_reverse_valid = live->external_audio_live_reverse_valid;
+        s->live_reverse_start = live->external_audio_live_reverse_start;
+        s->live_reverse_end = live->external_audio_live_reverse_end;
+        s->transport_active = live->external_audio_transport_active;
+        s->last_speed = live->external_audio_last_speed;
+        s->last_rate_key = live->external_audio_last_rate_key;
+        veejay_memcpy(s->prev_frame, live->external_audio_prev_frame, sizeof(s->prev_frame));
+        s->prev_valid = live->external_audio_prev_valid;
+        s->prev_frame_bytes = live->external_audio_prev_frame_bytes;
+        if(live->audio_scratcher)
+            vj_scratch_snapshot_take(s->scratch, live->audio_scratcher);
+        atomic_store_int(&s->seeded, 1);
+    }
+    atomic_store_int(&wav_seed_busy, 0);
+}
+#endif
+
+/* on the renderer's thread: the history the seed's cursors read, from the
+   playing ring. Returns 0 when that history is gone (reset, or overwritten
+   since). */
+static int vj_perform_wav_seed_copy_history(wav_transport_t *t, wav_seed_t *s,
+                                            double *lag_seconds, int *cut)
+{
+    performer_t *p = t->p;
+    performer_t *live = s->live;
+    const int fb = t->frame_bytes;
+    const long long cap = (long long)(p->external_audio_history_capacity / (size_t)fb);
+    long long live_cap, abs_now, lo, guard;
+    int ok = 0;
+
+    pthread_mutex_lock(&wav_live_lock);
+    if(!live || !live->external_audio_history ||
+       __atomic_load_n(&live->external_audio_history_gen, __ATOMIC_ACQUIRE) != s->gen)
+        goto out;
+
+    live_cap = (long long)(live->external_audio_history_capacity / (size_t)fb);
+    /* frames the audio thread may write before it sees a newer abs_write */
+    guard = (long long)(live->external_audio_context_capacity / (size_t)fb) + t->rate;
+
+    lo = s->need - t->rate;
+    if(lo > s->abs_write - (long long)(VJ_WAV_SEED_MIN_SECONDS * t->rate))
+        lo = s->abs_write - (long long)(VJ_WAV_SEED_MIN_SECONDS * t->rate);
+    lo -= (long long)(s->back_seconds * (double)t->rate);
+    if(lo < s->oldest)
+        lo = s->oldest;
+    if(s->abs_write - lo > cap)
+        lo = s->abs_write - cap;
+
+    abs_now = __atomic_load_n(&live->external_audio_history_abs_write, __ATOMIC_ACQUIRE);
+    if(lo < abs_now - live_cap + guard) {
+        lo = abs_now - live_cap + guard;
+        *cut = 1;
+    }
+    /* the frames the cursors read next must be there */
+    if(lo > s->need || lo >= s->abs_write)
+        goto out;
+
+    for(long long a = lo; a < s->abs_write; ) {
+        const long long si = a % live_cap;
+        const long long di = a % cap;
+        long long run = s->abs_write - a;
+        if(run > live_cap - si)
+            run = live_cap - si;
+        if(run > cap - di)
+            run = cap - di;
+        veejay_memcpy(p->external_audio_history + di * fb,
+                      live->external_audio_history + si * fb,
+                      (size_t)run * (size_t)fb);
+        a += run;
+    }
+
+    /* good only if the ring did not come round, or was reset, meanwhile */
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    abs_now = __atomic_load_n(&live->external_audio_history_abs_write, __ATOMIC_ACQUIRE);
+    if(__atomic_load_n(&live->external_audio_history_gen, __ATOMIC_ACQUIRE) != s->gen ||
+       lo < abs_now - live_cap + (long long)(live->external_audio_context_capacity / (size_t)fb))
+        goto out;
+
+    p->external_audio_history_abs_write = s->abs_write;
+    p->external_audio_history_write = (size_t)((s->abs_write % cap) * fb);
+    p->external_audio_history_filled = (size_t)(s->abs_write - lo) * (size_t)fb;
+    p->external_audio_history_frame_bytes = fb;
+    *lag_seconds = (double)(s->abs_write - s->need) / (double)t->rate;
+    ok = 1;
+out:
+    pthread_mutex_unlock(&wav_live_lock);
+    return ok;
+}
+
+static void vj_perform_wav_seed_apply(wav_transport_t *t, wav_seed_t *s)
+{
+    performer_t *p = t->p;
+
+    p->external_audio_read_pos = s->read_pos;
+    p->external_audio_read_vel = s->read_vel;
+    p->external_audio_tape_feed_abs = s->tape_feed_abs;
+    p->external_audio_tape_feed_valid = s->tape_feed_valid;
+    p->external_audio_live_reverse_valid = s->live_reverse_valid;
+    p->external_audio_live_reverse_start = s->live_reverse_start;
+    p->external_audio_live_reverse_end = s->live_reverse_end;
+    p->external_audio_transport_active = s->transport_active;
+    p->external_audio_last_speed = s->last_speed;
+    p->external_audio_last_rate_key = s->last_rate_key;
+    /* the renderer's key keeps 12 bits of the reset counter */
+    p->external_audio_last_sync_key = (((s->sync_key >> 16) & 0xfff) << 16) | (s->sync_key & 0xffff);
+    veejay_memcpy(p->external_audio_prev_frame, s->prev_frame, sizeof(p->external_audio_prev_frame));
+    p->external_audio_prev_valid = s->prev_valid;
+    p->external_audio_prev_frame_bytes = s->prev_frame_bytes;
+    if(p->audio_scratcher)
+        vj_scratch_snapshot_apply(p->audio_scratcher, s->scratch);
+}
+
+/*
+ * A renderer at audio_rate; seed, when taken at this rate and frame size,
+ * gives it the playing state (*seeded 1, with how far behind the newest
+ * audio its cursor read and whether its oldest history was gone; -1 the
+ * state was taken at another rate or frame size, -2 the history it read
+ * was cleared or overwritten since).
+ */
+void *vj_perform_wav_transport_new(int audio_rate, int audio_chans, int audio_bps, double video_fps,
+                                   void *seed, int *seeded, double *lag_seconds, int *cut)
 {
     wav_transport_t *t;
     performer_t *p;
+    wav_seed_t *s = (wav_seed_t*)seed;
     double history_seconds = VJ_EXTERNAL_AUDIO_HISTORY_SECONDS;
     uint32_t runtime_audio_len, top_audio_len, history_len;
+
+    *seeded = 0;
+    *lag_seconds = 0.0;
+    *cut = 0;
 
     if(audio_rate <= 0 || audio_chans <= 0 || audio_bps <= 0 || video_fps <= 0.0)
         return NULL;
@@ -11051,6 +11344,17 @@ void *vj_perform_wav_transport_new(int audio_rate, int audio_chans, int audio_bp
         vj_perform_wav_transport_free(t);
         return NULL;
     }
+
+    if(s && atomic_load_int(&s->seeded)) {
+        if(s->client_rate != audio_rate || s->frame_bytes != audio_bps)
+            *seeded = -1;
+        else if(!vj_perform_wav_seed_copy_history(t, s, lag_seconds, cut))
+            *seeded = -2;
+        else {
+            vj_perform_wav_seed_apply(t, s);
+            *seeded = 1;
+        }
+    }
     return t;
 }
 
@@ -11061,9 +11365,11 @@ void vj_perform_wav_transport_free(void *ptr)
 
     if(!t)
         return;
-    vj_perform_wav_transport_unseed(t);
     p = t->p;
     if(p) {
+        /* the renderer keeps a declick state of its own; never leave a slot
+           of the shared table behind */
+        vj_audio_declick_forget_owner(p);
         free(p->external_audio_history);
         free(p->external_audio_context);
         if(p->audio_scratcher)
@@ -11074,200 +11380,23 @@ void vj_perform_wav_transport_free(void *ptr)
     free(t);
 }
 
-/* ask the audio thread to copy its transport state into the renderer at
-   its next block of the external route */
-void vj_perform_wav_transport_seed(void *ptr)
-{
-    wav_transport_t *t = (wav_transport_t*)ptr;
-    wav_transport_t *old;
-
-    if(!t)
-        return;
-    t->seeded = 0;
-    old = (wav_transport_t*) atomic_exchange_ptr(&wav_seed_pending, (uintptr_t)t);
-    (void)old; /* a renderer not served before stays unseeded */
-}
-
-/* withdraw a request; once it returns the audio thread no longer touches
-   the renderer. Returns 1 when the renderer was seeded. */
-int vj_perform_wav_transport_unseed(void *ptr)
-{
-    wav_transport_t *t = (wav_transport_t*)ptr;
-    uintptr_t expected = (uintptr_t)t;
-
-    if(!t)
-        return 0;
-    __atomic_compare_exchange_n(&wav_seed_pending, &expected, (uintptr_t)0, 0,
-                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    while(atomic_load_int(&wav_seed_busy))
-        sched_yield();
-    return atomic_load_int(&t->seeded);
-}
-
-/* does the renderer take blocks of this format? */
-int vj_perform_wav_transport_format(void *ptr, int rate, int frame_bytes)
-{
-    wav_transport_t *t = (wav_transport_t*)ptr;
-    return t && t->rate == rate && t->frame_bytes == frame_bytes;
-}
-
-void vj_perform_wav_transport_seed_info(void *ptr, double *lag_seconds, int *cut)
-{
-    wav_transport_t *t = (wav_transport_t*)ptr;
-    *lag_seconds = t ? t->seed_lag : 0.0;
-    *cut = t ? t->seed_cut : 0;
-}
-
 /*
- * Copy older history of the playing performer into a seeded renderer: a
- * cursor that runs backwards reads further back while the recording lasts.
- * Not on the audio thread: it reads frames the audio thread wrote before
- * the seed and does not write again until its ring comes round, which is
- * checked, as is a reset of that history since.
+ * One block of frames. fresh is the route's 1x stream; for a mode whose
+ * stream passes the transport stage (clean monitor, trick-play monitor,
+ * Track Align) out receives what live playback outputs for it at this
+ * speed, frame repeat (sfd) and runtime rate (output fps / clip fps), and
+ * frames is returned. Every other mode only moves the history on as live
+ * does when the route's mode or Track Align reset counter (12 bits) change,
+ * and 0 is returned; sync_mode 0 means no route played,
+ * VJ_WAV_TRANSPORT_OTHER_SOURCE one that played another source.
  */
-void vj_perform_wav_transport_extend(void *ptr, veejay_t *info, double seconds)
-{
-    wav_transport_t *t = (wav_transport_t*)ptr;
-    performer_global_t *g = info ? (performer_global_t*)info->performer : NULL;
-    performer_t *live = g ? g->A : NULL;
-    performer_t *p;
-    long long cap_frames, abs_now, lo, margin;
-    const int fb = t ? t->frame_bytes : 0;
-
-    if(!t || !live || !live->external_audio_history || !atomic_load_int(&t->seeded) || seconds <= 0.0)
-        return;
-    p = t->p;
-    if(__atomic_load_n(&live->external_audio_history_gen, __ATOMIC_ACQUIRE) != t->seed_gen ||
-       live->external_audio_history_capacity != p->external_audio_history_capacity)
-        return;
-
-    cap_frames = (long long)(p->external_audio_history_capacity / (size_t)fb);
-    abs_now = __atomic_load_n(&live->external_audio_history_abs_write, __ATOMIC_ACQUIRE);
-    margin = (long long)(live->external_audio_context_capacity / (size_t)fb) + t->rate;
-
-    lo = t->seed_from - (long long)(seconds * (double)t->rate);
-    if(lo < t->seed_oldest)
-        lo = t->seed_oldest;
-    if(lo < abs_now - cap_frames + margin)
-        lo = abs_now - cap_frames + margin;
-    if(lo >= t->seed_from)
-        return;
-
-    for(long long a = lo; a < t->seed_from; ) {
-        const long long idx = a % cap_frames;
-        long long run = cap_frames - idx;
-        if(run > t->seed_from - a)
-            run = t->seed_from - a;
-        veejay_memcpy(p->external_audio_history + idx * fb,
-                      live->external_audio_history + idx * fb,
-                      (size_t)run * (size_t)fb);
-        a += run;
-    }
-
-    /* the copy is good only if the ring did not come round meanwhile */
-    abs_now = __atomic_load_n(&live->external_audio_history_abs_write, __ATOMIC_ACQUIRE);
-    if(__atomic_load_n(&live->external_audio_history_gen, __ATOMIC_ACQUIRE) != t->seed_gen ||
-       lo < abs_now - cap_frames + (long long)(live->external_audio_context_capacity / (size_t)fb))
-        return;
-
-    t->seed_from = lo;
-    p->external_audio_history_filled = (size_t)(p->external_audio_history_abs_write - lo) * (size_t)fb;
-}
-
-#ifdef HAVE_JACK
-/* on the audio thread, before the block's history append */
-static void vj_perform_wav_transport_serve(performer_t *live, int frame_bytes, int rate)
-{
-    wav_transport_t *t;
-
-    if(__atomic_load_n(&wav_seed_pending, __ATOMIC_SEQ_CST) == 0)
-        return;
-
-    atomic_store_int(&wav_seed_busy, 1);
-    t = (wav_transport_t*) atomic_exchange_ptr(&wav_seed_pending, 0);
-    if(t && live && live->external_audio_history && t->p->external_audio_history &&
-       t->frame_bytes == frame_bytes && t->rate == rate &&
-       live->external_audio_history_frame_bytes == frame_bytes &&
-       live->external_audio_history_capacity == t->p->external_audio_history_capacity)
-    {
-        performer_t *p = t->p;
-        const size_t cap = live->external_audio_history_capacity;
-        const long long cap_frames = (long long)(cap / (size_t)frame_bytes);
-        const long long abs_write = live->external_audio_history_abs_write;
-        const long long avail = (long long)(live->external_audio_history_filled / (size_t)frame_bytes);
-        const long long oldest = abs_write - avail;
-        long long need = abs_write - (long long)(VJ_WAV_TRANSPORT_SEED_MIN_SECONDS * rate);
-        long long from;
-
-        if(live->external_audio_transport_active && live->external_audio_read_pos < (double)need)
-            need = (long long)floor(live->external_audio_read_pos);
-        if(live->external_audio_live_reverse_valid && live->external_audio_live_reverse_start < need)
-            need = live->external_audio_live_reverse_start;
-        if(live->external_audio_tape_feed_valid && live->external_audio_tape_feed_abs < need)
-            need = live->external_audio_tape_feed_abs;
-        need -= rate;
-
-        from = need;
-        if(from < oldest)
-            from = oldest;
-        if(from < abs_write - (long long)(VJ_WAV_TRANSPORT_SEED_MAX_SECONDS * rate)) {
-            from = abs_write - (long long)(VJ_WAV_TRANSPORT_SEED_MAX_SECONDS * rate);
-            t->seed_cut = 1;
-        }
-
-        /* the ring holds frame a at a % cap_frames in both */
-        for(long long a = from; a < abs_write; ) {
-            const long long idx = a % cap_frames;
-            long long run = cap_frames - idx;
-            if(run > abs_write - a)
-                run = abs_write - a;
-            veejay_memcpy(p->external_audio_history + idx * frame_bytes,
-                          live->external_audio_history + idx * frame_bytes,
-                          (size_t)run * (size_t)frame_bytes);
-            a += run;
-        }
-
-        t->seed_from = from;
-        t->seed_oldest = oldest;
-        t->seed_gen = live->external_audio_history_gen;
-        p->external_audio_history_write = live->external_audio_history_write;
-        p->external_audio_history_filled = (size_t)(abs_write - from) * (size_t)frame_bytes;
-        p->external_audio_history_frame_bytes = frame_bytes;
-        p->external_audio_history_abs_write = abs_write;
-        p->external_audio_read_pos = live->external_audio_read_pos;
-        p->external_audio_read_vel = live->external_audio_read_vel;
-        p->external_audio_tape_feed_abs = live->external_audio_tape_feed_abs;
-        p->external_audio_tape_feed_valid = live->external_audio_tape_feed_valid;
-        p->external_audio_live_reverse_valid = live->external_audio_live_reverse_valid;
-        p->external_audio_live_reverse_start = live->external_audio_live_reverse_start;
-        p->external_audio_live_reverse_end = live->external_audio_live_reverse_end;
-        p->external_audio_transport_active = live->external_audio_transport_active;
-        p->external_audio_last_speed = live->external_audio_last_speed;
-        p->external_audio_last_rate_key = live->external_audio_last_rate_key;
-        p->external_audio_last_sync_key = live->external_audio_last_sync_key & 0xffff;
-        p->external_audio_prev_valid = live->external_audio_prev_valid;
-        p->external_audio_prev_frame_bytes = live->external_audio_prev_frame_bytes;
-        veejay_memcpy(p->external_audio_prev_frame, live->external_audio_prev_frame,
-                      sizeof(p->external_audio_prev_frame));
-        if(live->audio_scratcher && p->audio_scratcher)
-            vj_scratch_copy_state(p->audio_scratcher, live->audio_scratcher);
-        t->seed_lag = live->external_audio_transport_active
-            ? ((double)abs_write - live->external_audio_read_pos) / (double)rate : 0.0;
-        atomic_store_int(&t->seeded, 1);
-    }
-    atomic_store_int(&wav_seed_busy, 0);
-}
-#endif
-
-/* one block of frames: fresh is the route's 1x stream, out receives what
-   live playback outputs for it in sync_mode (a VJ_AUDIO_SYNC_MODE_*) at
-   this speed, frame repeat (sfd) and runtime rate (output fps / clip fps) */
 int vj_perform_wav_transport_block(void *ptr,
                                    uint8_t *out,
                                    const uint8_t *fresh,
                                    int frames,
                                    int frame_bytes,
                                    int sync_mode,
+                                   int reset_seq,
                                    int speed,
                                    int sfd,
                                    double runtime_rate,
@@ -11277,22 +11406,46 @@ int vj_perform_wav_transport_block(void *ptr,
     performer_t *p = t ? t->p : NULL;
     double effective_rate;
     int key_mode;
+    int key_reset;
     int sync_key;
     int external_playback_mode;
 
-    if(!p || !out || !fresh || frames <= 0 || frame_bytes <= 0)
+    if(!p || !out || !fresh || frames <= 0 || frame_bytes <= 0 || sync_mode <= 0)
         return 0;
 
-    /* vj_perform_queue_audio_chunk_ext: the history follows the mode (the
-       reset counter of the live key is left out) */
-    key_mode = (sync_mode == VJ_AUDIO_SYNC_MODE_MONITOR ||
-                sync_mode == VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY) ? VJ_AUDIO_SYNC_MODE_MONITOR : sync_mode;
-    sync_key = ((key_mode & 0xff) << 8) | (VJ_AUDIO_SYNC_SOURCE_WAV_FILE & 0xff);
+    if(sync_mode == VJ_WAV_TRANSPORT_OTHER_SOURCE) {
+        /* the route played another source: a key of its own */
+        if(p->external_audio_last_sync_key != -2) {
+            vj_external_audio_history_reset(p, frame_bytes);
+            p->external_audio_last_sync_key = -2;
+        }
+        return 0;
+    }
+
+    external_playback_mode = (sync_mode != VJ_AUDIO_SYNC_MODE_TEMPO_FOLLOW) &&
+                             vj_audio_sync_mode_uses_external_playback(sync_mode);
+    if(!external_playback_mode)
+        return 0;
+
+    /* vj_perform_queue_audio_chunk_ext: the history follows the mode */
+    key_mode = sync_mode;
+    key_reset = reset_seq & 0xfff;
+    if(sync_mode == VJ_AUDIO_SYNC_MODE_MONITOR ||
+       sync_mode == VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY) {
+        key_mode = VJ_AUDIO_SYNC_MODE_MONITOR;
+        key_reset = 0;
+    }
+    sync_key = (key_reset << 16) | ((key_mode & 0xff) << 8) | (VJ_AUDIO_SYNC_SOURCE_WAV_FILE & 0xff);
     if(p->external_audio_last_sync_key != sync_key ||
        p->external_audio_history_frame_bytes != frame_bytes) {
         vj_external_audio_history_reset(p, frame_bytes);
         p->external_audio_last_sync_key = sync_key;
     }
+
+    if(sync_mode != VJ_AUDIO_SYNC_MODE_MONITOR &&
+       sync_mode != VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY &&
+       sync_mode != VJ_AUDIO_SYNC_MODE_TRACK_ALIGN)
+        return 0;
 
     vj_external_audio_history_append(p, fresh, frames, frame_bytes);
 
@@ -11309,9 +11462,6 @@ int vj_perform_wav_transport_block(void *ptr,
     else if(effective_rate > 16.0)
         effective_rate = 16.0;
 
-    external_playback_mode = (sync_mode != VJ_AUDIO_SYNC_MODE_TEMPO_FOLLOW) &&
-                             vj_audio_sync_mode_uses_external_playback(sync_mode);
-
     vj_external_audio_transport_stage(p,
                                       out,
                                       (uint8_t*)fresh,
@@ -11322,7 +11472,6 @@ int vj_perform_wav_transport_block(void *ptr,
                                       speed < 0 ? -speed : speed,
                                       effective_rate,
                                       sync_mode,
-                                      external_playback_mode &&
                                       vj_audio_sync_mode_uses_transport_driven_playback(sync_mode),
                                       0,
                                       (speed != 1) || (sfd > 1) ||
@@ -12001,7 +12150,7 @@ int vj_perform_queue_audio_chunk_ext(
                                                 audio_mix_mode == VJ_AUDIO_MIX_ORIGINAL_EXTERNAL);
 
             if (p && fresh != NULL) {
-                vj_perform_wav_transport_serve(p, frame_bytes, el->audio_rate);
+                vj_perform_wav_seed_serve(p, frame_bytes, client_rate, sync_source_now);
                 vj_external_audio_history_append(p,
                                                  fresh,
                                                  client_frames_to_write,
@@ -12505,7 +12654,8 @@ static void vj_external_audio_history_append(performer_t *p,
         veejay_memcpy(p->external_audio_history, tail, cap);
         p->external_audio_history_write = 0;
         p->external_audio_history_filled = cap;
-        p->external_audio_history_abs_write += frames;
+        __atomic_store_n(&p->external_audio_history_abs_write,
+                         p->external_audio_history_abs_write + frames, __ATOMIC_RELEASE);
         return;
     }
 
@@ -13383,9 +13533,9 @@ static int vj_external_audio_render_tape_deck(performer_t *p,
         if(target_dir < 0)
             edge_speed = -edge_speed;
 
-        vj_audio_declick_apply(p, dst, dst_frames, frame_bytes,
-                               AUDIO_PATH_DIRECT, edge_speed, target_dir,
-                               AUDIO_EDGE_DIRECTION, 1);
+        vj_external_audio_declick_apply(p, dst, dst_frames, frame_bytes,
+                                        AUDIO_PATH_DIRECT, edge_speed, target_dir,
+                                        AUDIO_EDGE_DIRECTION, 1);
     }
 
     if(reverse)

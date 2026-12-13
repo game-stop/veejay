@@ -76,7 +76,12 @@ typedef struct {
 
 void* vj_scratch_init(int channels, int sample_rate, float fps);
 void  vj_scratch_free(void *ptr);
-int   vj_scratch_copy_state(void *dst, const void *src);
+/* the state of a resampler and the frames it reads next (vj_scratch_snapshot_take,
+   on the audio thread, copies at most max_frames of them) */
+void *vj_scratch_snapshot_new(int channels, int max_frames);
+void  vj_scratch_snapshot_free(void *snap);
+int   vj_scratch_snapshot_take(void *snap, const void *scratcher);
+int   vj_scratch_snapshot_apply(void *scratcher, const void *snap);
 void  vj_scratch_reset(void *ptr);
 
 int vj_scratch_process(void *ptr,

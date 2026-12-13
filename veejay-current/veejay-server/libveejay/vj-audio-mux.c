@@ -84,16 +84,18 @@
 #define MUX_MAP_LATE_MAX  3
 #define MUX_MAP_SEAT      0x40000000
 
-/* the transport word of a frame: speed, frame repeat, runtime rate and the
-   engine's audio sync mode (VJ_AUDIO_SYNC_MODE_*, 0 when no WAV route
-   played) */
-#define MUX_XPORT(speed, sfd, rate_q8, smode) \
+/* a map entry is MUX_MAP_INTS ints: the source frame word above, the
+   transport word (speed, frame repeat, the route's audio sync mode, 0 when
+   no route played or VJ_WAV_TRANSPORT_OTHER_SOURCE, and 12 bits of the
+   Track Align reset counter) and the runtime rate as float bits */
+#define MUX_MAP_INTS 3
+#define MUX_XPORT(speed, sfd, smode, reset) \
     ((unsigned int)(((speed) + 128) & 0xff) | ((unsigned int)((sfd) & 0xff) << 8) | \
-     ((unsigned int)((smode) & 0xf) << 16) | ((unsigned int)((rate_q8) & 0xfff) << 20))
+     ((unsigned int)((smode) & 0xf) << 16) | ((unsigned int)((reset) & 0xfff) << 20))
 #define MUX_XPORT_SPEED(x) ((int)((x) & 0xff) - 128)
 #define MUX_XPORT_SFD(x)   ((int)(((x) >> 8) & 0xff))
 #define MUX_XPORT_MODE(x)  ((int)(((x) >> 16) & 0xf))
-#define MUX_XPORT_RATE(x)  ((double)(((x) >> 20) & 0xfff) / 256.0)
+#define MUX_XPORT_RESET(x) ((int)(((x) >> 20) & 0xfff))
 
 /* the engine's re-seat seam (VJ_AUDIO_SYNC_SEAM_MS, sync_seam_frames) */
 #define MUX_SEAM_MS       8
@@ -111,19 +113,19 @@ typedef struct
     long keep_frames;       /* leading frames that keep their original audio */
     int mode;               /* VJ_AUDIO_MUX_MODE_* */
     int automatic;
-    /* a recording: per output frame two ints, the source frame it showed
-       (with MUX_MAP_SEAT where the engine re-seated the WAV) and the
-       transport the audio thread shaped the route's WAV with (MUX_XPORT_*),
-       and the anchor pair to place each run of the WAV by (owned by the
-       request, then the job) */
+    /* a recording: per output frame MUX_MAP_INTS ints, the source frame
+       it showed (with MUX_MAP_SEAT where the engine re-seated the WAV) and
+       the transport the audio thread shaped the route's WAV with, and the
+       anchor pair to place each run of the WAV by (owned by the request,
+       then the job) */
     int *map;
     long map_len;
     long video_anchor;
     long wav_anchor_ms;
     long corr_ms;           /* Track Align correction in force, ms */
     double map_fps;
-    void *xsim;             /* the transport stage, seeded with the state of
-                               the playing one when the recording began */
+    void *seed;             /* the playing transport state when the recording
+                               began (vj_perform_wav_seed_*) */
 } mux_request_t;
 
 typedef struct
@@ -196,11 +198,28 @@ static struct
     long video_anchor;
     long wav_anchor_ms;
     long corr_ms;
-    void *xsim;             /* see mux_request_t */
+    void *seed;             /* see mux_request_t */
     int last_reseat;        /* re-seat and arm counters at the last frame */
     int last_arm;
     long long last_tick;    /* cursor moves at the last frame */
 } mux_cap;
+
+/* recorded frames captured so far, read by the audio thread when it takes
+   the transport state (vj_audio_mux_captured_frames) */
+static volatile long mux_cap_frames = 0;
+
+static void mux_cap_drop_seed(void)
+{
+    vj_perform_wav_seed_free(mux_cap.seed);
+    mux_cap.seed = NULL;
+}
+
+static void mux_cap_drop_map(void);
+
+long vj_audio_mux_captured_frames(void)
+{
+    return atomic_load_long(&mux_cap_frames);
+}
 
 /* the engine's re-seat and arm counters, read on the producer thread just
    before it reads the frame it renders (vj_audio_mux_note_transport) */
@@ -716,22 +735,27 @@ static long long mux_map_frame_late(const mux_request_t *rq, long n, int *seat, 
 {
     *late = 0;
     if(n < rq->map_len) {
-        const int e = rq->map[2 * n];
+        const int e = rq->map[MUX_MAP_INTS * n];
         *seat = (e & MUX_MAP_SEAT) ? 1 : 0;
         if(*seat)
             *late = (e & MUX_MAP_LATE) >> MUX_MAP_LATE_SHIFT;
         return (long long)(e & MUX_MAP_FRAME);
     }
     *seat = 0;
-    return (long long)(rq->map[2 * (rq->map_len - 1)] & MUX_MAP_FRAME) + (n - rq->map_len + 1);
+    return (long long)(rq->map[MUX_MAP_INTS * (rq->map_len - 1)] & MUX_MAP_FRAME) + (n - rq->map_len + 1);
 }
 
-/* the transport word of output frame n (past the map: the last one) */
-static unsigned int mux_map_xport(const mux_request_t *rq, long n)
+/* the transport word and runtime rate of output frame n (past the map:
+   the last one) */
+static unsigned int mux_map_xport(const mux_request_t *rq, long n, double *rate)
 {
+    float r;
+
     if(n >= rq->map_len)
         n = rq->map_len - 1;
-    return (unsigned int)rq->map[2 * n + 1];
+    memcpy(&r, &rq->map[MUX_MAP_INTS * n + 2], sizeof(r));
+    *rate = (double)r;
+    return (unsigned int)rq->map[MUX_MAP_INTS * n + 1];
 }
 
 static long long mux_map_frame(const mux_request_t *rq, long n, int *seat)
@@ -786,6 +810,7 @@ static int mux_run(mux_job_t *job)
     long seats = 0;
     long lates = 0;
     void *xsim = NULL;      /* the engine's transport stage, offline */
+    long seed_frame = 0;    /* the first frame it renders */
     float *wbuf = NULL;
     int16_t *fresh16 = NULL;
     int16_t *shaped16 = NULL;
@@ -963,17 +988,35 @@ static int mux_run(mux_job_t *job)
         wbuf = (float*)vj_malloc((size_t)spf_max * (size_t)chans * sizeof(float));
         fresh16 = (int16_t*)vj_malloc((size_t)spf_max * (size_t)chans * sizeof(int16_t));
         shaped16 = (int16_t*)vj_malloc((size_t)spf_max * (size_t)chans * sizeof(int16_t));
-        if(job->rq.xsim && vj_perform_wav_transport_format(job->rq.xsim, (int)rate, chans * 2)) {
-            double lag = 0.0;
-            int cut = 0;
-            xsim = job->rq.xsim;
-            job->rq.xsim = NULL;
-            vj_perform_wav_transport_seed_info(xsim, &lag, &cut);
-            veejay_msg(VEEJAY_MSG_DEBUG, "%s the transport starts as it played: the cursor %.2f s behind the newest audio%s",
-                       MUX_LOG, lag, cut ? ", its history cut to the last minute" : "");
+        int seeded = 0;
+        int cut = 0;
+        double lag = 0.0;
+        long first_wav = -1;
+
+        for(long n = 0; n < job->rq.map_len && first_wav < 0; n++) {
+            int seat_flag = 0;
+            if(mux_map_frame(&job->rq, n, &seat_flag) >= (long long)job->rq.video_anchor)
+                first_wav = n;
         }
-        else
-            xsim = vj_perform_wav_transport_new((int)rate, chans, chans * 2, fps);
+        /* the state was taken at the audio block of a recorded frame: frames
+           before it keep their recorded audio. A state taken after the WAV
+           was heard is not used. */
+        seed_frame = vj_perform_wav_seed_frame(job->rq.seed);
+        if(seed_frame < 0 || seed_frame >= frames || (first_wav >= 0 && seed_frame > first_wav + 2))
+            seed_frame = -1;
+        xsim = vj_perform_wav_transport_new((int)rate, chans, chans * 2, fps,
+                                            seed_frame >= 0 ? job->rq.seed : NULL, &seeded, &lag, &cut);
+        if(xsim && seeded == 1)
+            veejay_msg(VEEJAY_MSG_INFO, "%s the transport continues as it played from frame %ld: its cursor %.2f s "
+                       "behind the newest audio%s", MUX_LOG, seed_frame, lag,
+                       cut ? ", the oldest history it reads was gone" : "");
+        else if(xsim && job->rq.seed)
+            veejay_msg(VEEJAY_MSG_INFO, "%s the transport starts afresh: its state as it played %s", MUX_LOG,
+                       seed_frame < 0 ? "was not taken in time" :
+                       seeded == -1 ? "was at the JACK rate, not at the rate of the recording's audio" :
+                       "read history that was cleared or overwritten since");
+        if(seeded != 1)
+            seed_frame = 0;
         if(!wbuf || !fresh16 || !shaped16 || !xsim) {
             veejay_msg(VEEJAY_MSG_ERROR, "%s out of memory", MUX_LOG);
             goto done;
@@ -1065,6 +1108,9 @@ static int mux_run(mux_job_t *job)
         else {
             use_wav = (n >= job->rq.keep_frames);
         }
+        /* frames before the transport state was taken keep their audio */
+        if(xsim && n < seed_frame)
+            use_wav = 0;
         use_orig = has_orig && (!use_wav || job->rq.mode == VJ_AUDIO_MUX_MODE_MIX);
 
         if(mux_cancelled()) {
@@ -1150,7 +1196,7 @@ static int mux_run(mux_job_t *job)
 
         /* with the transport stage every frame passes it, as the route's
            stream passes it live, silent before the WAV is heard */
-        if(use_wav || xsim) {
+        if(use_wav || (xsim && n >= seed_frame)) {
             float in[VJ_AUDIO_WAV_MAX_CHANNELS];
             float wv[VJ_AUDIO_WAV_MAX_CHANNELS];
             float *acc = xsim ? wbuf : mix;
@@ -1186,29 +1232,33 @@ static int mux_run(mux_job_t *job)
             }
 
             if(xsim && ns > 0) {
-                const unsigned int x = mux_map_xport(&job->rq, n);
-                const int smode = MUX_XPORT_MODE(x);
-                const int16_t *res = fresh16;
+                double xrate = 1.0;
+                const unsigned int x = mux_map_xport(&job->rq, n, &xrate);
+                const int speed = MUX_XPORT_SPEED(x);
+                const int sfd = MUX_XPORT_SFD(x);
+                int stage;
 
                 for(int i = 0; i < ns * chans; i++)
                     fresh16[i] = mux_to_s16(wbuf[i]);
 
-                /* the modes whose stream passes the stage live */
-                if(smode == VJ_AUDIO_SYNC_MODE_MONITOR ||
-                   smode == VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY ||
-                   smode == VJ_AUDIO_SYNC_MODE_TRACK_ALIGN) {
-                    const int speed = MUX_XPORT_SPEED(x);
-                    const int sfd = MUX_XPORT_SFD(x);
-                    vj_perform_wav_transport_block(xsim, (uint8_t*)shaped16, (const uint8_t*)fresh16, ns,
-                                                   chans * 2, smode, speed, sfd, MUX_XPORT_RATE(x),
-                                                   (int)job->fallback_rate);
-                    res = shaped16;
-                    if(use_wav && (speed != 1 || sfd > 1))
-                        shaped++;
-                }
+                /* the stream passes the stage as it does live; where the
+                   stage returns it unchanged the float samples are kept */
+                stage = vj_perform_wav_transport_block(xsim, (uint8_t*)shaped16, (const uint8_t*)fresh16, ns,
+                                                       chans * 2, MUX_XPORT_MODE(x), MUX_XPORT_RESET(x),
+                                                       speed, sfd, xrate, (int)rate) > 0 &&
+                        memcmp(shaped16, fresh16, (size_t)ns * (size_t)chans * sizeof(int16_t)) != 0;
 
-                for(int i = 0; i < ns * chans && use_wav; i++)
-                    mix[i] += (float)res[i] / 32768.0f;
+                if(use_wav) {
+                    if(stage) {
+                        for(int i = 0; i < ns * chans; i++)
+                            mix[i] += (float)shaped16[i] / 32768.0f;
+                        shaped++;
+                    }
+                    else {
+                        for(int i = 0; i < ns * chans; i++)
+                            mix[i] += wbuf[i];
+                    }
+                }
             }
         }
 
@@ -1311,7 +1361,7 @@ static void mux_job_free(mux_job_t *job)
     if(job->soft)
         vj_el_free(job->soft);
     free(job->rq.map);
-    vj_perform_wav_transport_free(job->rq.xsim);
+    vj_perform_wav_seed_free(job->rq.seed);
     free(job);
 }
 
@@ -1451,7 +1501,7 @@ static int mux_begin_job(veejay_t *info, mux_request_t *rq, int derive)
 
     job->rq = *rq;
     rq->map = NULL;
-    rq->xsim = NULL;
+    rq->seed = NULL;
     job->soft = mux_soft_clone_range(el, start, end);
     if(!job->soft) {
         mux_job_free(job);
@@ -1503,8 +1553,8 @@ static int mux_begin(veejay_t *info, mux_request_t *rq, int derive)
 
     free(rq->map);
     rq->map = NULL;
-    vj_perform_wav_transport_free(rq->xsim);
-    rq->xsim = NULL;
+    vj_perform_wav_seed_free(rq->seed);
+    rq->seed = NULL;
     return ok;
 }
 
@@ -1586,10 +1636,7 @@ void vj_audio_mux_set_auto(int on)
     atomic_store_int(&mux_auto, on ? 1 : 0);
     if(!on) {
         mux_cap.active = 0;
-        free(mux_cap.map);
-        mux_cap.map = NULL;
-        mux_cap.map_len = 0;
-        mux_cap.map_cap = 0;
+        mux_cap_drop_map();
     }
     veejay_msg(VEEJAY_MSG_INFO, "%s automatic mux of recordings with their WAV %s",
                MUX_LOG, on ? "enabled" : "disabled");
@@ -1664,6 +1711,7 @@ static void mux_capture_first(veejay_t *info, int sample_id)
     double fps;
 
     mux_cap.active = 0;
+    mux_cap_drop_seed();
 
     if(!sample_get_audio_sync_profile(sample_id, &source, &profile, &smode, &video_anchor,
                                       &wav_anchor_ms, &delta, &confidence) ||
@@ -1699,13 +1747,12 @@ static void mux_capture_first(veejay_t *info, int sample_id)
     mux_cap.last_arm = mux_note_arm;
     mux_cap.last_tick = mux_note_tick;
 
-    /* the audio thread copies its transport state at its next block */
-    vj_perform_wav_transport_free(mux_cap.xsim);
-    mux_cap.xsim = NULL;
-    if(el->has_audio && el->audio_rate > 0 && el->audio_chans > 0 && el->audio_chans <= 2 &&
-       el->audio_bps == el->audio_chans * 2) {
-        mux_cap.xsim = vj_perform_wav_transport_new((int)el->audio_rate, el->audio_chans, el->audio_bps, fps);
-        vj_perform_wav_transport_seed(mux_cap.xsim);
+    /* the audio thread takes its transport state at its next block */
+    mux_cap_drop_seed();
+    atomic_store_long(&mux_cap_frames, 0);
+    if(el->has_audio && el->audio_chans > 0 && el->audio_chans <= 2) {
+        mux_cap.seed = vj_perform_wav_seed_new(el->audio_chans);
+        vj_perform_wav_seed_request(mux_cap.seed);
     }
     mux_cap.active = 1;
 }
@@ -1713,20 +1760,24 @@ static void mux_capture_first(veejay_t *info, int sample_id)
 /* the inputs the audio thread shapes a WAV route's stream with
    (vj_perform_queue_audio_chunk_ext): speed, frame repeat, runtime rate and
    the engine's sync mode while it plays a WAV */
-static unsigned int mux_capture_xport(veejay_t *info)
+static unsigned int mux_capture_xport(veejay_t *info, float *rate_out)
 {
     int speed = 1;
     int sfd = 1;
     double rate = 1.0;
     int smode = 0;
-    int rq8;
+    int reset = 0;
 
     vj_perform_audio_transport_inputs(info, &speed, &sfd, &rate);
 #ifdef HAVE_JACK
-    if(vj_audio_sync_is_enabled(&info->settings->audio_sync) &&
-       atomic_load_int(&info->settings->audio_sync.source) == VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
+    if(vj_audio_sync_is_enabled(&info->settings->audio_sync)) {
         smode = atomic_load_int(&info->settings->audio_sync.mode);
+        reset = atomic_load_int(&info->settings->audio_sync.reset_seq);
+        if(atomic_load_int(&info->settings->audio_sync.source) != VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
+            smode = VJ_WAV_TRANSPORT_OTHER_SOURCE;
+    }
 #endif
+    *rate_out = (float)rate;
     if(speed < -127)
         speed = -127;
     else if(speed > 127)
@@ -1735,14 +1786,9 @@ static unsigned int mux_capture_xport(veejay_t *info)
         sfd = 1;
     else if(sfd > 255)
         sfd = 255;
-    rq8 = (int)(rate * 256.0 + 0.5);
-    if(rq8 < 1)
-        rq8 = 1;
-    else if(rq8 > 0xfff)
-        rq8 = 0xfff;
     if(smode < 0 || smode > 0xf)
         smode = 0;
-    return MUX_XPORT(speed, sfd, rq8, smode);
+    return MUX_XPORT(speed, sfd, smode, reset);
 }
 
 /* the source frame this recorded frame showed; the WAV re-seats there when
@@ -1754,7 +1800,7 @@ static void mux_capture_map(veejay_t *info, int sample_id)
 
     if(mux_cap.map_len >= mux_cap.map_cap) {
         long ncap = mux_cap.map_cap > 0 ? mux_cap.map_cap * 2 : 4096;
-        int *nm = (int*)realloc(mux_cap.map, (size_t)ncap * 2 * sizeof(int));
+        int *nm = (int*)realloc(mux_cap.map, (size_t)ncap * MUX_MAP_INTS * sizeof(int));
         if(!nm) {
             veejay_msg(VEEJAY_MSG_ERROR, "%s out of memory; the recording of sample %d will not be muxed",
                        MUX_LOG, sample_id);
@@ -1795,9 +1841,15 @@ static void mux_capture_map(veejay_t *info, int sample_id)
     mux_cap.last_reseat = mux_note_reseat;
     mux_cap.last_arm = mux_note_arm;
     mux_cap.last_tick = mux_note_tick;
-    mux_cap.map[2 * mux_cap.map_len] = entry;
-    mux_cap.map[2 * mux_cap.map_len + 1] = (int)mux_capture_xport(info);
+    {
+        float rate = 1.0f;
+        int *m = mux_cap.map + (size_t)MUX_MAP_INTS * (size_t)mux_cap.map_len;
+        m[0] = entry;
+        m[1] = (int)mux_capture_xport(info, &rate);
+        memcpy(&m[2], &rate, sizeof(rate));
+    }
     mux_cap.map_len++;
+    atomic_store_long(&mux_cap_frames, mux_cap.map_len);
 }
 
 void vj_audio_mux_note_transport(veejay_t *info)
@@ -1836,6 +1888,7 @@ void vj_audio_mux_record_frame(veejay_t *info, int sample_id)
     /* a sequence recording mixes samples: not muxed */
     if(info->seq && info->seq->active && info->seq->rec_id > 0) {
         mux_cap.active = 0;
+        mux_cap_drop_seed();
         return;
     }
 
@@ -1892,8 +1945,7 @@ static void mux_cap_drop_map(void)
     mux_cap.map = NULL;
     mux_cap.map_len = 0;
     mux_cap.map_cap = 0;
-    vj_perform_wav_transport_free(mux_cap.xsim);
-    mux_cap.xsim = NULL;
+    mux_cap_drop_seed();
 }
 
 void vj_audio_mux_record_committed(veejay_t *info, int sample_id, int new_sample_id)
@@ -1957,29 +2009,30 @@ void vj_audio_mux_record_committed(veejay_t *info, int sample_id, int new_sample
         rq.corr_ms = mux_cap.corr_ms;
         rq.map_fps = mux_cap.fps;
         mux_cap.map = NULL;
-        if(mux_cap.xsim && vj_perform_wav_transport_unseed(mux_cap.xsim)) {
+        if(mux_cap.seed && vj_perform_wav_seed_withdraw(mux_cap.seed)) {
             /* a cursor that runs backwards reads history from before the
-               recording, as far back as the recording is long */
+               recording, as far back as the recording is long; the mux
+               worker copies it */
             for(long n = 0; n < rq.map_len; n++) {
-                if(MUX_XPORT_SPEED((unsigned int)rq.map[2 * n + 1]) < 0) {
-                    vj_perform_wav_transport_extend(mux_cap.xsim, info,
-                                                    (double)rq.map_len / mux_cap.fps + 2.0);
+                if(MUX_XPORT_SPEED((unsigned int)rq.map[MUX_MAP_INTS * n + 1]) < 0) {
+                    vj_perform_wav_seed_reach_back(mux_cap.seed, (double)rq.map_len / mux_cap.fps + 2.0);
                     break;
                 }
             }
-            rq.xsim = mux_cap.xsim;
-            mux_cap.xsim = NULL;
+            rq.seed = mux_cap.seed;
+            mux_cap.seed = NULL;
         }
     }
     mux_cap_drop_map();
     mux_queue[mux_queue_len++] = rq;
+
 }
 
 void vj_audio_mux_shutdown(void)
 {
     for(int i = 0; i < mux_queue_len; i++) {
         free(mux_queue[i].map);
-        vj_perform_wav_transport_free(mux_queue[i].xsim);
+        vj_perform_wav_seed_free(mux_queue[i].seed);
     }
     mux_queue_len = 0;
     mux_cap.active = 0;
