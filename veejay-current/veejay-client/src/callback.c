@@ -1874,13 +1874,14 @@ static int audio_sync_non_jack_master_from_status(void)
                                             : VJ_RECORD_AUDIO_SOURCE_ORIGINAL;
 }
 
+/* VIMS_AUDIO_TOGGLE_MUTE takes the state itself; the status may not show
+ * a mute sent a moment ago, so the state is always sent */
 static void audio_output_apply_audible(int record_source)
 {
     const int mute = (record_source == VJ_RECORD_AUDIO_SOURCE_SILENCE) ? 1 : 0;
 
     audio_sync_last_non_jack_master = record_source;
-    if((info->status_tokens[AUDIO_MUTED] ? 1 : 0) != mute)
-        multi_vims(VIMS_AUDIO_TOGGLE_MUTE, "%d", mute);
+    multi_vims(VIMS_AUDIO_TOGGLE_MUTE, "%d", mute);
 }
 
 static int audio_sync_get_combo_active(int widget_id, int fallback)
@@ -2401,6 +2402,8 @@ static void sample_audio_sync_update_ui_sensitivity(void)
 
 static gint64 sample_audio_sync_ui_hold_until = 0;
 static guint sample_audio_sync_anchor_timer = 0;
+/* the WAV time the anchor spin itself sent last, -1 = none */
+static int sample_audio_sync_spin_sent_ms = -1;
 
 static void sample_audio_sync_hold_ui(void)
 {
@@ -2628,6 +2631,7 @@ static gboolean sample_audio_sync_anchor_commit(gpointer data)
         return G_SOURCE_REMOVE;
 
     wav_anchor_ms = MAX(0, audio_sync_named_spin_int("sample_audio_sync_wav_anchor_ms", 0));
+    sample_audio_sync_spin_sent_ms = wav_anchor_ms;
 
     if(info->status_tokens[SAMPLE_AUDIO_SYNC_SOURCE] == SAMPLE_AUDIO_SYNC_SOURCE_WAV &&
        info->status_tokens[SAMPLE_AUDIO_SYNC_MODE] != SAMPLE_AUDIO_SYNC_OFF &&
@@ -3141,17 +3145,19 @@ void on_audio_input_selector_combo_changed(GtkWidget *widget, gpointer user_data
                    audio_sync_mode_name(audio_sync_mode_from_ui()));
             break;
 
-        case AUDIO_MASTER_WAV:
+        case AUDIO_MASTER_WAV: {
+            /* what to go back to, from before anything is sent */
+            const int fallback = audio_sync_non_jack_master_from_status();
             audio_mixer_update_crossfade_sensitivity();
-            audio_output_apply_audible(VJ_RECORD_AUDIO_SOURCE_ORIGINAL);
             if(audio_sync_mode_from_ui() == 0)
                 audio_sync_set_mode_combo_guarded(VJ_AUDIO_SYNC_MODE_MONITOR);
             if(audio_input_selector_use_external_playback(1, 1)) {
+                /* the WAV plays: unmute only now */
+                audio_output_apply_audible(VJ_RECORD_AUDIO_SOURCE_ORIGINAL);
                 vj_msg(VEEJAY_MSG_INFO, "Audio source / sync provider: WAV file, mode: %s%s",
                        audio_sync_mode_name(audio_sync_mode_from_ui()),
                        audio_sync_loop_from_ui() ? " (loop)" : "");
             } else {
-                int fallback = audio_sync_non_jack_master_from_status();
                 audio_input_selector_set_guarded(audio_input_selector_active_from_record_source(fallback));
                 audio_sync_deactivate_playback();
                 audio_output_apply_audible(fallback);
@@ -3160,6 +3166,7 @@ void on_audio_input_selector_combo_changed(GtkWidget *widget, gpointer user_data
                        audio_sync_master_track_name(fallback));
             }
             break;
+        }
 
         default:
             break;

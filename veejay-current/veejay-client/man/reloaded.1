@@ -718,11 +718,13 @@ bar reports source, destination, operator, and completion percentage. While Bus
 B is on air, switch back to Bus A before assigning another Bus B source.
 .SS AUDIO FOLLOWS PROGRAM
 When enabled, the instance on air is unmuted and every other instance is
-muted, again at each program change. The on-air instance is the one the
+muted, again at each program change. An instance whose mute is changed
+elsewhere is set back within a few seconds. The on-air instance is the one the
 project master shows; during a transition the audio changes over at the
 transition's midpoint. While enabled the per-track mute buttons are disabled.
 Disabling it gives every instance back the mute it had when it was enabled or
-first seen.
+first seen; an instance that disconnects and reconnects in between keeps that
+mute, recognized by its host and port.
 .SS DRIFT LOCK
 Drift Lock preserves each follower's relative phase against the project-master
 clock. Small accumulated timing errors are nudged without forcing all sources

@@ -6613,35 +6613,6 @@ static GtkWidget *record_audio_source_widget_for_local(int source, int stream_pa
     }
 }
 
-static int audio_input_selector_active_from_record_source_local(int source)
-{
-    switch(source) {
-        case VJ_RECORD_AUDIO_SOURCE_BEAT_JACK:
-            return (info->status_tokens[AUDIO_SYNC_SOURCE] == VJ_AUDIO_SYNC_SOURCE_WAV_FILE) ? 2 : 1;
-        case VJ_RECORD_AUDIO_SOURCE_SILENCE:
-            return 3;
-        case VJ_RECORD_AUDIO_SOURCE_AUTO:
-        case VJ_RECORD_AUDIO_SOURCE_ORIGINAL:
-        default:
-            return 0;
-    }
-}
-
-static void audio_input_selector_set_from_record_source_local(int source)
-{
-    GtkWidget *w = widget_cache[WIDGET_AUDIO_INPUT_SELECTOR_COMBO];
-    int active;
-
-    if(!w)
-        return;
-    if(!GTK_IS_COMBO_BOX(w))
-        return;
-
-    active = audio_input_selector_active_from_record_source_local(source);
-    if(gtk_combo_box_get_active(GTK_COMBO_BOX(w)) != active)
-        gtk_combo_box_set_active(GTK_COMBO_BOX(w), active);
-}
-
 static int cali_stream_type_can_capture(int type)
 {
     return type == STREAM_VIDEO4LINUX || type == STREAM_VLOOP;
@@ -6742,7 +6713,6 @@ static void record_audio_source_sync_groups(int source)
 
     record_audio_source_set_radio_local(record_audio_source_widget_for_local(source, 0), 1);
     record_audio_source_set_radio_local(record_audio_source_widget_for_local(source, 1), 1);
-    audio_input_selector_set_from_record_source_local(source);
 
     info->status_lock = old_lock;
 }
@@ -19707,6 +19677,26 @@ static void sample_audio_sync_status_set_spin(const char *name, int value)
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), (gdouble)value);
 }
 
+/* a focused anchor spin takes the engine's value unless the engine is
+ * catching up with what the spin sent, or digits are being typed */
+static int sample_audio_sync_spin_follows_engine(GtkWidget *spin, int engine_ms)
+{
+    const char *text;
+    char *end = NULL;
+    long typed;
+
+    if(!GTK_IS_SPIN_BUTTON(spin))
+        return 0;
+    if(engine_ms == sample_audio_sync_spin_sent_ms)
+        return 0;
+    text = gtk_entry_get_text(GTK_ENTRY(spin));
+    typed = strtol(text ? text : "", &end, 10);
+    if(!end || end == text || *end != '\0' ||
+       typed != gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spin)))
+        return 0;
+    return 1;
+}
+
 static void sample_audio_sync_status_set_sensitive(const char *name, int sensitive)
 {
     GtkWidget *w = sample_audio_sync_named_widget(name);
@@ -19932,9 +19922,13 @@ static void sample_audio_sync_status_sync_controls(int *history, int force)
                                        CLAMP(SAS_CUR(SAMPLE_AUDIO_SYNC_PROFILE), 0, 4));
     sample_audio_sync_status_set_combo("sample_audio_sync_mode_combo",
                                        sample_audio_sync_status_mode_combo_from_mode(SAS_CUR(SAMPLE_AUDIO_SYNC_MODE)));
-    /* leave the WAV time alone while it is being typed in */
+    /* leave the WAV time alone while it is being typed in; a focused spin
+     * still follows an anchor the engine changed for another reason */
     spin = sample_audio_sync_named_widget("sample_audio_sync_wav_anchor_ms");
-    if(sample_context_changed || !spin || !gtk_widget_has_focus(spin))
+    if(sample_context_changed)
+        sample_audio_sync_spin_sent_ms = -1;
+    if(sample_context_changed || !spin || !gtk_widget_has_focus(spin) ||
+       sample_audio_sync_spin_follows_engine(spin, MAX(0, SAS_CUR(SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS))))
         sample_audio_sync_status_set_spin("sample_audio_sync_wav_anchor_ms",
                                           MAX(0, SAS_CUR(SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS)));
 
@@ -21426,6 +21420,22 @@ static void audio_mux_auto_note_user_change(void)
     audio_mux_auto_hold_until = g_get_monotonic_time() + AUDIO_MUX_AUTO_HOLD_USEC;
 }
 
+static void audio_mux_announce_result(int result)
+{
+    char text[128];
+
+    if(result > 0) {
+        vj_msg(VEEJAY_MSG_INFO, "Muxed clip added as sample %d", result);
+        snprintf(text, sizeof(text), "Muxed clip added as sample %d.", result);
+        audio_mux_status_text(text);
+        info->uc.reload_hint[HINT_SLIST] = 1;
+    }
+    else if(result == -1) {
+        vj_msg(VEEJAY_MSG_ERROR, "Muxing the WAV into a new clip failed; see the veejay log");
+        audio_mux_status_text("The last mux failed; see the veejay log.");
+    }
+}
+
 static void audio_mux_sync_from_status(int force)
 {
     const int *t = info->status_tokens;
@@ -21436,7 +21446,6 @@ static void audio_mux_sync_from_status(int force)
     const int was_running = audio_mux_progress_seen >= 0;
     int running;
     GtkWidget *toggle;
-    char text[128];
 
     if((advertised | (auto_advertised << 1)) != audio_mux_advertised_seen) {
         audio_mux_advertised_seen = advertised | (auto_advertised << 1);
@@ -21464,25 +21473,17 @@ static void audio_mux_sync_from_status(int force)
             audio_mux_result_seen = result;
             audio_mux_requested_us = 0;
             audio_mux_finish_wait = 0;
-            if(result > 0) {
-                vj_msg(VEEJAY_MSG_INFO, "Muxed clip added as sample %d", result);
-                snprintf(text, sizeof(text), "Muxed clip added as sample %d.", result);
-                audio_mux_status_text(text);
-                info->uc.reload_hint[HINT_SLIST] = 1;
-            }
-            else if(result == -1) {
-                vj_msg(VEEJAY_MSG_ERROR, "Muxing the WAV into a new clip failed; see the veejay log");
-                audio_mux_status_text("The last mux failed; see the veejay log.");
-            }
+            audio_mux_announce_result(result);
         }
         else if(was_running && progress < 0) {
             /* the result may follow the end of the progress a status later */
             audio_mux_finish_wait = 3;
         }
-        else if(audio_mux_finish_wait > 0 && --audio_mux_finish_wait == 0 && result == -1) {
-            /* a second failure in a row leaves the result token unchanged */
-            vj_msg(VEEJAY_MSG_ERROR, "Muxing the WAV into a new clip failed; see the veejay log");
-            audio_mux_status_text("The last mux failed; see the veejay log.");
+        else if(audio_mux_finish_wait > 0 && --audio_mux_finish_wait == 0) {
+            /* a mux ending like the one before it (a second failure, or a
+             * new clip that got the same sample id) leaves the result
+             * token unchanged */
+            audio_mux_announce_result(result);
         }
     }
     audio_mux_progress_seen = progress;

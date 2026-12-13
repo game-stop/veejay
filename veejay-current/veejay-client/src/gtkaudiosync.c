@@ -38,6 +38,10 @@
 #define AS_PEAKS_CHECK_MS    120
 #define AS_REREQUEST_USEC   8000000
 #define AS_MAX_BUCKETS      4096
+/* a lane the source could not serve is asked again after this long,
+ * doubling up to the maximum */
+#define AS_UNAVAIL_RETRY_MIN_MS  2000
+#define AS_UNAVAIL_RETRY_MAX_MS 30000
 #define AS_LEVEL_OVERVIEW      0
 #define AS_LEVEL_DETAIL        1
 
@@ -75,6 +79,8 @@ typedef struct {
     gint req_to;
     gint req_buckets;
     gint64 req_time;
+    gint64 unavail_until;   /* UNAVAILABLE: when to ask again */
+    gint unavail_backoff_ms;
 } AsLane;
 
 typedef struct {
@@ -161,6 +167,7 @@ struct _GvrAudioSync {
     gint layer_h;
 
     guint peaks_check_id;
+    gint64 peaks_check_due;
     AsColors colors;
     gdouble device_scale;   /* of the surface drawn to last */
 };
@@ -425,6 +432,8 @@ static void as_lane_reset(AsLane *lane)
     lane->status = GVR_AUDIO_SYNC_PEAKS_NONE;
     lane->req_from = lane->req_to = lane->req_buckets = 0;
     lane->req_time = 0;
+    lane->unavail_until = 0;
+    lane->unavail_backoff_ms = 0;
 }
 
 static gboolean as_lane_has_data(const AsLane *lane)
@@ -541,7 +550,8 @@ static void as_request(GvrAudioSync *as, gint lane_id, gint from, gint to, gint 
     AsLane *lane = &as->lanes[lane_id];
     const gint64 now = g_get_monotonic_time();
 
-    if(to <= from || buckets <= 0)
+    /* frame ranges are inclusive: a one frame sample asks for from == to */
+    if(to < from || (to == from && lane_id != GVR_AUDIO_SYNC_LANE_ORIGINAL) || buckets <= 0)
         return;
     if(lane->req_from == from && lane->req_to == to && lane->req_buckets == buckets &&
        now - lane->req_time < AS_REREQUEST_USEC)
@@ -569,6 +579,19 @@ static gboolean as_level_covers(const AsLevel *lv, gdouble lo, gdouble hi, gdoub
     return lv->n / MAX(1e-9, lv->end - lv->from) >= density;
 }
 
+/* the finest density one request can bring for a span: px_per_unit,
+ * unless the bucket limit caps it */
+static gdouble as_reachable_density(gdouble span, gdouble px_per_unit)
+{
+    return MIN(px_per_unit, (gdouble) AS_MAX_BUCKETS / MAX(1e-9, span));
+}
+
+/* FALSE while an UNAVAILABLE lane waits for its next attempt */
+static gboolean as_lane_may_ask(const AsLane *lane, gint64 now)
+{
+    return lane->status != GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE || now >= lane->unavail_until;
+}
+
 static void as_check_lane(GvrAudioSync *as, gint lane_id, gdouble px_per_frame)
 {
     AsLane *lane = &as->lanes[lane_id];
@@ -576,11 +599,11 @@ static void as_check_lane(GvrAudioSync *as, gint lane_id, gdouble px_per_frame)
     const gdouble px_per_unit = MIN(frames ? px_per_frame : px_per_frame / as_ms_per_frame(as),
                                     lane->max_density);
     gdouble ext_lo = 0.0, ext_hi = 0.0;
-    gdouble vis_lo, vis_hi, span;
+    gdouble vis_lo, vis_hi, span, need, margin;
     gint ov_buckets;
     const AsLevel *ov = &lane->level[AS_LEVEL_OVERVIEW];
 
-    if(lane->status == GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE)
+    if(!as_lane_may_ask(lane, g_get_monotonic_time()))
         return;
 
     if(frames) {
@@ -599,8 +622,9 @@ static void as_check_lane(GvrAudioSync *as, gint lane_id, gdouble px_per_frame)
             vis_lo = MAX(0.0, vis_lo);
             if(vis_hi <= vis_lo)
                 return;
-            if(!as_level_covers(&lane->level[AS_LEVEL_DETAIL], vis_lo, vis_hi, px_per_unit * 0.75) &&
-               !as_level_covers(ov, vis_lo, vis_hi, px_per_unit * 0.75))
+            need = as_reachable_density(vis_hi - vis_lo, px_per_unit) * 0.75;
+            if(!as_level_covers(&lane->level[AS_LEVEL_DETAIL], vis_lo, vis_hi, need) &&
+               !as_level_covers(ov, vis_lo, vis_hi, need))
                 as_request(as, lane_id, (gint) floor(vis_lo), (gint) ceil(vis_hi),
                            CLAMP((gint) ceil((vis_hi - vis_lo) * px_per_unit), 64, AS_MAX_BUCKETS));
             return;
@@ -621,23 +645,69 @@ static void as_check_lane(GvrAudioSync *as, gint lane_id, gdouble px_per_frame)
     vis_hi = MIN(vis_hi, ext_hi);
     if(vis_hi <= vis_lo)
         return;
-    if(as_level_covers(ov, vis_lo, vis_hi, px_per_unit * 0.75) ||
-       as_level_covers(&lane->level[AS_LEVEL_DETAIL], vis_lo, vis_hi, px_per_unit * 0.75))
+    span = vis_hi - vis_lo;
+    need = as_reachable_density(span, px_per_unit) * 0.75;
+    if(as_level_covers(ov, vis_lo, vis_hi, need) ||
+       as_level_covers(&lane->level[AS_LEVEL_DETAIL], vis_lo, vis_hi, need))
         return;
-    if(ov->n >= AS_MAX_BUCKETS && (ov->end - ov->from) <= (vis_hi - vis_lo) * 1.01)
+    if(ov->n >= AS_MAX_BUCKETS && (ov->end - ov->from) <= span * 1.01)
         return;
     if(ov->n / MAX(1e-9, ov->end - ov->from) >= lane->max_density * 0.98)
         return;
 
-    span = vis_hi - vis_lo;
-    vis_lo = MAX(ext_lo, vis_lo - span * 0.5);
-    vis_hi = MIN(ext_hi, vis_hi + span * 0.5);
+    /* half a view either side for panning, less when the bucket limit
+     * would otherwise thin out the visible part */
+    margin = MIN(span * 0.5, MAX(0.0, ((gdouble) AS_MAX_BUCKETS / MAX(1e-9, px_per_unit) - span) * 0.5));
+    vis_lo = MAX(ext_lo, vis_lo - margin);
+    vis_hi = MIN(ext_hi, vis_hi + margin);
     {
         const gint buckets = CLAMP((gint) ceil((vis_hi - vis_lo) * px_per_unit), 64, AS_MAX_BUCKETS);
         const gint from = (gint) floor(vis_lo);
-        const gint to = frames ? MAX(from + 1, (gint) ceil(vis_hi) - 1) : (gint) ceil(vis_hi);
+        const gint to = frames ? MAX(from, (gint) ceil(vis_hi) - 1) : (gint) ceil(vis_hi);
         as_request(as, lane_id, from, to, buckets);
     }
+}
+
+static gboolean as_peaks_check(gpointer data);
+
+static gboolean as_peaks_checkable(GvrAudioSync *as)
+{
+    /* a hidden page asks for nothing; mapping it checks again */
+    return gtk_widget_get_mapped(GTK_WIDGET(as));
+}
+
+static void as_cancel_peaks_check(GvrAudioSync *as)
+{
+    if(as->peaks_check_id) {
+        g_source_remove(as->peaks_check_id);
+        as->peaks_check_id = 0;
+    }
+}
+
+/* a check no later than due; an earlier pending check is kept */
+static void as_schedule_peaks_check_at(GvrAudioSync *as, gint64 due)
+{
+    const gint64 now = g_get_monotonic_time();
+
+    if(!as_peaks_checkable(as)) {
+        as_cancel_peaks_check(as);
+        return;
+    }
+    if(as->peaks_check_id) {
+        if(as->peaks_check_due <= due)
+            return;
+        g_source_remove(as->peaks_check_id);
+    }
+    as->peaks_check_due = due;
+    as->peaks_check_id = g_timeout_add((guint) CLAMP((due - now) / 1000, 0, AS_UNAVAIL_RETRY_MAX_MS),
+                                       as_peaks_check, as);
+}
+
+/* settles for AS_PEAKS_CHECK_MS after the last call */
+static void as_schedule_peaks_check(GvrAudioSync *as)
+{
+    as_cancel_peaks_check(as);
+    as_schedule_peaks_check_at(as, g_get_monotonic_time() + (gint64) AS_PEAKS_CHECK_MS * 1000);
 }
 
 static gboolean as_peaks_check(gpointer data)
@@ -648,19 +718,19 @@ static gboolean as_peaks_check(gpointer data)
     const gdouble px_per_frame = px / MAX(1e-6, as->view_hi - as->view_lo);
 
     as->peaks_check_id = 0;
-    if(!as->valid || as->st.sample_id <= 0)
+    if(!as->valid || as->st.sample_id <= 0 || !as_peaks_checkable(as))
         return G_SOURCE_REMOVE;
 
     as_check_lane(as, GVR_AUDIO_SYNC_LANE_ORIGINAL, px_per_frame);
     as_check_lane(as, GVR_AUDIO_SYNC_LANE_WAV, px_per_frame);
-    return G_SOURCE_REMOVE;
-}
 
-static void as_schedule_peaks_check(GvrAudioSync *as)
-{
-    if(as->peaks_check_id)
-        g_source_remove(as->peaks_check_id);
-    as->peaks_check_id = g_timeout_add(AS_PEAKS_CHECK_MS, as_peaks_check, as);
+    /* wake up for a lane that waits to be asked again */
+    for(gint i = 0; i < GVR_AUDIO_SYNC_LANES; i++) {
+        const AsLane *lane = &as->lanes[i];
+        if(lane->status == GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE && lane->unavail_until > g_get_monotonic_time())
+            as_schedule_peaks_check_at(as, lane->unavail_until);
+    }
+    return G_SOURCE_REMOVE;
 }
 
 void gvr_audio_sync_set_peaks(GvrAudioSync *as, gint lane_id, guint generation,
@@ -672,9 +742,11 @@ void gvr_audio_sync_set_peaks(GvrAudioSync *as, gint lane_id, guint generation,
     gdouble end;
     gint level = AS_LEVEL_DETAIL;
     gdouble peak = 0.0;
+    gboolean new_generation = FALSE;
 
     g_return_if_fail(GVR_IS_AUDIO_SYNC(as));
-    if(lane_id < 0 || lane_id >= GVR_AUDIO_SYNC_LANES || !peaks || n == 0 || to <= from)
+    if(lane_id < 0 || lane_id >= GVR_AUDIO_SYNC_LANES || !peaks || n == 0 || to < from ||
+       (to == from && lane_id != GVR_AUDIO_SYNC_LANE_ORIGINAL))
         return;
 
     lane = &as->lanes[lane_id];
@@ -682,6 +754,7 @@ void gvr_audio_sync_set_peaks(GvrAudioSync *as, gint lane_id, guint generation,
     if(lane->have_generation && lane->generation != generation) {
         as_level_free(&lane->level[0]);
         as_level_free(&lane->level[1]);
+        new_generation = TRUE;
     }
     lane->generation = generation;
     lane->have_generation = TRUE;
@@ -689,13 +762,13 @@ void gvr_audio_sync_set_peaks(GvrAudioSync *as, gint lane_id, guint generation,
     /* frame ranges are inclusive, millisecond ranges are not */
     end = (lane_id == GVR_AUDIO_SYNC_LANE_ORIGINAL) ? (gdouble) to + 1.0 : (gdouble) to;
 
+    /* without a known extent a reply is what was on screen: detail, so
+     * the overview of the whole lane is still asked for once the length
+     * is known */
     if(as_lane_extent(as, lane_id, &ext_lo, &ext_hi)) {
         const gdouble tol = (ext_hi - ext_lo) * 0.002 + 1.0;
         if((gdouble) from <= ext_lo + tol && end >= ext_hi - tol)
             level = AS_LEVEL_OVERVIEW;
-    }
-    else if(lane->level[AS_LEVEL_OVERVIEW].n == 0) {
-        level = AS_LEVEL_OVERVIEW;
     }
 
     lv = &lane->level[level];
@@ -720,7 +793,12 @@ void gvr_audio_sync_set_peaks(GvrAudioSync *as, gint lane_id, guint generation,
     }
 
     lane->status = GVR_AUDIO_SYNC_PEAKS_NONE;
-    lane->req_time = 0;
+    lane->unavail_until = 0;
+    lane->unavail_backoff_ms = 0;
+    /* the answer to the outstanding request keeps that request from going
+     * out again; anything else lets the next check ask afresh */
+    if(new_generation || from > lane->req_from || to < lane->req_to)
+        lane->req_time = 0;
     as_invalidate(as);
     as_schedule_peaks_check(as);
 }
@@ -752,11 +830,25 @@ void gvr_audio_sync_set_peaks_status(GvrAudioSync *as, gint lane_id, gint status
     if(lane_id < 0 || lane_id >= GVR_AUDIO_SYNC_LANES)
         return;
     lane = &as->lanes[lane_id];
+    if(status == GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE) {
+        /* ask again later, less often each time */
+        lane->unavail_backoff_ms = lane->unavail_backoff_ms > 0
+                                 ? MIN(AS_UNAVAIL_RETRY_MAX_MS, lane->unavail_backoff_ms * 2)
+                                 : AS_UNAVAIL_RETRY_MIN_MS;
+        lane->unavail_until = g_get_monotonic_time() + (gint64) lane->unavail_backoff_ms * 1000;
+        lane->req_time = 0;
+        as_schedule_peaks_check_at(as, lane->unavail_until);
+    }
+    else if(status == GVR_AUDIO_SYNC_PEAKS_NONE) {
+        /* the source gave up on a pending request: ask again */
+        lane->req_time = 0;
+        lane->unavail_until = 0;
+        lane->unavail_backoff_ms = 0;
+        as_schedule_peaks_check(as);
+    }
     if(lane->status == status)
         return;
     lane->status = status;
-    if(status == GVR_AUDIO_SYNC_PEAKS_NONE)
-        lane->req_time = 0;
     as_invalidate(as);
 }
 
@@ -1771,6 +1863,20 @@ static void as_emit_seek(GvrAudioSync *as, const AsGeom *g, gdouble x)
     g_signal_emit(as, as_signals[SIGNAL_SEEK_REQUESTED], 0, frame);
 }
 
+static void as_cancel_drag(GvrAudioSync *as)
+{
+    if(as->drag == AS_DRAG_WAV || as->drag == AS_DRAG_SWITCH) {
+        as->edit_video_anchor = as->drag_base_video;
+        as->edit_wav_ms = as->drag_base_wav;
+        as_emit_anchor(as, FALSE);
+        as->edit_active = FALSE;
+    }
+    as->drag = AS_DRAG_NONE;
+    as->cursor_name = "?";
+    as_set_cursor(as, NULL);
+    as_invalidate(as);
+}
+
 static gboolean as_canvas_press(GtkWidget *canvas, GdkEventButton *ev, gpointer data)
 {
     GvrAudioSync *as = GVR_AUDIO_SYNC(data);
@@ -1810,14 +1916,7 @@ static gboolean as_canvas_press(GtkWidget *canvas, GdkEventButton *ev, gpointer 
     }
     if(ev->button == 3 && as->drag != AS_DRAG_NONE) {
         /* cancel an anchor drag */
-        if(as->drag == AS_DRAG_WAV || as->drag == AS_DRAG_SWITCH) {
-            as->edit_video_anchor = as->drag_base_video;
-            as->edit_wav_ms = as->drag_base_wav;
-            as_emit_anchor(as, FALSE);
-            as->edit_active = FALSE;
-        }
-        as->drag = AS_DRAG_NONE;
-        as_invalidate(as);
+        as_cancel_drag(as);
         return TRUE;
     }
     if(ev->button != 1)
@@ -2044,18 +2143,26 @@ static gboolean as_canvas_key(GtkWidget *canvas, GdkEventKey *ev, gpointer data)
             return TRUE;
         case GDK_KEY_Escape:
             if(as->drag == AS_DRAG_WAV || as->drag == AS_DRAG_SWITCH) {
-                as->edit_video_anchor = as->drag_base_video;
-                as->edit_wav_ms = as->drag_base_wav;
-                as_emit_anchor(as, FALSE);
-                as->edit_active = FALSE;
-                as->drag = AS_DRAG_NONE;
-                as_invalidate(as);
+                as_cancel_drag(as);
                 return TRUE;
             }
             return FALSE;
         default:
             return FALSE;
     }
+}
+
+/* the button release went elsewhere (grab taken, page hidden): an
+ * anchor drag goes back to where it started */
+static gboolean as_canvas_grab_broken(GtkWidget *canvas, GdkEventGrabBroken *ev, gpointer data)
+{
+    GvrAudioSync *as = GVR_AUDIO_SYNC(data);
+
+    (void) canvas;
+    (void) ev;
+    if(as->drag != AS_DRAG_NONE)
+        as_cancel_drag(as);
+    return FALSE;
 }
 
 static gboolean as_canvas_leave(GtkWidget *canvas, GdkEventCrossing *ev, gpointer data)
@@ -2118,18 +2225,25 @@ static void as_sync_buttons(GvrAudioSync *as)
     gtk_widget_set_sensitive(as->zoom_in_button, as->valid && as->st.sample_id > 0);
     gtk_widget_set_sensitive(as->zoom_out_button, as->valid && as->st.sample_id > 0);
 
-    if(as->st.lock_delta_frames != 0) {
+    {
         gchar tip[224];
-        g_snprintf(tip, sizeof(tip),
-                   "Fold the stored Track Align lock (%+d frames, %d%% confidence) into the anchor pair and clear it",
-                   as->st.lock_delta_frames, CLAMP(as->st.lock_confidence, 0, 100));
-        if(!lock_live)
-            g_strlcat(tip, " (only in Track Align mode with a confident lock)", sizeof(tip));
-        gtk_widget_set_tooltip_text(as->apply_lock_button, tip);
-    }
-    else {
-        gtk_widget_set_tooltip_text(as->apply_lock_button,
-                                    "Fold the stored Track Align lock into the anchor pair; this sample has no stored lock");
+        gchar *cur;
+        if(as->st.lock_delta_frames != 0) {
+            g_snprintf(tip, sizeof(tip),
+                       "Fold the stored Track Align lock (%+d frames, %d%% confidence) into the anchor pair and clear it",
+                       as->st.lock_delta_frames, CLAMP(as->st.lock_confidence, 0, 100));
+            if(!lock_live)
+                g_strlcat(tip, " (only in Track Align mode with a confident lock)", sizeof(tip));
+        }
+        else {
+            g_strlcpy(tip, "Fold the stored Track Align lock into the anchor pair; this sample has no stored lock",
+                      sizeof(tip));
+        }
+        /* setting the same text again would reset a tooltip on screen */
+        cur = gtk_widget_get_tooltip_text(as->apply_lock_button);
+        if(g_strcmp0(cur, tip) != 0)
+            gtk_widget_set_tooltip_text(as->apply_lock_button, tip);
+        g_free(cur);
     }
 }
 
@@ -2143,10 +2257,18 @@ void gvr_audio_sync_set_state(GvrAudioSync *as, const GvrAudioSyncState *state)
 {
     GvrAudioSyncState old;
     gint old_va, old_wav;
-    gboolean was_valid, identity, wav_identity, layer;
+    gboolean was_valid, identity, wav_identity, layer, hold_expired = FALSE;
 
     g_return_if_fail(GVR_IS_AUDIO_SYNC(as));
     g_return_if_fail(state != NULL);
+
+    /* a hold that ran out without the engine taking the edit: the layer
+     * still shows the edited pair */
+    if(!as->edit_active && as->hold_until != 0 && g_get_monotonic_time() >= as->hold_until) {
+        hold_expired = as->st.video_anchor != as->edit_video_anchor ||
+                       as->st.wav_anchor_ms != as->edit_wav_ms;
+        as->hold_until = 0;
+    }
 
     old = as->st;
     was_valid = as->valid;
@@ -2175,8 +2297,12 @@ void gvr_audio_sync_set_state(GvrAudioSync *as, const GvrAudioSyncState *state)
     if(wav_identity)
         as_lane_reset(&as->lanes[GVR_AUDIO_SYNC_LANE_WAV]);
     if(old.wav_length_ms != as->st.wav_length_ms && !wav_identity) {
-        /* overview classification depends on the length */
-        as->lanes[GVR_AUDIO_SYNC_LANE_WAV].req_time = 0;
+        /* overview classification depends on the length; a new length
+         * also earns an unavailable lane another try */
+        AsLane *wl = &as->lanes[GVR_AUDIO_SYNC_LANE_WAV];
+        wl->req_time = 0;
+        wl->unavail_until = 0;
+        wl->unavail_backoff_ms = 0;
     }
 
     if(!as_has_wav(as) || as->st.wav_pos_ms < 0 || identity ||
@@ -2222,7 +2348,7 @@ void gvr_audio_sync_set_state(GvrAudioSync *as, const GvrAudioSyncState *state)
         as->grid_valid = FALSE;
     }
 
-    layer = identity || wav_identity ||
+    layer = identity || wav_identity || hold_expired ||
             old.marker_in != as->st.marker_in || old.marker_out != as->st.marker_out ||
             old.wav_length_ms != as->st.wav_length_ms || old.wav_loop != as->st.wav_loop ||
             old.fps != as->st.fps || old.mode != as->st.mode ||
@@ -2302,6 +2428,31 @@ static void as_style_updated(GtkWidget *widget)
     as_invalidate(as);
 }
 
+static void as_map(GtkWidget *widget)
+{
+    GTK_WIDGET_CLASS(gvr_audio_sync_parent_class)->map(widget);
+    as_schedule_peaks_check(GVR_AUDIO_SYNC(widget));
+}
+
+static void as_unmap(GtkWidget *widget)
+{
+    GvrAudioSync *as = GVR_AUDIO_SYNC(widget);
+
+    /* no release reaches a hidden canvas */
+    if(as->drag != AS_DRAG_NONE)
+        as_cancel_drag(as);
+    if(as->nudge_timer) {
+        g_source_remove(as->nudge_timer);
+        as->nudge_timer = 0;
+        if(as->edit_active)
+            as_finish_edit(as, TRUE);
+    }
+    as->edit_active = FALSE;
+    as->hover = FALSE;
+    GTK_WIDGET_CLASS(gvr_audio_sync_parent_class)->unmap(widget);
+    as_cancel_peaks_check(as);
+}
+
 static void as_dispose(GObject *object)
 {
     GvrAudioSync *as = GVR_AUDIO_SYNC(object);
@@ -2339,6 +2490,8 @@ static void gvr_audio_sync_class_init(GvrAudioSyncClass *klass)
     oc->dispose = as_dispose;
     oc->finalize = as_finalize;
     wc->style_updated = as_style_updated;
+    wc->map = as_map;
+    wc->unmap = as_unmap;
 
     as_signals[SIGNAL_ANCHOR_CHANGED] =
         g_signal_new("anchor-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
@@ -2413,6 +2566,7 @@ static void gvr_audio_sync_init(GvrAudioSync *as)
     g_signal_connect(as->canvas, "scroll-event", G_CALLBACK(as_canvas_scroll), as);
     g_signal_connect(as->canvas, "key-press-event", G_CALLBACK(as_canvas_key), as);
     g_signal_connect(as->canvas, "leave-notify-event", G_CALLBACK(as_canvas_leave), as);
+    g_signal_connect(as->canvas, "grab-broken-event", G_CALLBACK(as_canvas_grab_broken), as);
     g_signal_connect(as->canvas, "size-allocate", G_CALLBACK(as_canvas_size_allocate), as);
 
     as->fit_button = as_button("Fit", "Show the whole sample (Home, or double click the ruler)");
