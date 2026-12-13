@@ -18593,6 +18593,7 @@ int vj_perform_queue_video_frame(veejay_t *info, VJFrame *dst)
      * modes, sequence transitions and trick-play have additional state tied to
      * current_frame_num and are deliberately outside this first decoupling.
      */
+    vj_audio_mux_note_transport(info);
     long long cur_frame = atomic_load_long_long(&info->settings->current_frame_num);
     long long render_frame = cur_frame;
     if(info->uc && info->uc->playback_mode == VJ_PLAYBACK_MODE_PLAIN)
