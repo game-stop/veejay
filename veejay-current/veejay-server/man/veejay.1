@@ -577,12 +577,25 @@ sample is a stream or has no files, the clip does not reach into the WAV, or
 the disk is full.
 
 With automatic mux on, every finished sample recording whose WAV route was
-audible while it recorded is muxed with that WAV, replacing the audio. The WAV
-time of the first recorded frame is the one the sample's anchor pair assigns
-to the frame the recorder wrote first, the position the engine plays the WAV
-from after the recorder rewinds the sample. It assumes the sample played
-forward at normal speed during the recording. Sequence recordings are not
-muxed. The setting is not saved.
+audible while it recorded is muxed with that WAV, replacing the audio. The
+recorder keeps, for every frame it writes, the source frame that frame showed
+and whether the WAV route was re-seated there, and the mux places the WAV the
+way the route played it (see the WAV route re-seat rules above): the first
+written frame, and every frame the route re-seated on (a loop edge, a
+ping-pong bounce, a random loop jump, a seek, arming the route), starts the
+WAV at the position the anchor pair assigns to its source frame, in whole
+milliseconds and with the Track Align correction in force when the recording
+started. From there the WAV streams forward at its own rate, whatever the
+speed, direction and frame repeat of the sample, until the next re-seat, as
+clean monitor and track align play it; the reshaping trick-play monitor
+applies live is not reproduced. At a
+re-seat the old position fades out over 8 ms while the new one fades in, with
+the gains of the live seam. Frames that showed a source frame before the
+switch frame keep their recorded audio, and the WAV starts again at the first
+frame that reaches the switch frame. A jump the live reader had to wait for
+the disk on starts in the muxed file at once, without the silence heard
+live. Sequence recordings and recordings to YUV4MPEG are not muxed. The
+setting is not saved.
 
 The status line reports, in tokens 196 to 198: 1 when automatic mux is on,
 the progress of a running mux in percent (-1 when none runs), and the id of

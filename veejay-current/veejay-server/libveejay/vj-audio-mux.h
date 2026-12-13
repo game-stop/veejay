@@ -46,6 +46,14 @@
  *  - Past the end of the WAV the audio is silent, or wraps when the slot
  *    loops. Frames before the switch frame of a derived mapping keep their
  *    original audio (silence for a clip without audio).
+ *  - The automatic mux of a recording keeps, per written frame, the source
+ *    frame it showed and whether the engine re-seated the WAV there (loop
+ *    edge, ping-pong bounce, random jump, seek, arming), and places the WAV
+ *    as the engine played it: each run starts at the anchor mapping of its
+ *    first frame and streams on at 1x, a re-seat crossfades the old run
+ *    into the new one over 8 ms with the engine's raised cosine gains, and
+ *    frames showing a source frame before the switch frame keep their
+ *    original audio.
  *  - The output is written next to the first source file of the range,
  *    or into the working directory (where the recorder writes) when that
  *    directory is not writable, as <name>-wav<slot>.avi, then
@@ -81,9 +89,12 @@ char *vj_audio_mux_status(char *ptr);
 void vj_audio_mux_poll(veejay_t *info);
 
 /* Sample recorder hooks for the automatic mux, on the recording thread:
- * record_frame before each frame of a sample recording is written,
- * record_committed after a finished file was added as new_sample_id
- * (0 or less when adding failed). */
+ * note_transport before the producer reads the frame it renders (it takes
+ * the engine's WAV re-seat counters with that frame), record_frame before
+ * each frame of a sample recording is written, record_committed after a
+ * finished file was added as new_sample_id (0 or less when adding failed,
+ * or the id the commit returned, which is checked to be that file). */
+void vj_audio_mux_note_transport(veejay_t *info);
 void vj_audio_mux_record_frame(veejay_t *info, int sample_id);
 void vj_audio_mux_record_committed(veejay_t *info, int sample_id, int new_sample_id);
 
