@@ -605,6 +605,8 @@ nvenc_fail:
 
 	return e;
 }
+static void vj_avcodec_pending_clear(vj_encoder *av);
+
 void		vj_avcodec_close_encoder( vj_encoder *av )
 {
 	if(av)
@@ -613,6 +615,7 @@ void		vj_avcodec_close_encoder( vj_encoder *av )
 		{
 			avcodec_free_context( &(av->context) );
 		}
+		vj_avcodec_pending_clear(av);
 		if(av->packet)
 			av_packet_free( &(av->packet) );
 		if(av->frame)
@@ -884,85 +887,111 @@ static	int	vj_avcodec_copy_frame( vj_encoder  *av, uint8_t *src[4], uint8_t *dst
 	return (B->len + B->uv_len + B->uv_len);
 }
 
-static int vj_avcodec_encode_video( AVPacket *pkt, AVCodecContext *ctx, uint8_t *buf, int len, AVFrame *frame )
+/* A frame threaded encoder gives a packet back later than the frame it was
+   sent, and sometimes two at once: the packets wait here, in order, and
+   every call hands out one packet, a whole frame of its own. */
+static void vj_avcodec_pending_clear(vj_encoder *av)
 {
-	int ret = avcodec_send_frame( ctx, frame );
-	//av_frame_free(&enc_frame);
+	while(av->pending_count > 0) {
+		av_packet_free(&(av->pending[av->pending_head]));
+		av->pending_head = (av->pending_head + 1) % VJ_AVCODEC_MAX_PENDING;
+		av->pending_count--;
+	}
+	av->pending_head = 0;
+}
+
+/* receive every packet the encoder has ready */
+static int vj_avcodec_pending_receive(vj_encoder *av)
+{
+	while(1) {
+		AVPacket *pkt;
+		int ret;
+
+		if(av->pending_count >= VJ_AVCODEC_MAX_PENDING) {
+			veejay_msg(VEEJAY_MSG_ERROR, "[AV] %d encoded frames wait to be written", av->pending_count);
+			return -1;
+		}
+
+		pkt = av_packet_alloc();
+		if(!pkt)
+			return -1;
+
+		ret = avcodec_receive_packet(av->context, pkt);
+		if(ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+			av_packet_free(&pkt);
+			return 0;
+		}
+		if(ret < 0) {
+			veejay_msg(VEEJAY_MSG_ERROR, "[AV] Encoding failed: %s", av_err2str(ret));
+			av_packet_free(&pkt);
+			return -1;
+		}
+
+		av->pending[(av->pending_head + av->pending_count) % VJ_AVCODEC_MAX_PENDING] = pkt;
+		av->pending_count++;
+	}
+}
+
+/* the next packet into buf: its size, 0 if none waits */
+static int vj_avcodec_pending_pop(vj_encoder *av, uint8_t *buf, int len)
+{
+	AVPacket *pkt;
+	int copy_size;
+
+	if(av->pending_count <= 0)
+		return 0;
+
+	pkt = av->pending[av->pending_head];
+	av->pending[av->pending_head] = NULL;
+	av->pending_head = (av->pending_head + 1) % VJ_AVCODEC_MAX_PENDING;
+	av->pending_count--;
+
+	copy_size = pkt->size;
+	if(copy_size > len) {
+		veejay_msg(VEEJAY_MSG_WARNING,"[AV] Output buffer too small (%d < %d), truncating", len, copy_size );
+		copy_size = len;
+	}
+	veejay_memcpy(buf, pkt->data, copy_size);
+	av_packet_free(&pkt);
+	return copy_size;
+}
+
+static int vj_avcodec_encode_video( vj_encoder *av, uint8_t *buf, int len )
+{
+	int ret = avcodec_send_frame( av->context, av->frame );
 
 	if( ret < 0 ) {
 		veejay_msg(0, "[AV] Error sending frame to decoder: %s", av_err2str(ret));
 		return -1;
 	}
 
-	pkt->data = buf;
-	pkt->size = len;
+	if(vj_avcodec_pending_receive(av) < 0 && av->pending_count <= 0)
+		return -1;
 
-
-	 int total_bytes = 0;
-	 while (ret >= 0)
-     {
-        ret = avcodec_receive_packet(ctx, pkt);
-     	if( ret == AVERROR(EAGAIN)) {
-			break;
-		}
-		else if( ret == AVERROR_EOF) {
-			break;
-		}
-		else if( ret < 0 ) {
-			veejay_msg(VEEJAY_MSG_ERROR, "[AV] Encoding failed: %s",av_err2str(ret));
-		}
-	 
-	 	int copy_size = pkt->size;
-		if( total_bytes + copy_size > len ) {
-			veejay_msg(VEEJAY_MSG_WARNING,"[AV] Output buffer too small (%d < %d), truncating", len, total_bytes + copy_size );
-			copy_size = len - total_bytes;
-		}
-
-		veejay_memcpy(buf + total_bytes, pkt->data, copy_size );
-		total_bytes += copy_size;
-
-		av_packet_unref(pkt);
-
-	 }
-
-	 return total_bytes;
+	return vj_avcodec_pending_pop(av, buf, len);
 }
 
-void	vj_avcodec_flush_frame(void *encoder, uint8_t *buf, int buf_len ) 
+int	vj_avcodec_encode_pending(void *encoder, uint8_t *buf, int buf_len)
 {
 	vj_encoder *av = (vj_encoder*) encoder;
-	int total_bytes = 0;
 
-	avcodec_send_frame(av->context, NULL);
+	if(!av)
+		return 0;
+	return vj_avcodec_pending_pop(av, buf, buf_len);
+}
 
-	AVPacket *pkt = av_packet_alloc();
-	if(!pkt) {
-		return;
+int	vj_avcodec_encode_drain(void *encoder, uint8_t *buf, int buf_len)
+{
+	vj_encoder *av = (vj_encoder*) encoder;
+
+	if(!av)
+		return 0;
+	if(av->context && !av->drained) {
+		av->drained = 1;
+		if(avcodec_send_frame(av->context, NULL) == 0)
+			vj_avcodec_pending_receive(av);
 	}
-
-	while( 1 ) {
-		int ret = avcodec_receive_packet(av->context, pkt);
-		if( ret == AVERROR(EAGAIN) || ret == AVERROR_EOF ) {
-			break;
-		}
-		else if (ret < 0) {
-			veejay_msg(0, "[AV] Error receiving packet during flush: %s", av_err2str(ret));
-			break;
-		}
-
-		int copy_size = pkt->size;
-		if( total_bytes + copy_size > buf_len ) {
-			veejay_msg(0, "[AV] Flush buffer too small (%d < %d), truncating", buf_len, total_bytes + copy_size );
-			copy_size = buf_len - total_bytes;
-		}
-
-		veejay_memcpy( buf + total_bytes, pkt->data, copy_size );
-		total_bytes += copy_size;
-
-		av_packet_unref(pkt);
-	}
-
-	av_packet_free(&pkt);
+	return vj_avcodec_pending_pop(av, buf, buf_len);
 }
 
 int vj_avcodec_encode_frame(void *encoder, long nframe, int format, 
@@ -1262,6 +1291,6 @@ int vj_avcodec_encode_frame(void *encoder, long nframe, int format,
 	av->frame->pict_type = AV_PICTURE_TYPE_I;
 
 	//av->frame->quality = 1;
-	return vj_avcodec_encode_video( av->packet, av->context, buf, buf_len, av->frame );
+	return vj_avcodec_encode_video( av, buf, buf_len );
 }
 

@@ -268,6 +268,8 @@ typedef struct {
     volatile int valid;
 } vj_record_video_frame_t;
 
+#define VJ_RECORD_AUDIO_TAP_STAMPS 64
+
 typedef struct {
     uint8_t *buffer;
     size_t capacity_frames;
@@ -278,6 +280,11 @@ typedef struct {
     volatile int last_source;
     volatile int last_mode;
     volatile long long underruns;
+    /* the presented frame (display seq) at the start of each block written */
+    volatile long long stamp_pos[VJ_RECORD_AUDIO_TAP_STAMPS];
+    volatile long long stamp_seq[VJ_RECORD_AUDIO_TAP_STAMPS];
+    volatile long long stamp_count;
+    volatile int aligned;
 } vj_record_audio_tap_t;
 
 typedef struct {

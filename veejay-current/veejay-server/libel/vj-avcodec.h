@@ -46,6 +46,8 @@
 
 #define NUM_ENCODERS 21
 
+#define VJ_AVCODEC_MAX_PENDING 64
+
 typedef struct
 {
 	const AVCodec *codec;
@@ -72,6 +74,10 @@ typedef struct
 	VJFrame *in_frame;
 	void *scaler;
 	void *nvjpeg;
+	AVPacket *pending[VJ_AVCODEC_MAX_PENDING];
+	int pending_head;
+	int pending_count;
+	int drained;
 } vj_encoder;
 
 int	vj_avcodec_init(int pix, int verbose);
@@ -82,7 +88,13 @@ int	vj_avcodec_get_buf_size( vj_encoder *av );
 const char *vj_avcodec_get_encoder_name(int encoder);
 int	vj_avcodec_is_internal(int format);
 void	vj_avcodec_print_version(void);
-void vj_avcodec_flush_frame(void *encoder, uint8_t *buf, int buf_len ); 
+/* An encoder can hold frames back: vj_avcodec_encode_frame then returns 0
+   and later returns one packet per call, oldest first. The packets that
+   wait besides: vj_avcodec_encode_pending returns the next one (0 if none).
+   vj_avcodec_encode_drain ends the stream and returns the frames still
+   held, one per call, 0 when none is left; encode nothing after it. */
+int vj_avcodec_encode_pending(void *encoder, uint8_t *buf, int buf_len);
+int vj_avcodec_encode_drain(void *encoder, uint8_t *buf, int buf_len);
 void yuv_planar_to_rgb24(uint8_t *src[3], int fmt, uint8_t *dst, int w, int h );
 int	 yuv420p_to_yuv422p( uint8_t *Y, uint8_t *Cb, uint8_t *Cr, uint8_t *dst[3], int w, int h );
 void yuv422p_to_yuv420p2( uint8_t *src[3], uint8_t *dst[3], int w, int h, int f );

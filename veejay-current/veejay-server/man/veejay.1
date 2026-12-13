@@ -402,6 +402,16 @@ External sync source, for example JACK or WAV sync/monitor source when active.
 Silence.
 .RE
 
+The recorder writes a frame once its audio is complete: the picture waits up
+to three frames for the audio thread, so a recording has no gaps while the
+audio thread runs a little late, and only past that is the missing audio
+silence. The first frame takes its audio from the block the audio thread
+began one presented frame after that frame, every later frame the block that
+follows. A frame the encoder holds back is written later as a frame of its
+own, and the frames still held when the recording stops or splits are written
+before the file is closed, so a recording has every frame it was given and
+the audio of each.
+
 Use
 .B veejay -u
 or
@@ -473,7 +483,13 @@ anchors). Frame repeat does not move the frame and re-seats nothing. Between
 jumps the WAV runs at its own rate: at speed 1 it stays on the mapping; at
 other speeds, in reverse and with frame repeat, clean monitor and track align
 let it run on and it drifts until the next jump, while trick-play monitor
-reshapes the stream with the transport. Track align corrections that move the
+reshapes the stream with the transport. In reverse, the modes that follow the
+transport (trick-play monitor, the mode a queue route plays in, Track Align and
+the tempo bridge) read the WAV itself backwards: the audio block of frame F
+plays the part of the WAV that frame F plays forward, from its end,
+interpolated as the forward stream is. The cursor runs on from block to block
+and is re-seated, with a crossfade, where it is more than a frame and a half
+away from the picture. Track align corrections that move the
 picture do not re-seat the WAV. Before the switch frame the sample plays its
 own audio and the WAV waits at the switch frame's position.
 
@@ -612,20 +628,32 @@ passes that stream through the same transport stage the audio thread plays
 it through: in clean monitor it is heard as it is; in trick-play monitor (the
 mode a queue route plays in) and in Track Align it is reshaped with the
 picture, pitched down by the frame repeat, played faster above speed 1,
-backwards at negative speed, reading the audio already heard with the same
-cursor, interpolation and crossfades as live. A mode change during the
+backwards at negative speed by reading the WAV from the frame's position, and
+otherwise reading the audio already heard, with the same cursor,
+interpolation and crossfades as live. A mode change during the
 recording takes effect at the frame it was in force, and a change of mode,
 of source or of the Track Align reset clears the history as it does live.
 That stage keeps a history of the stream heard before: its cursors and deck
 state are taken from the playing route at the first audio block of the
 recording, and the mux copies the history they read from the playing route
-when it runs, so the muxed audio continues where live playback was. Frames
-recorded before that block keep their recorded audio. For a reverse
+when it runs, so the muxed audio continues where live playback was. In
+trick-play monitor and Track Align the stage follows the audio thread block
+for block: the WAV stream continues from the position it had in the block
+the state was taken at,
+every re-seat the audio thread served starts at the audio block it served it
+in and at the position it seated, and each block is shaped with the speed,
+frame repeat, rate and mode the audio thread used for it, so the stage reads
+the stream it read live. Those blocks are paired with the recorded frames by
+the block the state was taken at, moved by up to two frames to where most
+re-seats meet the frame that showed their loop edge. A re-seat more than 50
+frames away from the frame that recorded it, and arming the route, start at
+their frame. Frames recorded before the block the state was taken at keep
+their recorded audio. For a reverse
 recording the history reaches back as far as the recording is long. The
 playing route keeps its history for about four minutes; when the history
 needed was overwritten or cleared before the mux ran, or the clip's audio
 rate differs from the JACK rate, the stage starts afresh. The tempo bridge mode is muxed as a 1x
-stream.
+stream, read backwards from the frame's position in reverse.
 At a re-seat the old position fades out over
 8 ms while the new one fades in, with the gains of the live seam. Frames that showed a source frame before the
 switch frame keep their recorded audio, and the WAV starts again at the first

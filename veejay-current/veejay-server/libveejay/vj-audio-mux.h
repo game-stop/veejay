@@ -112,6 +112,14 @@ void vj_audio_mux_record_frame(veejay_t *info, int sample_id);
 long vj_audio_mux_captured_frames(void);
 void vj_audio_mux_record_committed(veejay_t *info, int sample_id, int new_sample_id);
 
+/* A WAV file read at any frame, for the engine's transport: frame k as
+   16-bit samples of the file's channels, NULL for silence (before the start,
+   past the end of a WAV that does not loop). */
+void *vj_audio_mux_wav_reader_open(const char *path, int loop);
+void vj_audio_mux_wav_reader_close(void *reader);
+int  vj_audio_mux_wav_reader_format(void *reader, int *rate, int *chans);
+const int16_t *vj_audio_mux_wav_reader_frame(void *reader, long long k);
+
 /* cancels and joins a running job, removes its partial file */
 void vj_audio_mux_shutdown(void);
 
