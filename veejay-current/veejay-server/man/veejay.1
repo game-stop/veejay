@@ -335,7 +335,11 @@ without repeating or skipping a frame when the audio producer waits for room
 in the JACK buffer. The picture stays as few moves behind the newest one as
 that waiting allows: when it has held a spare move for two seconds it drops
 one, at the next loop edge or jump when one comes soon. A seek or a sample
-change shows on the next video frame.
+change shows on the next video frame. A change of speed or direction,
+including a ping-pong turn in an audio sync mode that follows the transport,
+keeps the timing of the video clock, so it repeats no frame. A stream takes
+its picture from its source; its position, which a Locked FX timeline
+follows, moves the same way: one step per video frame.
 
 The
 .BR -a/--audio
