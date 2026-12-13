@@ -472,6 +472,54 @@ volume, the number of output blocks that contained a sample at full scale,
 the number of output xruns and underruns, the master volume (0..100), and a
 bit mask of the WAV profile slots in use (bit 0 is slot 1).
 
+.SS Muxing a WAV into a clip
+
+A WAV profile slot can be written into a copy of a sample's clip, which is
+then added as a new sample. The copy holds the frames from the sample start to
+its end; frame n carries the WAV from the WAV time at the first frame plus
+n times the frame duration, sample accurate, so audio and picture stay locked
+over any length. The VIMS event takes the sample (0 is the current sample),
+the slot (0 is the slot the sample is bound to), the WAV time in milliseconds
+at the first frame and the mode. A WAV time of -1 takes it from the sample's
+anchor pair, with the Track Align correction where the engine applies it;
+frames before the switch frame then keep their original audio. Mode 0
+replaces the audio with the WAV; mode 1 adds the WAV to the original audio at
+unity gain with a soft clip above -2.5 dBFS.
+
+The audio is 16-bit PCM at the rate and channel count of the clip's audio, or
+stereo at the JACK rate for a clip without audio. The WAV is resampled with a
+windowed sinc filter; a mono WAV feeds every channel. Past the end of the WAV
+the audio is silent, or wraps when the slot loops. Video frames are copied
+unchanged when all source files are AVI files of one intra-frame codec that
+veejay writes (MJPEG, HuffYUV, LJPEG, LZO, QOI, VJ20, VJ22, IYUV, YV16, DV)
+and one size; otherwise they are encoded with the recorder's codec at the
+project size, or MJPEG when the recorder writes no AVI or QuickTime file.
+
+The copy is written next to the first source file, or into the working
+directory when that directory is not writable, as
+.IR name -wav slot .avi,
+then
+.IR name -wav slot -2.avi
+and so on; an existing file is never overwritten. One mux runs at a time in a
+low priority background thread with its own file handles, so the source sample
+can be deleted meanwhile; a second request while one runs is refused. A mux
+fails, and removes its partial file, when the slot is empty or unplayable, the
+sample is a stream or has no files, the clip does not reach into the WAV, or
+the disk is full.
+
+With automatic mux on, every finished sample recording whose WAV route was
+audible while it recorded is muxed with that WAV, replacing the audio. The WAV
+time of the first recorded frame is the one the sample's anchor pair assigns
+to the frame the recorder wrote first, the position the engine plays the WAV
+from after the recorder rewinds the sample. It assumes the sample played
+forward at normal speed during the recording. Sequence recordings are not
+muxed. The setting is not saved.
+
+The status line reports, in tokens 196 to 198: 1 when automatic mux is on,
+the progress of a running mux in percent (-1 when none runs), and the id of
+the sample the last mux created (0 before the first mux, -1 when the last mux
+failed).
+
 .SS JACK beat detector and beat-driven FX
 
 The beat detector is a separate worker from audio sync/control. Disable it at
