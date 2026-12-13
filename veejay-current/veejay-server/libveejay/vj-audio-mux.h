@@ -96,9 +96,17 @@ void vj_audio_mux_poll(veejay_t *info);
  * finished file was added as new_sample_id (0 or less when adding failed,
  * or the id the commit returned, which is checked to be that file). */
 void vj_audio_mux_note_transport(veejay_t *info);
+/* note_transport for a frame the producer presents from the sample clock:
+ * the re-seat and arm counters and the advance_state values logged right
+ * after the cursor moved to that frame */
+void vj_audio_mux_note_transport_at(veejay_t *info, int reseat, int arm,
+                                    long long tick, long long edge_tick, long long edge_frame);
 /* on the thread that advances the transport, after each move of the cursor
  * to frame; edge: a loop edge of the playing sample landed there */
 void vj_audio_mux_note_advance(long long frame, int edge);
+/* the moves counted by note_advance, and the move and frame of the last
+ * loop edge */
+void vj_audio_mux_advance_state(long long *tick, long long *edge_tick, long long *edge_frame);
 void vj_audio_mux_record_frame(veejay_t *info, int sample_id);
 /* frames of the current recording captured so far (any thread) */
 long vj_audio_mux_captured_frames(void);

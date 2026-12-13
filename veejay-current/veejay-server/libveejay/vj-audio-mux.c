@@ -1867,6 +1867,37 @@ void vj_audio_mux_note_transport(veejay_t *info)
 #endif
 }
 
+/* vj_audio_mux_note_transport with the counters as they were right after
+   the cursor move the producer presents (the sample clock) */
+void vj_audio_mux_note_transport_at(veejay_t *info, int reseat, int arm,
+                                    long long tick, long long edge_tick, long long edge_frame)
+{
+#ifdef HAVE_JACK
+    if(!atomic_load_int(&mux_auto) || !info)
+        return;
+    mux_note_reseat = reseat;
+    mux_note_arm = arm;
+    mux_note_tick = tick;
+    mux_note_edge_tick = edge_tick;
+    mux_note_edge_frame = edge_frame;
+#else
+    (void)info;
+    (void)reseat;
+    (void)arm;
+    (void)tick;
+    (void)edge_tick;
+    (void)edge_frame;
+#endif
+}
+
+/* the counters vj_audio_mux_note_advance keeps */
+void vj_audio_mux_advance_state(long long *tick, long long *edge_tick, long long *edge_frame)
+{
+    *tick = atomic_load_long_long(&mux_adv_tick);
+    *edge_tick = atomic_load_long_long(&mux_edge_tick);
+    *edge_frame = atomic_load_long_long(&mux_edge_frame);
+}
+
 void vj_audio_mux_note_advance(long long frame, int edge)
 {
     if(!atomic_load_int(&mux_auto))
