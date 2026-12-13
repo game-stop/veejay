@@ -3585,7 +3585,9 @@ static void gvr_mt_build_lane_audio(GvrMultiTrackEdit *view, int track, GtkWidge
 {
     GvrMultiTrackLane *lane = &view->lanes[track];
 
-    lane->audio_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    /* the strip must fit in the text column of a header of
+     * gvr_mt_header_width(): mute 26 + badge 50 + meter 14 + spacing 6 */
+    lane->audio_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
     gtk_widget_set_no_show_all(lane->audio_box, TRUE);
     gtk_widget_set_margin_top(lane->audio_box, 2);
     gvr_mt_add_class(lane->audio_box, "multi-track-audio-strip");
@@ -3605,13 +3607,15 @@ static void gvr_mt_build_lane_audio(GvrMultiTrackEdit *view, int track, GtkWidge
     lane->audio_route_label = gtk_label_new("\342\200\224");
     gtk_widget_set_valign(lane->audio_route_label, GTK_ALIGN_CENTER);
     gtk_widget_set_has_tooltip(lane->audio_route_label, TRUE);
+    /* never widen the header for a long badge in a large font */
+    gtk_label_set_ellipsize(GTK_LABEL(lane->audio_route_label), PANGO_ELLIPSIZE_END);
     gvr_mt_add_class(lane->audio_route_label, "multi-track-audio-route");
     gtk_box_pack_start(GTK_BOX(lane->audio_box), lane->audio_route_label, FALSE, FALSE, 0);
 
     lane->audio_meter = gvr_audio_meter_new();
     gvr_audio_meter_set_compact(GVR_AUDIO_METER(lane->audio_meter), TRUE);
     /* the meter takes what the header has left; keep its minimum small */
-    gtk_widget_set_size_request(lane->audio_meter, 24, 10);
+    gtk_widget_set_size_request(lane->audio_meter, 14, 10);
     gtk_widget_set_no_show_all(lane->audio_meter, TRUE);
     gtk_widget_set_valign(lane->audio_meter, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(lane->audio_meter, TRUE);
