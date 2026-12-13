@@ -2660,6 +2660,26 @@ int sample_set_looptype(int s1, int looptype)
     return 0;
 }
 
+int sample_set_slow_mode(int s1, int mode)
+{
+    sample_info *sample = sample_get(s1);
+    if(!sample) return -1;
+
+    if(mode < SAMPLE_SLOW_MODE_BLEND || mode > SAMPLE_SLOW_MODE_MAX)
+        return 0;
+
+    sample->slow_mode = mode;
+    return 1;
+}
+
+/* -1 when the sample does not exist */
+int sample_get_slow_mode(int s1)
+{
+    sample_info *sample = sample_get(s1);
+    if(!sample) return -1;
+    return sample->slow_mode;
+}
+
 int sample_set_playmode(int s1, int playmode)
 {
     sample_info *sample = sample_get(s1);
@@ -3860,6 +3880,12 @@ xmlNodePtr ParseSample(xmlDocPtr doc, xmlNodePtr cur, sample_info * skel, void *
         else if (!xmlStrcmp(node->name, (const xmlChar *) XMLTAG_LOOPTYPE)) {
             skel->looptype = get_xml_int(doc, node);
         }
+        else if (!xmlStrcmp(node->name, (const xmlChar *) XMLTAG_SLOWMODE)) {
+            skel->slow_mode = get_xml_int(doc, node);
+            if(skel->slow_mode < SAMPLE_SLOW_MODE_BLEND ||
+               skel->slow_mode > SAMPLE_SLOW_MODE_MAX)
+                skel->slow_mode = SAMPLE_SLOW_MODE_BLEND;
+        }
         else if (!xmlStrcmp(node->name, (const xmlChar *) "subrender")) {
             skel->subrender = get_xml_int(doc, node);
         }
@@ -4715,6 +4741,8 @@ void CreateSample(xmlNodePtr node, sample_info * sample, void *font)
     put_xml_int( node, XMLTAG_SPEED, sample->speed );
     put_xml_int( node, XMLTAG_FRAMEDUP, sample->dup );
     put_xml_int( node, XMLTAG_LOOPTYPE, sample->looptype );
+    if(sample->slow_mode != SAMPLE_SLOW_MODE_BLEND)
+        put_xml_int( node, XMLTAG_SLOWMODE, sample->slow_mode );
     put_xml_int( node, XMLTAG_MAXLOOPS, sample->max_loops );
     put_xml_int( node, XMLTAG_NEXTSAMPLE, sample->next_sample_id );
     put_xml_int( node, XMLTAG_DEPTH, sample->depth );

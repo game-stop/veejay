@@ -257,8 +257,8 @@ Use a full VeeJay client for commands that require request/reply handling.
 
 The outlet emits one Pd list for every backend status packet received.
 
-The current VeeJay status packet contains **199 floats**, indexed from `0`
-through `198`. Floats `163` through `175` describe the FX timeline transport
+The current VeeJay status packet contains **200 floats**, indexed from `0`
+through `199`. Floats `163` through `175` describe the FX timeline transport
 of the playing sample or stream (mode, FX cursor, loop type, speed, direction,
 frame repeat, FX loop in and out, random step, beat nudge, elastic stiffness,
 damping and lag). Floats `176` through `184` carry group geometry of motion
@@ -276,7 +276,10 @@ clip, 1 soft clip, 2 soft clip and look-ahead limiter), the ceiling in
 since the previous packet in 0.1 dB. Floats `196` through `198` describe
 muxing a WAV into a recorded clip: automatic mux on or off, progress (-1
 idle, 0..100) and the result (the sample the last mux created, 0 none, -1
-failed).
+failed). Float `199` is the slow motion mode of the playing sample
+(`sample.set.slow.mode`): how the frames repeated by `video.set.slow` are
+filled, 0 blend (crossfade), 1 hold (plain repeat), 2 motion
+(motion-compensated in-between frames); -1 when no sample is playing.
 
 For patching, prefer list operations rather than a giant fixed-width `unpack`.
 For example:

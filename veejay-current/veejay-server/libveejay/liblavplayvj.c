@@ -6962,6 +6962,21 @@ int veejay_audio_sync_wav_slot_mask(veejay_t *info);
  * the master dynamics settings and the largest gain reduction since the
  * previous status line.
  */
+/*
+ * VJ_STATUS_SLOW_MODE (199): how the playing sample fills the frames repeated
+ * by its frame repeat, -1 when no sample plays.
+ */
+static char *veejay_pipe_append_slow_motion_status(veejay_t *info, char *ptr)
+{
+    int mode = -1;
+
+    if(info && info->uc && info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE &&
+       info->uc->sample_id > 0)
+        mode = sample_get_slow_mode(info->uc->sample_id);
+
+    return vj_sprintf(ptr, mode);
+}
+
 static char *veejay_pipe_append_audio_dynamics_status(char *ptr)
 {
     int mode = VJ_AUDIO_DYN_DEFAULT_MODE;
@@ -7217,7 +7232,8 @@ static void veejay_pipe_write_status(veejay_t * info)
                  VJ_GEOMETRY_STATUS_TOKENS +
                  VJ_AUDIO_OUTPUT_STATUS_TOKENS +
                  VJ_AUDIO_DYNAMICS_STATUS_TOKENS +
-                 VJ_AUDIO_MUX_STATUS_TOKENS) *
+                 VJ_AUDIO_MUX_STATUS_TOKENS +
+                 VJ_SLOW_MOTION_STATUS_TOKENS) *
         (size_t)VJ_INT_FIELD_MAX;
     const int base_tokens = veejay_pipe_status_token_count(info->status_what);
     static int status_packet_warned = 0;
@@ -7250,6 +7266,7 @@ static void veejay_pipe_write_status(veejay_t * info)
     ptr = veejay_pipe_append_audio_output_status(info, ptr);
     ptr = veejay_pipe_append_audio_dynamics_status(ptr);
     ptr = vj_audio_mux_status(ptr);
+    ptr = veejay_pipe_append_slow_motion_status(info, ptr);
     ptr = veejay_pipe_pad_status_tokens(info->status_what, ptr, VIMS_STATUS_TOKENS);
 
     *ptr = '\0';

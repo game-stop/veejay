@@ -58,6 +58,7 @@ libveejay_la_SOURCES = \
     vj-audio-beat.c \
     vj-audio-sync.c \
     vj-audio-dynamics.c \
+    vj-slowmotion.c \
     vj-audio-wav.c \
     vj-audio-peaks.c \
     vj-audio-mux.c \

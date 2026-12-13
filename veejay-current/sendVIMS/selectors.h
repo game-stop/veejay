@@ -157,6 +157,7 @@ SELECTOR("sample.set.speed", 104);
 SELECTOR("sample.set.start", 105);
 SELECTOR("sample.set.end", 106);
 SELECTOR("sample.set.dup", 107);
+SELECTOR("sample.set.slow.mode", 294);
 SELECTOR("sample.set.marker.start", 108);
 SELECTOR("sample.set.marker.end", 109);
 SELECTOR("sample.set.marker", 110);

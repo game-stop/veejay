@@ -1356,6 +1356,19 @@ void		vj_init_vevo_events(void)
 				1,
 				NULL );
 
+	index_map_[VIMS_SAMPLE_SET_SLOW_MODE]	=	_new_event(
+				"%d %d",
+				VIMS_SAMPLE_SET_SLOW_MODE,
+				"Set how a sample slowed by frame repeat fills the repeated frames",
+				vj_event_sample_set_slow_mode,
+				2,
+				VIMS_REQUIRE_ALL_PARAMS,
+				SAMPLE_ID_HELP,
+				0,
+				"Mode (0=Blend: crossfade toward the next frame, 1=Hold: plain repeat, 2=Motion: motion-compensated in-between frames)",
+				0,
+				NULL );
+
     index_map_[VIMS_SAMPLE_SET_LOOPS]   = _new_event(
                 "%d %d",
                 VIMS_SAMPLE_SET_LOOPS,
