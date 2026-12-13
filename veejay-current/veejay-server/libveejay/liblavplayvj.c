@@ -16559,6 +16559,7 @@ static void veejay_audio_sync_route_tick(veejay_t *info)
                                                             delta_frames,
                                                             use_delta);
                 vj_audio_sync_wav_seek(s, ms, 0);
+                vj_perform_wav_note_seat(ms);
             }
         }
 

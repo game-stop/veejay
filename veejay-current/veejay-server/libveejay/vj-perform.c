@@ -11009,6 +11009,8 @@ typedef struct
 {
     volatile int seeded;
     long seed_frame;            /* the recorded frame the state was taken at */
+    long long block;            /* the audio block it was taken at */
+    double wav_pos;             /* WAV frame that block starts at, -1 unknown */
     int client_rate;
     int frame_bytes;
     int sync_key;
@@ -11048,6 +11050,21 @@ typedef struct
 
 static volatile uintptr_t wav_seed_pending = 0;
 static volatile int wav_seed_busy = 0;
+
+/* the blocks the audio thread appended to the history of a WAV route, and
+   the last re-seat it served: the block it starts and the WAV ms it seeks
+   to, published under an odd/even sequence (vj_perform_wav_note_seat) */
+static volatile long long wav_live_blocks = 0;
+static volatile int wav_seat_seq = 0;
+static volatile long long wav_seat_block = 0;
+static volatile int wav_seat_ms = 0;
+
+/* the inputs the audio thread shaped its blocks with, from the block they
+   last changed at (vj_perform_wav_last_xport), published the same way */
+static volatile int wav_xport_seq = 0;
+static volatile long long wav_xport_block = 0;
+static volatile int wav_xport_vals[4] = { 1, 1, 0, 0 };    /* speed, sfd, mode, reset */
+static volatile float wav_xport_rate = 1.0f;
 
 /* held while a renderer copies from the playing history, and while that
    history is freed */
@@ -11121,6 +11138,104 @@ long vj_perform_wav_seed_frame(void *ptr)
     return (s && atomic_load_int(&s->seeded)) ? s->seed_frame : -1;
 }
 
+/* the audio block the state was taken at and the WAV frame that block
+   starts at (-1 unknown); 0 when it was not taken */
+int vj_perform_wav_seed_block(void *ptr, long long *block, double *wav_pos)
+{
+    wav_seed_t *s = (wav_seed_t*)ptr;
+
+    if(!s || !atomic_load_int(&s->seeded))
+        return 0;
+    *block = s->block;
+    *wav_pos = s->wav_pos;
+    return 1;
+}
+
+/* audio thread, the route tick: the WAV is re-seated at ms from the next
+   block on */
+void vj_perform_wav_note_seat(long ms)
+{
+    const int seq = atomic_load_int(&wav_seat_seq);
+
+    atomic_store_int(&wav_seat_seq, seq + 1);
+    __sync_synchronize();
+    atomic_store_long_long(&wav_seat_block, atomic_load_long_long(&wav_live_blocks));
+    atomic_store_int(&wav_seat_ms, (int)ms);
+    __sync_synchronize();
+    atomic_store_int(&wav_seat_seq, seq + 2);
+}
+
+#ifdef HAVE_JACK
+/* audio thread, each block appended to the history: the inputs it is
+   shaped with, published when they change */
+static void vj_perform_wav_note_xport(int speed, int sfd, int mode, int reset, double rate)
+{
+    static int valid = 0;
+    static int last[4];
+    static float last_rate;
+    const int v[4] = { speed, sfd, mode, reset };
+    const float r = (float)rate;
+    const int seq = atomic_load_int(&wav_xport_seq);
+
+    if(valid && v[0] == last[0] && v[1] == last[1] && v[2] == last[2] && v[3] == last[3] && r == last_rate)
+        return;
+    valid = 1;
+    memcpy(last, v, sizeof(last));
+    last_rate = r;
+
+    atomic_store_int(&wav_xport_seq, seq + 1);
+    __sync_synchronize();
+    atomic_store_long_long(&wav_xport_block, atomic_load_long_long(&wav_live_blocks));
+    for(int i = 0; i < 4; i++)
+        atomic_store_int(&wav_xport_vals[i], v[i]);
+    wav_xport_rate = r;
+    __sync_synchronize();
+    atomic_store_int(&wav_xport_seq, seq + 2);
+}
+#endif
+
+/* the inputs in force from audio block *block on: returns a sequence
+   number that changes with them */
+int vj_perform_wav_last_xport(long long *block, int *speed, int *sfd, int *mode, int *reset, float *rate)
+{
+    for(;;) {
+        const int seq = atomic_load_int(&wav_xport_seq);
+        if(seq & 1) {
+            sched_yield();
+            continue;
+        }
+        __sync_synchronize();
+        *block = atomic_load_long_long(&wav_xport_block);
+        *speed = atomic_load_int(&wav_xport_vals[0]);
+        *sfd = atomic_load_int(&wav_xport_vals[1]);
+        *mode = atomic_load_int(&wav_xport_vals[2]);
+        *reset = atomic_load_int(&wav_xport_vals[3]);
+        *rate = wav_xport_rate;
+        __sync_synchronize();
+        if(atomic_load_int(&wav_xport_seq) == seq)
+            return seq;
+    }
+}
+
+/* the last re-seat the audio thread served: returns its sequence number
+   (it changes with every re-seat) */
+int vj_perform_wav_last_seat(long long *block, int *ms)
+{
+    for(;;) {
+        const int seq = atomic_load_int(&wav_seat_seq);
+        if(seq & 1) {
+            sched_yield();
+            continue;
+        }
+        __sync_synchronize();
+        *block = atomic_load_long_long(&wav_seat_block);
+        *ms = atomic_load_int(&wav_seat_ms);
+        __sync_synchronize();
+        if(atomic_load_int(&wav_seat_seq) == seq)
+            return seq;
+    }
+}
+
 /* a cursor that runs backwards reads this much further back */
 void vj_perform_wav_seed_reach_back(void *ptr, double seconds)
 {
@@ -11132,7 +11247,8 @@ void vj_perform_wav_seed_reach_back(void *ptr, double seconds)
 #ifdef HAVE_JACK
 /* on the audio thread, before the block's history append: only the small
    state, the history stays where it is */
-static void vj_perform_wav_seed_serve(performer_t *live, int frame_bytes, int client_rate, int sync_source)
+static void vj_perform_wav_seed_serve(performer_t *live, int frame_bytes, int client_rate, int sync_source,
+                                      double wav_pos)
 {
     wav_seed_t *s;
 
@@ -11164,6 +11280,8 @@ static void vj_perform_wav_seed_serve(performer_t *live, int frame_bytes, int cl
         s->seed_frame = vj_audio_mux_captured_frames() - 1;
         if(s->seed_frame < 0)
             s->seed_frame = 0;
+        s->block = atomic_load_long_long(&wav_live_blocks);
+        s->wav_pos = wav_pos;
         s->client_rate = client_rate;
         s->frame_bytes = frame_bytes;
         s->sync_key = live->external_audio_last_sync_key;
@@ -12150,11 +12268,17 @@ int vj_perform_queue_audio_chunk_ext(
                                                 audio_mix_mode == VJ_AUDIO_MIX_ORIGINAL_EXTERNAL);
 
             if (p && fresh != NULL) {
-                vj_perform_wav_seed_serve(p, frame_bytes, client_rate, sync_source_now);
+                vj_perform_wav_seed_serve(p, frame_bytes, client_rate, sync_source_now,
+                                          vj_audio_sync_wav_block_pos(&info->settings->audio_sync));
                 vj_external_audio_history_append(p,
                                                  fresh,
                                                  client_frames_to_write,
                                                  frame_bytes);
+                vj_perform_wav_note_xport(speed, route_sfd,
+                                          sync_source_now == VJ_AUDIO_SYNC_SOURCE_WAV_FILE ?
+                                              sync_mode : VJ_WAV_TRANSPORT_OTHER_SOURCE,
+                                          sync_reset_seq_now, rate);
+                atomic_add_fetch_old_long_long(&wav_live_blocks, 1);
             }
 
 

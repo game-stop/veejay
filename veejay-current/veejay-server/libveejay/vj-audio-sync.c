@@ -2458,11 +2458,14 @@ static void sync_wav_note_audible_locked(vj_audio_sync_shared_t *s, double ring_
         sync_store_i(&s->wav_audible_ms, (int)ms);
         sync_store_l(&s->wav_audible_stamp_ms, sync_now_ms());
     }
+    s->wav_block_pos = (double)file_frame + (ring_pos - floor(ring_pos));
+    s->wav_block_pos_valid = 1;
 }
 
 static void sync_wav_forget_audible_locked(vj_audio_sync_shared_t *s)
 {
     s->wav_map_valid = 0;
+    s->wav_block_pos_valid = 0;
     sync_store_l(&s->wav_audible_stamp_ms, 0);
     sync_store_i(&s->wav_audible_ms, -1);
 }
@@ -2485,6 +2488,14 @@ int vj_audio_sync_wav_audible_ms(vj_audio_sync_shared_t *s, int max_age_ms)
         return -1;
 
     return sync_load_i(&s->wav_audible_ms);
+}
+
+double vj_audio_sync_wav_block_pos(vj_audio_sync_shared_t *s)
+{
+    if(!s || !s->wav_block_pos_valid ||
+       sync_load_i(&s->source) != VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
+        return -1.0;
+    return s->wav_block_pos;
 }
 
 
@@ -4785,6 +4796,7 @@ static void sync_wav_note_seek_locked(vj_audio_sync_shared_t *s)
         ms = 2147483647LL;
     sync_store_i(&s->wav_audible_ms, (int)ms);
     sync_store_l(&s->wav_audible_stamp_ms, sync_now_ms());
+    s->wav_block_pos_valid = 0;
 }
 
 /* a WAV that does not loop ended: plays what is left in the ring at the

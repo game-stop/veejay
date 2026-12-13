@@ -609,8 +609,19 @@ of source or of the Track Align reset clears the history as it does live.
 That stage keeps a history of the stream heard before: its cursors and deck
 state are taken from the playing route at the first audio block of the
 recording, and the mux copies the history they read from the playing route
-when it runs, so the muxed audio continues where live playback was. Frames
-recorded before that block keep their recorded audio. For a reverse
+when it runs, so the muxed audio continues where live playback was. In
+trick-play monitor and Track Align the stage follows the audio thread block
+for block: the WAV stream continues from the position it had in the block
+the state was taken at,
+every re-seat the audio thread served starts at the audio block it served it
+in and at the position it seated, and each block is shaped with the speed,
+frame repeat, rate and mode the audio thread used for it, so the stage reads
+the stream it read live. Those blocks are paired with the recorded frames by
+the block the state was taken at, moved by up to two frames to where most
+re-seats meet the frame that showed their loop edge. A re-seat more than 50
+frames away from the frame that recorded it, and arming the route, start at
+their frame. Frames recorded before the block the state was taken at keep
+their recorded audio. For a reverse
 recording the history reaches back as far as the recording is long. The
 playing route keeps its history for about four minutes; when the history
 needed was overwritten or cleared before the mux ran, or the clip's audio
