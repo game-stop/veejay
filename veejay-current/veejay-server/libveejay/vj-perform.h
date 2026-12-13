@@ -121,11 +121,15 @@ void vj_perform_wav_note_seat(long ms);
 int vj_perform_wav_last_seat(long long *block, int *ms);
 int vj_perform_wav_last_xport(long long *block, int *speed, int *sfd, int *mode, int *reset, float *rate);
 void *vj_perform_wav_transport_new(int audio_rate, int audio_chans, int audio_bps, double video_fps,
-                                   void *seed, int *seeded, double *lag_seconds, int *cut);
+                                   void *seed, int *seeded, double *lag_seconds, int *cut,
+                                   const char *wav_path, int wav_loop);
 void vj_perform_wav_transport_free(void *ptr);
 int vj_perform_wav_transport_block(void *ptr, uint8_t *out, const uint8_t *fresh, int frames, int frame_bytes,
                                    int sync_mode, int reset_seq, int speed, int sfd, double runtime_rate,
-                                   int client_rate);
+                                   int client_rate, long wav_ms);
+/* the route tick: the WAV time (ms) of the frame of the next audio block, -1
+   when no WAV route plays there; reverse reads the WAV from there */
+void vj_perform_wav_note_target(long ms, const char *path, int loop);
 int vj_perform_queue_audio_chunk_crossfade(
     veejay_t *info,
     int client_frames_to_write,

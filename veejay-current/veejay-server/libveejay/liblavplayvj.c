@@ -16587,6 +16587,17 @@ static void veejay_audio_sync_route_tick(veejay_t *info)
     if(atomic_load_int(&s->source) == VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
         vj_audio_sync_wav_cue(s, cue_ms);
 
+    /* the WAV time of the frame this block is for: reverse reads the WAV
+       from there */
+    if(bound && audible && atomic_load_int(&s->source) == VJ_AUDIO_SYNC_SOURCE_WAV_FILE) {
+        const int use_delta = (veejay_sample_audio_sync_mode_is_track_align(mode) && confidence > 0);
+        vj_perform_wav_note_target(veejay_audio_sync_sample_start_ms(info, (long)frame, video_anchor,
+                                                                     wav_anchor_ms, delta_frames, use_delta),
+                                   s->wav_path, atomic_load_int(&s->wav_loop));
+    }
+    else
+        vj_perform_wav_note_target(-1, NULL, 0);
+
     rs->sample_id = sid;
     rs->audible = audible;
     rs->reseat_seq = reseat_seq;

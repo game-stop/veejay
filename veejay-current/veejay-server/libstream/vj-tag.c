@@ -2627,6 +2627,14 @@ static void vj_tag_close_encoder_resources(vj_tag *tag)
         return;
 
     if(tag->encoder) {
+        /* the frames the encoder still holds */
+        if(tag->encoder_file) {
+            int len;
+            while((len = vj_avcodec_encode_drain(tag->encoder, vj_avcodec_get_buf(tag->encoder), tag->encoder_max_size)) > 0) {
+                if(lav_write_frame(tag->encoder_file, vj_avcodec_get_buf(tag->encoder), len, 1) < 0)
+                    break;
+            }
+        }
         vj_avcodec_stop(tag->encoder, tag->encoder_format);
         tag->encoder = NULL;
     }
@@ -3960,11 +3968,9 @@ int vj_tag_record_frame(int t1, uint8_t *buffer[4], uint8_t *abuff, int audio_si
         return -1;
     }
 
-    if( ret == 0 ) {
-        return (vj_tag_continue_record(t1));
-    }
-
-    if(tag->encoder_file ) {
+    /* a frame the encoder holds back comes out later, each frame a chunk of
+       its own; the audio of every frame is written with its call */
+    while(ret > 0 && tag->encoder_file) {
         if(lav_write_frame(tag->encoder_file, vj_avcodec_get_buf(tag->encoder), ret,1) < 0)
         {
             veejay_msg(VEEJAY_MSG_ERROR, "%s", lav_strerror());
@@ -3974,13 +3980,14 @@ int vj_tag_record_frame(int t1, uint8_t *buffer[4], uint8_t *abuff, int audio_si
             }
             return -1;
         }
-    
-        if(audio_size > 0 && abuff)
+        ret = vj_avcodec_encode_pending(tag->encoder, vj_avcodec_get_buf(tag->encoder), tag->encoder_max_size);
+    }
+
+    if(tag->encoder_file && audio_size > 0 && abuff)
+    {
+        if(lav_write_audio(tag->encoder_file, abuff, audio_size))
         {
-            if(lav_write_audio(tag->encoder_file, abuff, audio_size))
-            {
-                veejay_msg(VEEJAY_MSG_ERROR, "Error writing output audio [%s]",lav_strerror());
-            }
+            veejay_msg(VEEJAY_MSG_ERROR, "Error writing output audio [%s]",lav_strerror());
         }
     }
     /* write OK */

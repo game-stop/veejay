@@ -413,6 +413,51 @@ static inline const int16_t *mux_wav_frame(mux_wav_t *w, long long k)
     return w->win + (k - w->win_start) * w->chans;
 }
 
+/* the WAV reader for the engine's reverse transport, which reads the WAV
+   itself (vj_perform.c): the same reader as the mux's */
+void *vj_audio_mux_wav_reader_open(const char *path, int loop)
+{
+    char reason[256];
+    mux_wav_t *w = (mux_wav_t*)calloc(1, sizeof(mux_wav_t));
+
+    if(!w)
+        return NULL;
+    if(!mux_wav_open(w, path, loop, reason, sizeof(reason))) {
+        veejay_msg(VEEJAY_MSG_WARNING, "%s cannot read %s backwards: %s", MUX_LOG, path, reason);
+        free(w);
+        return NULL;
+    }
+    /* read backwards: a window ends a little past the frame it is read for */
+    w->margin = MUX_WAV_WINDOW - 8192;
+    return w;
+}
+
+void vj_audio_mux_wav_reader_close(void *reader)
+{
+    mux_wav_t *w = (mux_wav_t*)reader;
+
+    if(!w)
+        return;
+    mux_wav_close(w);
+    free(w);
+}
+
+int vj_audio_mux_wav_reader_format(void *reader, int *rate, int *chans)
+{
+    mux_wav_t *w = (mux_wav_t*)reader;
+
+    if(!w || w->error)
+        return 0;
+    *rate = w->info.sample_rate;
+    *chans = w->chans;
+    return 1;
+}
+
+const int16_t *vj_audio_mux_wav_reader_frame(void *reader, long long k)
+{
+    return mux_wav_frame((mux_wav_t*)reader, k);
+}
+
 /* ------------------------------------------------------------ helpers */
 
 static inline void mux_map_channels(const float *in, int in_chans, float *out, int out_chans, float gain)
@@ -659,32 +704,15 @@ static int mux_reserve_output(const char *src, int slot, char *out, size_t out_l
 /* writes the frames a libavcodec encoder still holds, one chunk each */
 static int mux_encoder_flush(void *encoder, lav_file_t *out, long *written, int max_size)
 {
-    vj_encoder *av = (vj_encoder*)encoder;
-    AVPacket *pkt;
-    int ok = 1;
+    uint8_t *buf = vj_avcodec_get_buf((vj_encoder*)encoder);
+    int len;
 
-    if(!av || !av->context)
-        return 1;
-
-    pkt = av_packet_alloc();
-    if(!pkt)
-        return 0;
-
-    avcodec_send_frame(av->context, NULL);
-    while(avcodec_receive_packet(av->context, pkt) == 0) {
-        if(pkt->size > 0 && pkt->size <= max_size) {
-            if(lav_write_frame(out, pkt->data, pkt->size, 1) < 0) {
-                ok = 0;
-                av_packet_unref(pkt);
-                break;
-            }
-            (*written)++;
-        }
-        av_packet_unref(pkt);
+    while((len = vj_avcodec_encode_drain(encoder, buf, max_size)) > 0) {
+        if(lav_write_frame(out, buf, len, 1) < 0)
+            return 0;
+        (*written)++;
     }
-
-    av_packet_free(&pkt);
-    return ok;
+    return 1;
 }
 
 /* ------------------------------------------------------- WAV runs */
@@ -1147,7 +1175,8 @@ static int mux_run(mux_job_t *job)
         if(seed_frame < 0 || seed_frame >= frames || (first_wav >= 0 && seed_frame > first_wav + 2))
             seed_frame = -1;
         xsim = vj_perform_wav_transport_new((int)rate, chans, chans * 2, fps,
-                                            seed_frame >= 0 ? job->rq.seed : NULL, &seeded, &lag, &cut);
+                                            seed_frame >= 0 ? job->rq.seed : NULL, &seeded, &lag, &cut,
+                                            job->wav_path, job->loop);
         if(xsim && seeded == 1)
             veejay_msg(VEEJAY_MSG_INFO, "%s the transport continues as it played from frame %ld: its cursor %.2f s "
                        "behind the newest audio%s", MUX_LOG, seed_frame, lag,
@@ -1398,15 +1427,17 @@ static int mux_run(mux_job_t *job)
                 goto done;
             }
             /* 0: a frame threaded encoder holds the frame back; it comes
-               out later or at the flush. The audio of a frame does not have
-               to follow its video chunk, only the totals must match. */
-            if(len > 0) {
+               out later or at the flush, each frame a chunk of its own. The
+               audio of a frame does not have to follow its video chunk, only
+               the totals must match. */
+            while(len > 0) {
                 if(lav_write_frame(out, vj_avcodec_get_buf((vj_encoder*)encoder), len, 1) < 0) {
                     veejay_msg(VEEJAY_MSG_ERROR, "%s cannot write frame %ld to %s: %s", MUX_LOG, n, job->out_path,
                                errno == ENOSPC ? "disk full" : lav_strerror());
                     goto done;
                 }
                 written++;
+                len = vj_avcodec_encode_pending(encoder, vj_avcodec_get_buf((vj_encoder*)encoder), max_size);
             }
         }
 
@@ -1468,6 +1499,12 @@ static int mux_run(mux_job_t *job)
                 const unsigned int x = by_block ? xword[n] : mux_map_xport(&job->rq, n, &xr);
                 const int speed = MUX_XPORT_SPEED(x);
                 const int sfd = MUX_XPORT_SFD(x);
+                int seat_flag = 0;
+                const long long fr = mux_map_frame(&job->rq, n + 1, &seat_flag);
+                /* reverse reads the WAV from the frame of the block, as live
+                   does: the audio thread renders the block of a recorded frame
+                   when the engine is at the next frame */
+                const long wav_ms = (fr >= (long long)job->rq.video_anchor) ? mux_map_ms(&job->rq, fr) : -1;
                 int stage;
 
                 for(int i = 0; i < ns * chans; i++)
@@ -1478,7 +1515,7 @@ static int mux_run(mux_job_t *job)
                 stage = vj_perform_wav_transport_block(xsim, (uint8_t*)shaped16, (const uint8_t*)fresh16, ns,
                                                        chans * 2, MUX_XPORT_MODE(x), MUX_XPORT_RESET(x),
                                                        speed, sfd, by_block ? (double)xrate[n] : xr,
-                                                       (int)rate) > 0 &&
+                                                       (int)rate, wav_ms) > 0 &&
                         memcmp(shaped16, fresh16, (size_t)ns * (size_t)chans * sizeof(int16_t)) != 0;
 
                 if(use_wav) {
