@@ -32,6 +32,13 @@
 
 #define VJ_AUDIO_SYNC_ALIGN_FEATURES 4096
 
+/* longest seam crossfade, output frames */
+#define VJ_AUDIO_SYNC_SEAM_MAX_FRAMES 512
+
+/* vj_audio_sync_wav_seek flags: the stream was just armed at this position,
+   wait for its first data instead of pre-reading a cue */
+#define VJ_AUDIO_SYNC_SEEK_FRESH 1
+
 static inline int vj_audio_sync_mode_is_control_only(int mode)
 {
     return mode == VJ_AUDIO_SYNC_MODE_LIVE_EXTERNAL;
@@ -278,6 +285,80 @@ typedef struct vj_audio_sync_shared_t
     volatile int wav_plain_lock_delta_frames;
     volatile int wav_plain_lock_confidence_pct;
 
+    /* WAV position map, under ring_lock: ring frame wav_map_abs holds the
+       unwrapped WAV frame wav_map_file_frame, the count of frames from the
+       start of the file that keeps running when a looping WAV wraps (the
+       file frame is that modulo wav_map_total_frames) */
+    int wav_map_valid;
+    int wav_map_loop;
+    long long wav_map_abs;
+    long long wav_map_file_frame;
+    long long wav_map_total_frames;
+    /* WAV position of the first frame of the last rendered output block */
+    volatile int wav_audible_ms;
+    volatile long wav_audible_stamp_ms;
+    /* the same in WAV frames with the resampler's fraction, for the thread
+       that rendered the block (vj_audio_sync_wav_block_pos) */
+    double wav_block_pos;
+    int wav_block_pos_valid;
+
+    /* WAV stream in the ring, under ring_lock: blocks the sync thread read
+       from a reader of another generation are dropped when published, and
+       ring frames before stream_start_abs belong to an earlier stream */
+    int stream_gen;
+    long long stream_start_abs;
+
+    /* seek requests, lock free: the next output block the monitor or bridge
+       renderer produces starts at WAV position seek_req_ms
+       (vj_audio_sync_wav_seek) */
+    volatile int seek_req_seq;
+    volatile int seek_req_ms;
+    volatile int seek_req_flags;
+    /* the request the renderers work on, under ring_lock */
+    int seek_done_seq;
+    int seek_pending;
+    int seek_ms;
+    int seek_flags;
+    int seek_faded;
+    long long seek_elapsed_dst;
+    int seek_dst_rate;
+
+    /* cue: a second reader of the same file, opened and pre-read by the sync
+       thread at a position a later seek is expected to ask for, so the seek
+       is served without waiting for the disk. cue_hint_ms comes from the
+       caller (vj_audio_sync_wav_cue), cue_urgent_ms from a seek that found
+       neither the ring nor the cue at its position; -1 = none. */
+    volatile int cue_hint_ms;
+    volatile int cue_urgent_ms;
+    /* the pre-read cue, under ring_lock */
+    int cue_ready;
+    int cue_gen;
+    int cue_file_generation;
+    int cue_ms;
+    int cue_channels;
+    int cue_rate;
+    int cue_loop;
+    int cue_frames;
+    long long cue_first;
+    long long cue_total_frames;
+    uint8_t *cue_buf;
+    int cue_buf_frames;
+
+    /* seam: the old stream rendered past a seek point, faded out while the
+       new position fades in, under ring_lock */
+    int16_t seam_buf[VJ_AUDIO_SYNC_SEAM_MAX_FRAMES * 2];
+    int seam_len;
+    int seam_pos;
+
+    /* the monitor renderer's last call and the ring lead it wants ahead of
+       its read position; the sync thread reads a WAV ahead of the renderer
+       by that much instead of pacing itself by the wall clock */
+    volatile long monitor_stamp_ms;
+    volatile int monitor_want_lead;
+    /* seeks served from the ring or the cue / seeks that waited */
+    volatile long seeks_served;
+    volatile long seeks_cold;
+
 
 
     double fast_energy;
@@ -431,6 +512,36 @@ int  vj_audio_sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
                                               int force_retarget);
 
 void vj_audio_sync_reset_monitor_transport(vj_audio_sync_shared_t *s);
+
+/* Position in ms of the WAV frame the monitor/bridge renderer put into the
+ * last output block, or -1 when the source is not a WAV file, sync is
+ * disabled or nothing was rendered within max_age_ms. Lock free. */
+int  vj_audio_sync_wav_audible_ms(vj_audio_sync_shared_t *s, int max_age_ms);
+
+/* WAV frame, with its fraction, of the first frame the monitor renderer put
+ * into the last output block, or -1 when unknown (no WAV, waiting for a
+ * seek). For the thread that rendered the block. */
+double vj_audio_sync_wav_block_pos(vj_audio_sync_shared_t *s);
+
+/* The monitor renderer's interpolation between two 16-bit samples a and b
+ * at frac (0..1) past a, clipped. */
+int vj_audio_sync_lerp_s16(int a, int b, double frac);
+
+/* WAV seeks without reopening the stream. Lock free, any thread.
+ *
+ * vj_audio_sync_wav_seek: the next block the monitor or bridge renderer
+ * produces starts at WAV position ms. The renderer serves it, in order of
+ * preference, from audio already in the ring, from the cue, or by asking
+ * the sync thread for a cue at that position and staying silent until it
+ * is there; it then skips the time that passed, so the WAV lands where it
+ * would have been. The old position fades out while the new one fades in
+ * (8 ms).
+ *
+ * vj_audio_sync_wav_cue: position a coming seek will most likely ask for,
+ * -1 for none. The sync thread opens a second reader there and pre-reads
+ * it, so that seek is served on the sample. */
+void vj_audio_sync_wav_seek(vj_audio_sync_shared_t *s, long ms, int flags);
+void vj_audio_sync_wav_cue(vj_audio_sync_shared_t *s, long ms);
 
 int  vj_audio_sync_get_snapshot(vj_audio_sync_shared_t *s,
                                 vj_audio_sync_snapshot_t *dst);

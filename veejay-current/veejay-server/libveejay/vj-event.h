@@ -63,6 +63,7 @@ void    vj_event_sdl_identify(void *ptr, const char format[], va_list ap);
 void    vj_event_sdl_display_set(void *ptr, const char format[], va_list ap);
 void    vj_event_audio_mix_mode(void *ptr, const char format[], va_list ap);
 void    vj_event_audio_mix_crossfade(void *ptr, const char format[], va_list ap);
+void    vj_event_audio_master_dynamics(void *ptr, const char format[], va_list ap);
 void    vj_event_chain_fade_kf_status(void *ptr, const char format[], va_list ap);
 void    vj_event_chain_fade_kf_clear(void *ptr, const char format[], va_list ap);
 void    vj_event_chain_fade_kf_audio(void *ptr, const char format[], va_list ap);
@@ -174,6 +175,7 @@ void 	vj_event_sample_set_descr			(	void *ptr, 	const char format[], 	va_list ap
 void 	vj_event_sample_set_end			(	void *ptr, 	const char format[], 	va_list ap	);
 void	vj_event_sample_set_freeze_play		(	void *ptr, 	const char format[],	va_list ap	);
 void 	vj_event_sample_set_loop_type		(	void *ptr, 	const char format[], 	va_list ap	);
+void	vj_event_sample_set_slow_mode		(	void *ptr,	const char format[],	va_list ap	);
 void	vj_event_sample_set_rand_loop		(	void *ptr, 	const char format[],	va_list ap );
 void 	vj_event_sample_set_position			(	void *ptr,	const char format[],	va_list ap	);
 void	vj_event_sample_skip_frame		(	void *ptr,	const char format[], 	va_list ap	);

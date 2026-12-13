@@ -27,6 +27,11 @@ int vj_jack_read(void *data, int len);
 int vj_jack_capture_read(void *data, int len);
 int vj_jack_get_rate(void);
 int vj_jack_set_volume(int volume);
+int vj_jack_get_volume(void);
+/* per output block: the volume (0..100) the engine applies to it, after
+   moving the master volume between the engine and the device. 100 while
+   input passthrough is on or engine_can_apply is 0 (the device applies it). */
+int vj_jack_engine_volume(int engine_can_apply);
 void vj_jack_flush(void);
 int vj_jack_pause(void);
 int vj_jack_resume(void);

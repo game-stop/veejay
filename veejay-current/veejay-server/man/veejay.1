@@ -327,6 +327,23 @@ In dummy mode there is no source audio, so enabling or muting audio still result
 in silent output, but the master clock remains valid. If JACK output cannot be
 opened, the audio producer can still run and fall back to the monotonic clock.
 
+The audio producer moves the sample position once per block of audio it
+queues. When a sample plays, every video frame presents the next of these
+moves, in order, at the pace of the video clock: the picture walks the same
+frames as the audio (loop edges, ping-pong, random loop, speed, frame repeat)
+without repeating or skipping a frame when the audio producer waits for room
+in the JACK buffer. The picture stays as few moves behind the newest one as
+that waiting allows: when it has held a spare move for two seconds it drops
+one, at the next loop edge or jump when one comes soon. With frame repeat it
+drops only a whole frame with all its repeats, at a frame boundary, and only
+when it has held that many spare moves for two seconds, so slow motion shows
+every step of the frames it shows. A seek or a sample
+change shows on the next video frame. A change of speed or direction,
+including a ping-pong turn in an audio sync mode that follows the transport,
+keeps the timing of the video clock, so it repeats no frame. A stream takes
+its picture from its source; its position, which a Locked FX timeline
+follows, moves the same way: one step per video frame.
+
 The
 .BR -a/--audio
 option controls source/media playback audio. With
@@ -392,6 +409,16 @@ External sync source, for example JACK or WAV sync/monitor source when active.
 Silence.
 .RE
 
+The recorder writes a frame once its audio is complete: the picture waits up
+to three frames for the audio thread, so a recording has no gaps while the
+audio thread runs a little late, and only past that is the missing audio
+silence. The first frame takes its audio from the block the audio thread
+began one presented frame after that frame, every later frame the block that
+follows. A frame the encoder holds back is written later as a frame of its
+own, and the frames still held when the recording stops or splits are written
+before the file is closed, so a recording has every frame it was given and
+the audio of each.
+
 Use
 .B veejay -u
 or
@@ -421,9 +448,231 @@ Monitor external passthrough.
 Tempo-follow controller.
 .RE
 
-Sync sources can be JACK input, a PCM WAV file, or a pushed controller/source
+Sync sources can be JACK input, a WAV file, or a pushed controller/source
 state, depending on the runtime command used. Tempo bridge and tempo follow use
 target BPM, beat phase, confidence, and correction-limit controls.
+
+.SS WAV profile slots
+
+A WAV file used as sync source or as the audio route of a sample is stored in
+one of four WAV profile slots. Supported files are RIFF WAVE files with
+integer PCM samples of 8, 16, 24 or 32 bits, or IEEE float samples of 32 or 64
+bits, mono or stereo, at 1000 to 384000 Hz, including the extensible format
+header and samples padded to a wider container (for example 24 bits in 4
+bytes). The header is parsed when a slot is stored; a file that cannot be
+played is refused with the reason in the log. Audio is played at 16 bits and
+resampled to the JACK rate.
+
+The slot table is saved with the sample list. Loading a sample list restores
+the slots it was saved with and clears the others. Reloading a watched sample
+list, or a sample list sent by a client, stores the slots it lists and keeps
+the others. Appending a sample list only fills empty slots. A sample list that
+has no slot table leaves the slots as they are.
+
+A sample with a WAV route maps its switch frame (video anchor) to a WAV
+position (WAV anchor). In track align mode the stored correction learned by
+the alignment servo is added to that mapping while its confidence is above
+zero. Applying the lock, in track align mode with a confident correction,
+folds the correction into the WAV anchor (or, when that would start before
+the file, into a later switch frame) and clears it, so the mapping holds in
+every mode. In other modes the stored correction is not applied, and applying
+the lock leaves the sample unchanged.
+
+Frame F of the sample plays the WAV at the WAV anchor plus the time from the
+switch frame to F at the sample's frame rate. The WAV streams forward at its
+own rate from where it was put and is put back on this mapping, re-seated,
+at every jump of the sample transport: at every loop edge (a normal loop
+wrapping forward or in reverse, a marker loop, a ping-pong bounce, a random
+loop jump) the output block of the frame the loop lands on starts at that
+frame's WAV position, and so does the block after a seek (set frame, skip, go
+to start or end, restarting or selecting the sample, editing the route or its
+anchors). Frame repeat does not move the frame and re-seats nothing. Between
+jumps the WAV runs at its own rate: at speed 1 it stays on the mapping; at
+other speeds, in reverse and with frame repeat, clean monitor and track align
+let it run on and it drifts until the next jump, while trick-play monitor
+reshapes the stream with the transport. In reverse, the modes that follow the
+transport (trick-play monitor, the mode a queue route plays in, Track Align and
+the tempo bridge) read the WAV itself backwards: the audio block of frame F
+plays the part of the WAV that frame F plays forward, from its end,
+interpolated as the forward stream is. The cursor runs on from block to block
+and is re-seated, with a crossfade, where it is more than a frame and a half
+away from the picture. Track align corrections that move the
+picture do not re-seat the WAV. Before the switch frame the sample plays its
+own audio and the WAV waits at the switch frame's position.
+
+A re-seat is served from audio already read or from a position the reader
+prepared ahead of time (the loop start, or the loop end in reverse), so a loop
+wraps on the sample; the old position fades out over 8 ms while the new one
+fades in. A jump the reader could not prepare (a random loop, a seek) waits
+for the disk and is silent for that time, then starts where the WAV would
+have been. The loop flag of the slot only decides what happens at the end of
+the WAV file: with it the WAV wraps to its start, without it the WAV ends and
+is silent until the next re-seat.
+
+A sample route is in force only while its sample plays. Selecting another
+sample, a stream or plain mode (by VIMS, the sequencer, a sequence pattern or
+a multitrack program change) hands the audio back to the global default: the
+audio sync settings the global audio sync commands (status, mode, JACK
+source, WAV source) last made. A global WAV resumes where it would have been
+had it played on. Without a global source each sample plays its own audio. A
+sample with a route of its own takes the audio over again when selected.
+
+While a sample with a WAV or JACK route plays, the global audio sync commands
+change only the global default, and only the settings they name: the route
+stays in force and the new default applies once the sample is left. Switching
+audio sync off (status 0 or mode off) is the exception: it switches the route
+of the playing sample off as well, and the sample plays its own audio until
+it is left or selected again, its route is set, re-armed or has a correction
+applied, or a global command switches audio sync on again, which gives the
+audio back to the route.
+
+The slot table and waveform peaks of a slot or of a sample's own audio can be
+queried by VIMS. Peaks are computed by a low priority worker thread and
+cached; a request that is not ready yet answers pending and is asked again.
+Peaks of a sample use the frame numbers of the sample start and end points.
+
+.SS Master volume, master dynamics and output status
+
+The JACK volume is the master volume. It is applied to the final output, so it
+covers original audio, generated silence, tempo bridge, track align, WAV
+playback and transition audio, ahead of the master dynamics. While monitor
+passthrough sends the JACK input straight to the output, JACK applies it to
+the passthrough instead. It can be set while audio playback is not running and
+applies when the JACK output opens.
+
+The master dynamics are the last stage of the output, after the master
+volume. VIMS_AUDIO_MASTER_DYNAMICS (284) takes a mode, a ceiling in 0.1 dBFS
+(-120..0) and a limiter release in milliseconds (10..2000); values outside
+the ranges are clamped. The modes are:
+.RS
+.IP 0 3
+Hard clip at full scale: samples past full scale are clipped.
+.IP 1 3
+Soft clip (the default): below a knee 2 dB under the ceiling the signal is
+unchanged; above it peaks bend smoothly towards the ceiling, which they never
+reach. No latency.
+.IP 2 3
+Soft clip and look-ahead limiter: a soft clipper rounds peaks off above the
+ceiling, then a peak limiter with 3 ms look-ahead, linked over both channels,
+brings what remains down to the ceiling. No sample leaves above the ceiling;
+the gain falls ahead of a peak and recovers with the release time. The
+look-ahead delays the output by 3 ms; the video clock, the beat detector's
+heard latency and track align account for it.
+.RE
+
+The defaults are soft clip, a ceiling of -1.0 dBFS and a release of 120 ms.
+Changes of the ceiling and the master volume are ramped, and a mode change
+crossfades over 20 ms. The settings are not saved. With original plus external
+audio mixed, the mixer keeps the blend 3 dB below full scale between the end
+points of the crossfade, so the sum never exceeds full scale ahead of the
+dynamics. While monitor passthrough sends the JACK input straight to the
+output, the master dynamics do not apply to it.
+
+The status line reports, in tokens 185 to 191: the position in milliseconds of
+the WAV that is audible (-1 when none plays), the drift in milliseconds of that
+position from the position the anchors of the playing sample give for the
+frame of that output block (positive when the audio is ahead of the picture,
+0 when no anchor applies), the output peak since the previous status line in
+permille of full scale after the master volume and the master dynamics, the
+number of output blocks that left the master dynamics with a sample at full
+scale (with soft clip or the limiter and a ceiling below 0 dBFS none does),
+the number of output xruns and underruns, the master volume (0..100), and a
+bit mask of the WAV profile slots in use (bit 0 is slot 1). Tokens 192 to 195
+report the master dynamics mode, ceiling and release, and the largest gain
+reduction since the previous status line in 0.1 dB.
+
+.SS Muxing a WAV into a clip
+
+A WAV profile slot can be written into a copy of a sample's clip, which is
+then added as a new sample. The copy holds the frames from the sample start to
+its end; frame n carries the WAV from the WAV time at the first frame plus
+n times the frame duration, sample accurate, so audio and picture stay locked
+over any length. The VIMS event takes the sample (0 is the current sample),
+the slot (0 is the slot the sample is bound to), the WAV time in milliseconds
+at the first frame and the mode. A WAV time of -1 takes it from the sample's
+anchor pair, with the Track Align correction where the engine applies it;
+frames before the switch frame then keep their original audio. Mode 0
+replaces the audio with the WAV; mode 1 adds the WAV to the original audio at
+unity gain with a soft clip above -2.5 dBFS.
+
+The audio is 16-bit PCM at the rate and channel count of the clip's audio, or
+stereo at the JACK rate for a clip without audio. The WAV is resampled with a
+windowed sinc filter; a mono WAV feeds every channel. Past the end of the WAV
+the audio is silent, or wraps when the slot loops. Video frames are copied
+unchanged when all source files are AVI files of one intra-frame codec that
+veejay writes (MJPEG, HuffYUV, LJPEG, LZO, QOI, VJ20, VJ22, IYUV, YV16, DV)
+and one size; otherwise they are encoded with the recorder's codec at the
+project size, or MJPEG when the recorder writes no AVI or QuickTime file.
+
+The copy is written next to the first source file, or into the working
+directory when that directory is not writable, as
+.IR name -wav slot .avi,
+then
+.IR name -wav slot -2.avi
+and so on; an existing file is never overwritten. One mux runs at a time in a
+low priority background thread with its own file handles, so the source sample
+can be deleted meanwhile; a second request while one runs is refused. A mux
+fails, and removes its partial file, when the slot is empty or unplayable, the
+sample is a stream or has no files, the clip does not reach into the WAV, or
+the disk is full.
+
+With automatic mux on, every finished sample recording whose WAV route was
+audible while it recorded is muxed with that WAV, replacing the audio. The
+recorder keeps, for every frame it writes, the source frame that frame showed
+and whether the WAV route was re-seated there, and the mux places the WAV the
+way the route played it (see the WAV route re-seat rules above): the first
+written frame, and every frame the route re-seated on (a loop edge, a
+ping-pong bounce, a random loop jump, a seek, arming the route), starts the
+WAV at the position the anchor pair assigns to its source frame, in whole
+milliseconds and with the Track Align correction in force when the recording
+started. When the picture rendered after a loop edge already shows a later
+frame than the one the loop landed on, the WAV starts at the position of the
+landing frame plus the frames the transport moved on since, as it played
+live. From there the route's WAV stream runs forward at its own rate until
+the next re-seat. The recorder also keeps, per frame, the speed, frame repeat
+and playback rate in force and the audio sync mode of the route, and the mux
+passes that stream through the same transport stage the audio thread plays
+it through: in clean monitor it is heard as it is; in trick-play monitor (the
+mode a queue route plays in) and in Track Align it is reshaped with the
+picture, pitched down by the frame repeat, played faster above speed 1,
+backwards at negative speed by reading the WAV from the frame's position, and
+otherwise reading the audio already heard, with the same cursor,
+interpolation and crossfades as live. A mode change during the
+recording takes effect at the frame it was in force, and a change of mode,
+of source or of the Track Align reset clears the history as it does live.
+That stage keeps a history of the stream heard before: its cursors and deck
+state are taken from the playing route at the first audio block of the
+recording, and the mux copies the history they read from the playing route
+when it runs, so the muxed audio continues where live playback was. In
+trick-play monitor and Track Align the stage follows the audio thread block
+for block: the WAV stream continues from the position it had in the block
+the state was taken at,
+every re-seat the audio thread served starts at the audio block it served it
+in and at the position it seated, and each block is shaped with the speed,
+frame repeat, rate and mode the audio thread used for it, so the stage reads
+the stream it read live. Those blocks are paired with the recorded frames by
+the block the state was taken at, moved by up to two frames to where most
+re-seats meet the frame that showed their loop edge. A re-seat more than 50
+frames away from the frame that recorded it, and arming the route, start at
+their frame. Frames recorded before the block the state was taken at keep
+their recorded audio. For a reverse
+recording the history reaches back as far as the recording is long. The
+playing route keeps its history for about four minutes; when the history
+needed was overwritten or cleared before the mux ran, or the clip's audio
+rate differs from the JACK rate, the stage starts afresh. The tempo bridge mode is muxed as a 1x
+stream, read backwards from the frame's position in reverse.
+At a re-seat the old position fades out over
+8 ms while the new one fades in, with the gains of the live seam. Frames that showed a source frame before the
+switch frame keep their recorded audio, and the WAV starts again at the first
+frame that reaches the switch frame. A jump the live reader had to wait for
+the disk on starts in the muxed file at once, without the silence heard
+live. Sequence recordings and recordings to YUV4MPEG are not muxed. The
+setting is not saved.
+
+The status line reports, in tokens 196 to 198: 1 when automatic mux is on,
+the progress of a running mux in percent (-1 when none runs), and the id of
+the sample the last mux created (0 before the first mux, -1 when the last mux
+failed).
 
 .SS JACK beat detector and beat-driven FX
 
@@ -448,6 +697,48 @@ Beat auto-FX mode values are 0 for off, 1 for primary, 2 for primary plus
 motion, 3 for primary plus motion plus memory, and 4 for chaos. Individual FX
 chain entries can also have beat control enabled or disabled at runtime.
 
+.SH SLOW MOTION
+Frame repeat (VIMS selector 021,
+.BR video.set.slow )
+slows a sample by showing each source frame N times.  Every pair of
+consecutive source frames, the frame on screen (p0) and the frame the sample
+shows next (p1), spans N output frames at the phases 0, 1/N, ..., (N-1)/N; the
+first is p0 itself and the next pair starts with p1, so every source frame is
+shown once per cycle.  The next frame follows the loop: at a loop edge it is
+the start (or end) of the loop, at a ping pong turn the same frame.  Where it
+cannot be known (random loop) the repeated frames hold p0.
+.PP
+How the repeated frames are filled is a setting of the sample, its slow motion
+mode, saved with the sample list and copied with the sample:
+.TP
+.B 0 Blend
+An opacity crossfade from p0 to p1 by the phase.  This is the default.
+.TP
+.B 1 Hold
+Every repeated frame is p0, unchanged.
+.TP
+.B 2 Motion
+Motion-compensated in-between frames.  Once per pair veejay searches the
+motion between p0 and p1 on a downscaled luma plane (about 480x270 for 1080p)
+in 8x8 blocks, and gives every block a confidence from how well it matches and
+whether its vector agrees with its neighbours.  Each in-between frame takes p0
+moved forward and p1 moved back along the vectors to the phase, blended by the
+phase.  Where the confidence is low (occlusions, objects entering or leaving,
+flashes) the output fades smoothly to the crossfade; a pair that is a cut, or
+whose brightness jumps, is a plain crossfade.  Thin lines, fine repetitive
+texture and motion beyond about 48 downscaled pixels per frame (about 190
+pixels at 1080p) are not tracked and fall back to the crossfade.  The search
+runs on the CPU, spread over the OpenMP worker threads.
+.PP
+The mode is set with VIMS selector 294:
+.BI 294: " sample_id mode" ;
+where sample_id 0 selects the playing sample and -1 the last created one, and
+mode is 0, 1 or 2 (OSC
+.BR /sample/slowmode ,
+sendVIMS
+.BR sample.set.slow.mode ).
+Status token 199 reports the slow motion mode of the playing sample, -1 when no
+sample plays.  In plain video mode repeated frames are held.
 .SH FX TIMELINE TRANSPORT
 Every sample and stream owns an FX timeline transport.  Its cursor is the frame
 at which the FX chain is evaluated: parameter keyframe curves, the chain
@@ -1776,8 +2067,8 @@ Set playback speed to 1, 2, 3, 4, 5, 6, 7, 8, or 9.
 
 .TP
 .B [ALT] + [a|s|d|f|g|h|j|k|l]
-Adjust frame duplicator to 1, 2, 3, 4, 5, 6, 7, 8, or 9. Missing frames are
-interpolated.
+Adjust frame duplicator to 1, 2, 3, 4, 5, 6, 7, 8, or 9. The repeated frames
+are filled as the slow motion mode of the sample sets (see SLOW MOTION).
 
 .TP
 .B [SHIFT] + [a,s,d,f,g,h,j,k,l]
@@ -1786,7 +2077,8 @@ Set current mixing channel speed to 1, 2, 3, 4, 5, 6, 7, 8, or 9.
 .TP
 .B [SHIFT] + [ALT] + [a|s|d|f|g|h|j|k|l]
 Adjust current mixing channel frame duplicator to 1, 2, 3, 4, 5, 6, 7, 8, or
-9. Missing frames are interpolated.
+9. The repeated frames are filled as the slow motion mode of that sample sets
+(see SLOW MOTION).
 
 .TP
 .B [0..9]

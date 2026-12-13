@@ -62,6 +62,7 @@
 #include <libxml/parser.h>
 
 #include <libveejay/vj-macro.h>
+#include <libveejay/vj-audio-peaks.h>
 #include <libvje/internal.h>
 
 #include <sys/inotify.h>
@@ -93,6 +94,11 @@ static veejay_t *veejay_info = NULL;
 
 extern void tagParseStreamFX(char *file, xmlDocPtr doc, xmlNodePtr cur, void *font, void *vp, SampleLoadMode load_mode);
 extern void   tag_writeStream( char *file, int n, xmlNodePtr node, void *font, void *vp );
+#ifdef HAVE_JACK
+extern int veejay_audio_sync_wav_profile_set(veejay_t *info, int profile, const char *path, int loop);
+extern int veejay_audio_sync_wav_profile_clear(veejay_t *info, int profile);
+extern int veejay_audio_sync_wav_profile_get(veejay_t *info, int profile, int *loop, char *path, size_t path_len);
+#endif
 extern int vj_tag_highest_valid_id();
 extern int sample_stop_encoder(int s1);
 static void sample_del_internal_ex(sample_info *si, int skip_edl_close, int recycle_id);
@@ -1708,6 +1714,8 @@ static void sample_del_internal_ex(sample_info *si, int skip_edl_close, int recy
 
     int old_id = si->sample_id;
 
+    vj_audio_peaks_sample_forget(old_id);
+
     if (!skip_edl_close) {
         sample_chain_free(old_id, 1);
 
@@ -2650,6 +2658,26 @@ int sample_set_looptype(int s1, int looptype)
         return 1;
     }
     return 0;
+}
+
+int sample_set_slow_mode(int s1, int mode)
+{
+    sample_info *sample = sample_get(s1);
+    if(!sample) return -1;
+
+    if(mode < SAMPLE_SLOW_MODE_BLEND || mode > SAMPLE_SLOW_MODE_MAX)
+        return 0;
+
+    sample->slow_mode = mode;
+    return 1;
+}
+
+/* -1 when the sample does not exist */
+int sample_get_slow_mode(int s1)
+{
+    sample_info *sample = sample_get(s1);
+    if(!sample) return -1;
+    return sample->slow_mode;
 }
 
 int sample_set_playmode(int s1, int playmode)
@@ -3852,6 +3880,12 @@ xmlNodePtr ParseSample(xmlDocPtr doc, xmlNodePtr cur, sample_info * skel, void *
         else if (!xmlStrcmp(node->name, (const xmlChar *) XMLTAG_LOOPTYPE)) {
             skel->looptype = get_xml_int(doc, node);
         }
+        else if (!xmlStrcmp(node->name, (const xmlChar *) XMLTAG_SLOWMODE)) {
+            skel->slow_mode = get_xml_int(doc, node);
+            if(skel->slow_mode < SAMPLE_SLOW_MODE_BLEND ||
+               skel->slow_mode > SAMPLE_SLOW_MODE_MAX)
+                skel->slow_mode = SAMPLE_SLOW_MODE_BLEND;
+        }
         else if (!xmlStrcmp(node->name, (const xmlChar *) "subrender")) {
             skel->subrender = get_xml_int(doc, node);
         }
@@ -4207,6 +4241,156 @@ int sample_readInfoFromSampleFile(char *sampleFile, int *video_wid, int *video_h
     return 1;
 }
 
+#ifdef HAVE_JACK
+/*
+ * WAV profile slots are saved with the sample list, because samples refer
+ * to them by number:
+ *
+ *   <audio_sync_wav_profiles>
+ *     <wav_profile><slot>1</slot><loop>0</loop><path>/a/b.wav</path></wav_profile>
+ *   </audio_sync_wav_profiles>
+ *
+ * The element is always written. A sample list without it leaves the slots
+ * as they are.
+ */
+typedef struct {
+    int listed;
+    int loop;
+    char *path;
+} sample_wav_profile_xml_t;
+
+static void SaveWavProfiles(xmlNodePtr root)
+{
+    xmlNodePtr list;
+
+    if(!veejay_info)
+        return;
+
+    list = xmlNewChild(root, NULL, (const xmlChar*) XMLTAG_AUDIO_SYNC_WAV_PROFILES, NULL);
+    if(!list)
+        return;
+
+    for(int slot = 1; slot <= VJ_AUDIO_SYNC_WAV_PROFILES; slot++) {
+        char path[4096];
+        int loop = 0;
+        xmlNodePtr node;
+
+        if(!veejay_audio_sync_wav_profile_get(veejay_info, slot, &loop, path, sizeof(path)))
+            continue;
+
+        node = xmlNewChild(list, NULL, (const xmlChar*) XMLTAG_AUDIO_SYNC_WAV_PROFILE, NULL);
+        if(!node)
+            continue;
+
+        put_xml_int(node, XMLTAG_AUDIO_SYNC_WAV_PROFILE_SLOT, slot);
+        put_xml_int(node, XMLTAG_AUDIO_SYNC_WAV_PROFILE_LOOP, loop);
+        /* escaped, kept as UTF-8 */
+        xmlNewTextChild(node, NULL, (const xmlChar*) XMLTAG_AUDIO_SYNC_WAV_PROFILE_PATH, (const xmlChar*) path);
+    }
+}
+
+static void LoadWavProfiles(xmlDocPtr doc, xmlNodePtr cur, sample_wav_profile_xml_t *slots)
+{
+    for(; cur != NULL; cur = cur->next) {
+        int slot = 0;
+        int loop = 0;
+        char *path = NULL;
+
+        if(xmlStrcmp(cur->name, (const xmlChar*) XMLTAG_AUDIO_SYNC_WAV_PROFILE))
+            continue;
+
+        for(xmlNodePtr n = cur->xmlChildrenNode; n != NULL; n = n->next) {
+            if(!xmlStrcmp(n->name, (const xmlChar*) XMLTAG_AUDIO_SYNC_WAV_PROFILE_SLOT))
+                slot = get_xml_int(doc, n);
+            else if(!xmlStrcmp(n->name, (const xmlChar*) XMLTAG_AUDIO_SYNC_WAV_PROFILE_LOOP))
+                loop = get_xml_int(doc, n);
+            else if(!xmlStrcmp(n->name, (const xmlChar*) XMLTAG_AUDIO_SYNC_WAV_PROFILE_PATH)) {
+                xmlChar *tmp = xmlNodeListGetString(doc, n->xmlChildrenNode, 1);
+                if(tmp) {
+                    if(path)
+                        free(path);
+                    path = vj_strdup((const char*) tmp);
+                    xmlFree(tmp);
+                }
+            }
+        }
+
+        if(slot < 1 || slot > VJ_AUDIO_SYNC_WAV_PROFILES || !path || !path[0]) {
+            if(path)
+                free(path);
+            continue;
+        }
+
+        if(slots[slot - 1].path)
+            free(slots[slot - 1].path);
+        slots[slot - 1].path = path;
+        slots[slot - 1].loop = loop ? 1 : 0;
+        slots[slot - 1].listed = 1;
+    }
+}
+
+/*
+ * Loading a sample list (SAMPLE_LOAD_REPLACE) restores the slot table it was
+ * saved with: listed slots are stored again (and validated), the other
+ * slots are cleared. Updating from a sample list (SAMPLE_LOAD_UPDATE: the
+ * watched file, a list pushed by a client) stores the listed slots and
+ * leaves the other slots as they are, so slots set meanwhile survive.
+ * Appending a sample list only fills slots that are empty.
+ */
+static void ApplyWavProfiles(sample_wav_profile_xml_t *slots, SampleLoadMode load_mode)
+{
+    if(!veejay_info)
+        return;
+
+    for(int slot = 1; slot <= VJ_AUDIO_SYNC_WAV_PROFILES; slot++) {
+        sample_wav_profile_xml_t *x = &slots[slot - 1];
+        char current[4096];
+        int current_loop = 0;
+        int used = veejay_audio_sync_wav_profile_get(veejay_info, slot, &current_loop, current, sizeof(current));
+
+        if(load_mode == SAMPLE_LOAD_APPEND) {
+            if(!x->listed)
+                continue;
+            if(used) {
+                if(strcmp(current, x->path) != 0)
+                    veejay_msg(VEEJAY_MSG_WARNING,
+                               "WAV profile slot %d keeps '%s'; the appended sample list uses '%s'",
+                               slot, current, x->path);
+                continue;
+            }
+        }
+
+        if(!x->listed) {
+            if(used && load_mode == SAMPLE_LOAD_REPLACE)
+                veejay_audio_sync_wav_profile_clear(veejay_info, slot);
+            continue;
+        }
+
+        if(used && current_loop == x->loop && strcmp(current, x->path) == 0)
+            continue;
+
+        if(veejay_audio_sync_wav_profile_set(veejay_info, slot, x->path, x->loop) < 0) {
+            veejay_msg(VEEJAY_MSG_WARNING,
+                       "WAV profile slot %d from the sample list is unavailable: '%s'%s",
+                       slot, x->path,
+                       (used && load_mode != SAMPLE_LOAD_REPLACE) ? "; the slot keeps its file" : "");
+            if(used && load_mode == SAMPLE_LOAD_REPLACE)
+                veejay_audio_sync_wav_profile_clear(veejay_info, slot);
+        }
+    }
+}
+
+static void FreeWavProfiles(sample_wav_profile_xml_t *slots)
+{
+    for(int slot = 0; slot < VJ_AUDIO_SYNC_WAV_PROFILES; slot++) {
+        if(slots[slot].path)
+            free(slots[slot].path);
+        slots[slot].path = NULL;
+        slots[slot].listed = 0;
+    }
+}
+#endif
+
 int sample_readFromFile(char *sampleFile, void *vp, void *seq, void *font, void *el, int *id, int *mode, SampleLoadMode load_mode)
 {
     xmlDocPtr doc;
@@ -4249,6 +4433,12 @@ int sample_readFromFile(char *sampleFile, void *vp, void *seq, void *font, void 
     char *desired_pattern_data = NULL;
     unsigned int desired_pattern_revision = 0;
     int saw_pattern_data = 0;
+#ifdef HAVE_JACK
+    sample_wav_profile_xml_t wav_profiles[VJ_AUDIO_SYNC_WAV_PROFILES];
+    int saw_wav_profiles = 0;
+
+    memset(wav_profiles, 0, sizeof(wav_profiles));
+#endif
 
     while (cur != NULL)
     {
@@ -4319,8 +4509,21 @@ int sample_readFromFile(char *sampleFile, void *vp, void *seq, void *font, void 
             tagParseStreamFX(sampleFile, doc, cur->xmlChildrenNode, font, vp, load_mode);
         }
 
+#ifdef HAVE_JACK
+        if (!xmlStrcmp(cur->name, (const xmlChar*) XMLTAG_AUDIO_SYNC_WAV_PROFILES)) {
+            LoadWavProfiles(doc, cur->xmlChildrenNode, wav_profiles);
+            saw_wav_profiles = 1;
+        }
+#endif
+
         cur = cur->next;
     }
+
+#ifdef HAVE_JACK
+    if(saw_wav_profiles)
+        ApplyWavProfiles(wav_profiles, load_mode);
+    FreeWavProfiles(wav_profiles);
+#endif
 
     if(seq) {
         sequencer_t *sequencer = (sequencer_t*)seq;
@@ -4538,6 +4741,8 @@ void CreateSample(xmlNodePtr node, sample_info * sample, void *font)
     put_xml_int( node, XMLTAG_SPEED, sample->speed );
     put_xml_int( node, XMLTAG_FRAMEDUP, sample->dup );
     put_xml_int( node, XMLTAG_LOOPTYPE, sample->looptype );
+    if(sample->slow_mode != SAMPLE_SLOW_MODE_BLEND)
+        put_xml_int( node, XMLTAG_SLOWMODE, sample->slow_mode );
     put_xml_int( node, XMLTAG_MAXLOOPS, sample->max_loops );
     put_xml_int( node, XMLTAG_NEXTSAMPLE, sample->next_sample_id );
     put_xml_int( node, XMLTAG_DEPTH, sample->depth );
@@ -4817,6 +5022,9 @@ int sample_writeToFile(char *sampleFile, void *vp,void *seq, void *font, int id,
     }
 
     SaveSequences( rootnode, seq );
+#ifdef HAVE_JACK
+    SaveWavProfiles( rootnode );
+#endif
   
     childnode = xmlNewChild( rootnode, NULL, (const xmlChar*) "CURRENT" , NULL );
     

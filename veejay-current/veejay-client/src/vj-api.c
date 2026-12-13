@@ -68,6 +68,8 @@ extern void on_previewtoggle_toggled(GtkWidget *w, gpointer user_data);
 #include <src/keyboard.h>
 #include <gtk3curve.h>
 #include <gtkfxtransport.h>
+#include <gtkaudiosync.h>
+#include <gtkaudiometer.h>
 #include <src/curve.h>
 #include <src/multitrack.h>
 #include <src/common.h>
@@ -2071,6 +2073,8 @@ typedef struct
     GtkWidget   *tl;
     GtkWidget   *curve;
     GtkWidget   *fx_transport;
+    GtkWidget   *audio_sync;
+    GtkWidget   *audio_meter;
     int status_frame;
     int key_id;
     GdkRGBA    *normal;
@@ -2513,6 +2517,26 @@ void select_chain_entry(int entry);
 static void update_slider_state(int slider_num, gboolean animated);
 static void audio_input_selector_sync_from_status(void);
 static void timeline_update_compact_overlay(void);
+
+/* WAV profile slots as the engine reports them (VIMS_AUDIO_SYNC_WAV_SLOT_INFO) */
+#define AUDIO_WAV_SLOT_UNKNOWN    (-1)
+#define AUDIO_WAV_SLOT_EMPTY        0
+#define AUDIO_WAV_SLOT_UNPLAYABLE   1
+#define AUDIO_WAV_SLOT_PLAYABLE     2
+static int audio_wav_slot_state(int slot);
+static int audio_wav_slot_first_playable(void);
+static const char *audio_wav_slot_path(int slot);
+static void audio_wav_slot_info_request(int report_slot);
+static void sample_audio_sync_revert_to_engine(void);
+static void sample_audio_sync_view_slot_changed(void);
+static void audio_sync_mode_combo_sync_from_status(void);
+static void audio_master_volume_note_user_change(int volume);
+static void audio_dynamics_note_user_change(void);
+static void audio_mux_auto_note_user_change(void);
+static void sample_audio_mux_open(GtkWidget *button);
+static void audio_input_selector_note_user_change(void);
+static int audio_input_selector_held(void);
+static int audio_sync_status_has_external_provider(void);
 
 GtkWidget *glade_xml_get_widget_( GtkBuilder *m, const char *name );
 extern gboolean on_sync_samplelist_clicked(GtkWidget *widget, GdkEvent *event, gpointer user_data);
@@ -6589,35 +6613,6 @@ static GtkWidget *record_audio_source_widget_for_local(int source, int stream_pa
     }
 }
 
-static int audio_input_selector_active_from_record_source_local(int source)
-{
-    switch(source) {
-        case VJ_RECORD_AUDIO_SOURCE_BEAT_JACK:
-            return (info->status_tokens[AUDIO_SYNC_SOURCE] == VJ_AUDIO_SYNC_SOURCE_WAV_FILE) ? 2 : 1;
-        case VJ_RECORD_AUDIO_SOURCE_SILENCE:
-            return 3;
-        case VJ_RECORD_AUDIO_SOURCE_AUTO:
-        case VJ_RECORD_AUDIO_SOURCE_ORIGINAL:
-        default:
-            return 0;
-    }
-}
-
-static void audio_input_selector_set_from_record_source_local(int source)
-{
-    GtkWidget *w = widget_cache[WIDGET_AUDIO_INPUT_SELECTOR_COMBO];
-    int active;
-
-    if(!w)
-        return;
-    if(!GTK_IS_COMBO_BOX(w))
-        return;
-
-    active = audio_input_selector_active_from_record_source_local(source);
-    if(gtk_combo_box_get_active(GTK_COMBO_BOX(w)) != active)
-        gtk_combo_box_set_active(GTK_COMBO_BOX(w), active);
-}
-
 static int cali_stream_type_can_capture(int type)
 {
     return type == STREAM_VIDEO4LINUX || type == STREAM_VLOOP;
@@ -6718,7 +6713,6 @@ static void record_audio_source_sync_groups(int source)
 
     record_audio_source_set_radio_local(record_audio_source_widget_for_local(source, 0), 1);
     record_audio_source_set_radio_local(record_audio_source_widget_for_local(source, 1), 1);
-    audio_input_selector_set_from_record_source_local(source);
 
     info->status_lock = old_lock;
 }
@@ -14677,6 +14671,9 @@ static const vims_reply_contract_t vims_reply_contracts[] =
     { VIMS_SEQUENCE_TIMELINE,       VIMS_REPLY_FRAMED,       8,  "Sequence timeline" },
     { VIMS_SEQUENCE_PATTERN_GET,    VIMS_REPLY_FRAMED,       8,  "Sequence pattern" },
     { VIMS_NDI_SOURCES,             VIMS_REPLY_FRAMED,       8,  "NDI source discovery" },
+    { VIMS_AUDIO_SYNC_WAV_SLOT_INFO, VIMS_REPLY_FRAMED,      8,  "WAV profile slots" },
+    { VIMS_AUDIO_SYNC_WAV_PEAKS,    VIMS_REPLY_FRAMED,       8,  "WAV profile waveform peaks" },
+    { VIMS_SAMPLE_AUDIO_PEAKS,      VIMS_REPLY_FRAMED,       8,  "Sample audio waveform peaks" },
     { 0,                            0,                       0,  NULL }
 };
 
@@ -19442,7 +19439,8 @@ static void audio_sync_update_mode_sensitivity(int mode, int source, int target_
                             (ui_wav_master || (!ui_external_master && source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE)));
     const int sample_route_is_wav = sample_owns_audio_source &&
                                     info->status_tokens[SAMPLE_AUDIO_SYNC_SOURCE] == SAMPLE_AUDIO_SYNC_SOURCE_WAV;
-    const int wav_profile_editor = wav_master || ui_wav_master || sample_route_is_wav;
+    /* the WAV options are also the editor of the profile slots sample routes use */
+    const int wav_profile_editor = 1;
     const int jack_provider = (external_provider_mode && !wav_master);
     const int mixer_provider = global_context;
     const int external_provider_panel = external_provider_mode || mixer_provider;
@@ -19465,11 +19463,14 @@ static void audio_sync_update_mode_sensitivity(int mode, int source, int target_
     (void) target_mode;
     (void) control_only;
     (void) monitor;
+    (void) wav_master;
+    (void) sample_route_is_wav;
 
-    audio_sync_set_widget_sensitive(WIDGET_AUDIO_INPUT_SELECTOR_COMBO, 1);
+    /* a sample with its own route overrides the global source until cleared */
+    audio_sync_set_widget_sensitive(WIDGET_AUDIO_INPUT_SELECTOR_COMBO, !sample_owns_audio_source);
 
     audio_sync_set_named_label("audio_master_sync_frame_label", sample_owns_audio_source ? "Audio / Global Default + Sample Route" : (push_analysis ? "Audio / Beat Analysis" : "Audio / Global Default"));
-    audio_sync_set_named_label("audio_input_selector_label", sample_owns_audio_source ? "Global default" : (push_analysis ? "Audio source" : "Audio source / sync provider"));
+    audio_sync_set_named_label("audio_input_selector_label", sample_owns_audio_source ? "Global default (sample route plays)" : (push_analysis ? "Audio source" : "Audio source / sync provider"));
     audio_sync_set_named_label("audio_sync_tempo_frame_label", follow ? "Visual tempo follow" : "Tempo match bridge");
     audio_sync_set_named_label("audio_sync_live_common_frame_label", "Audio sync status");
     audio_sync_set_named_label("audio_sync_enabled_value_label", "Sync");
@@ -19505,18 +19506,19 @@ static void audio_sync_update_mode_sensitivity(int mode, int source, int target_
     audio_sync_set_widget_visible(WIDGET_AUDIO_SYNC_ENABLE_TOGGLE, external_provider_mode);
     audio_sync_set_named_widget_visible("audio_sync_mode_label", external_provider_mode);
     audio_sync_set_widget_visible(WIDGET_AUDIO_SYNC_MODE_COMBO, external_provider_mode);
-    audio_sync_set_widget_sensitive(WIDGET_AUDIO_SYNC_ENABLE_TOGGLE, external_master);
-    audio_sync_set_widget_sensitive(WIDGET_AUDIO_SYNC_MODE_COMBO, external_master);
+    audio_sync_set_widget_sensitive(WIDGET_AUDIO_SYNC_ENABLE_TOGGLE, external_master && !sample_owns_audio_source);
+    audio_sync_set_widget_sensitive(WIDGET_AUDIO_SYNC_MODE_COMBO, external_master && !sample_owns_audio_source);
     audio_sync_set_widget_sensitive(WIDGET_AUDIO_SYNC_REFRESH_BUTTON, external_master || mixer_provider);
 
     audio_sync_set_named_widget_visible("audio_sync_channels_label", jack_provider);
     audio_sync_set_widget_visible(WIDGET_AUDIO_SYNC_CHANNELS_SPIN, jack_provider);
     audio_sync_set_widget_sensitive(WIDGET_AUDIO_SYNC_CHANNELS_SPIN, jack_provider);
-    audio_sync_set_named_widget_visible("audio_master_jack_volume_label", jack_provider);
-    audio_sync_set_widget_visible(WIDGET_AUDIO_MASTER_JACK_VOLUME_SCALE, jack_provider);
-    audio_sync_set_widget_visible(WIDGET_AUDIO_MASTER_JACK_VOLUME_SPIN, jack_provider);
-    audio_sync_set_widget_sensitive(WIDGET_AUDIO_MASTER_JACK_VOLUME_SCALE, jack_provider);
-    audio_sync_set_widget_sensitive(WIDGET_AUDIO_MASTER_JACK_VOLUME_SPIN, jack_provider);
+    /* master output volume applies to every source */
+    audio_sync_set_named_widget_visible("audio_master_jack_volume_label", 1);
+    audio_sync_set_widget_visible(WIDGET_AUDIO_MASTER_JACK_VOLUME_SCALE, 1);
+    audio_sync_set_widget_visible(WIDGET_AUDIO_MASTER_JACK_VOLUME_SPIN, 1);
+    audio_sync_set_widget_sensitive(WIDGET_AUDIO_MASTER_JACK_VOLUME_SCALE, 1);
+    audio_sync_set_widget_sensitive(WIDGET_AUDIO_MASTER_JACK_VOLUME_SPIN, 1);
 
     audio_sync_set_widget_visible(WIDGET_AUDIO_MIXER_MODE_LABEL, mixer_provider);
     audio_sync_set_widget_visible(WIDGET_AUDIO_MIXER_OVERRIDE_TOGGLE, mixer_provider);
@@ -19625,32 +19627,17 @@ static void audio_sync_set_spin_bpm_x10(int widget_id, int bpm_x10)
     audio_sync_set_spin_d(widget_id, ((gdouble)bpm_x10) / 10.0);
 }
 
+/*
+ * The audible source: the external provider while one plays, otherwise
+ * Silence when the output is muted and Original when it is not. The
+ * record audio source belongs to the recorder and is not shown here.
+ */
 static int audio_input_selector_from_status(void)
 {
-    const int record_source = info->status_tokens[RECORD_AUDIO_SOURCE];
-    const int sync_source = info->status_tokens[AUDIO_SYNC_SOURCE];
-
     if(audio_sync_status_has_external_provider())
-        return (sync_source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE) ? 2 : 1;
+        return (info->status_tokens[AUDIO_SYNC_SOURCE] == VJ_AUDIO_SYNC_SOURCE_WAV_FILE) ? 2 : 1;
 
-    switch(record_source) {
-        case VJ_RECORD_AUDIO_SOURCE_BEAT_JACK:
-            return (sync_source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE) ? 2 : 1;
-        case VJ_RECORD_AUDIO_SOURCE_SILENCE:
-            return 3;
-        case VJ_RECORD_AUDIO_SOURCE_AUTO:
-        case VJ_RECORD_AUDIO_SOURCE_ORIGINAL:
-            return 0;
-        default: {
-            static int warned = 0;
-            if(!warned) {
-                veejay_msg(VEEJAY_MSG_WARNING,
-                    "Unexpected RECORD_AUDIO_SOURCE status token value %d; defaulting audio source to Original video audio", record_source);
-                warned = 1;
-            }
-            return 0;
-        }
-    }
+    return info->status_tokens[AUDIO_MUTED] ? 3 : 0;
 }
 
 static void audio_input_selector_sync_from_status(void)
@@ -19688,6 +19675,26 @@ static void sample_audio_sync_status_set_spin(const char *name, int value)
         return;
 
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), (gdouble)value);
+}
+
+/* a focused anchor spin takes the engine's value unless the engine is
+ * catching up with what the spin sent, or digits are being typed */
+static int sample_audio_sync_spin_follows_engine(GtkWidget *spin, int engine_ms)
+{
+    const char *text;
+    char *end = NULL;
+    long typed;
+
+    if(!GTK_IS_SPIN_BUTTON(spin))
+        return 0;
+    if(engine_ms == sample_audio_sync_spin_sent_ms)
+        return 0;
+    text = gtk_entry_get_text(GTK_ENTRY(spin));
+    typed = strtol(text ? text : "", &end, 10);
+    if(!end || end == text || *end != '\0' ||
+       typed != gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spin)))
+        return 0;
+    return 1;
 }
 
 static void sample_audio_sync_status_set_sensitive(const char *name, int sensitive)
@@ -19832,8 +19839,25 @@ static void sample_audio_sync_status_update_sensitivity_from_values(int source, 
 }
 
 
+static void sample_audio_sync_status_lock_label(void)
+{
+    const int delta = info->status_tokens[SAMPLE_AUDIO_SYNC_LOCK_DELTA_FRAMES];
+    const int confidence = info->status_tokens[SAMPLE_AUDIO_SYNC_LOCK_CONFIDENCE];
+    GtkWidget *w = sample_audio_sync_named_widget("sample_audio_sync_lock_value");
+    char txt[64];
+
+    if(!GTK_IS_LABEL(w))
+        return;
+    if(delta == 0 && confidence <= 0)
+        snprintf(txt, sizeof(txt), "none");
+    else
+        snprintf(txt, sizeof(txt), "%+d frames \302\267 %d%% confidence", delta, ui_clampi(confidence, 0, 100));
+    gtk_label_set_text(GTK_LABEL(w), txt);
+}
+
 static void sample_audio_sync_status_sync_controls(int *history, int force)
 {
+    static int was_held = 0;
     int old_lock;
     int backend_source_combo;
     int ui_source_combo;
@@ -19841,9 +19865,17 @@ static void sample_audio_sync_status_sync_controls(int *history, int force)
     int ui_profile;
     int sample_context_changed;
     int preserve_ui_sample_edit;
+    int held;
+    GtkWidget *spin;
 
     if(VIMS_STATUS_TOKENS <= SAMPLE_AUDIO_SYNC_LOCK_CONFIDENCE)
         return;
+
+    /* once a user edit is no longer pending, show the engine's route again */
+    held = sample_audio_sync_ui_held();
+    if(was_held && !held)
+        force = 1;
+    was_held = held;
 
 #define SAS_CUR(tok_)      (info->status_tokens[(tok_)])
 #define SAS_OLD(tok_)      (history[(tok_)])
@@ -19852,6 +19884,11 @@ static void sample_audio_sync_status_sync_controls(int *history, int force)
     sample_context_changed = force ||
                              SAS_CUR(PLAY_MODE) != SAS_OLD(PLAY_MODE) ||
                              SAS_CUR(CURRENT_ID) != SAS_OLD(CURRENT_ID);
+
+    if(sample_context_changed ||
+       SAS_CHANGED(SAMPLE_AUDIO_SYNC_LOCK_DELTA_FRAMES) ||
+       SAS_CHANGED(SAMPLE_AUDIO_SYNC_LOCK_CONFIDENCE))
+        sample_audio_sync_status_lock_label();
 
     if(!sample_context_changed &&
        !SAS_CHANGED(SAMPLE_AUDIO_SYNC_SOURCE) &&
@@ -19868,10 +19905,8 @@ static void sample_audio_sync_status_sync_controls(int *history, int force)
     ui_profile = CLAMP(sample_audio_sync_status_combo_active("sample_audio_sync_profile_combo",
                                                             SAS_CUR(SAMPLE_AUDIO_SYNC_PROFILE)), 0, 4);
 
-    preserve_ui_sample_edit = (!sample_context_changed &&
-                               SAS_CUR(SAMPLE_AUDIO_SYNC_MODE) == SAMPLE_AUDIO_SYNC_OFF &&
-                               ui_source_combo > 0 &&
-                               ui_source != SAMPLE_AUDIO_SYNC_UI_SOURCE_NONE);
+    /* a route the user just sent is not in the status yet */
+    preserve_ui_sample_edit = (!sample_context_changed && held);
 
     old_lock = info->status_lock;
     info->status_lock = 1;
@@ -19887,8 +19922,15 @@ static void sample_audio_sync_status_sync_controls(int *history, int force)
                                        CLAMP(SAS_CUR(SAMPLE_AUDIO_SYNC_PROFILE), 0, 4));
     sample_audio_sync_status_set_combo("sample_audio_sync_mode_combo",
                                        sample_audio_sync_status_mode_combo_from_mode(SAS_CUR(SAMPLE_AUDIO_SYNC_MODE)));
-    sample_audio_sync_status_set_spin("sample_audio_sync_wav_anchor_ms",
-                                      MAX(0, SAS_CUR(SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS)));
+    /* leave the WAV time alone while it is being typed in; a focused spin
+     * still follows an anchor the engine changed for another reason */
+    spin = sample_audio_sync_named_widget("sample_audio_sync_wav_anchor_ms");
+    if(sample_context_changed)
+        sample_audio_sync_spin_sent_ms = -1;
+    if(sample_context_changed || !spin || !gtk_widget_has_focus(spin) ||
+       sample_audio_sync_spin_follows_engine(spin, MAX(0, SAS_CUR(SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS))))
+        sample_audio_sync_status_set_spin("sample_audio_sync_wav_anchor_ms",
+                                          MAX(0, SAS_CUR(SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS)));
 
     ui_source_combo = sample_audio_sync_status_combo_active("sample_audio_sync_source_combo", backend_source_combo);
     ui_source = sample_audio_sync_status_source_from_combo_widget("sample_audio_sync_source_combo", ui_source_combo);
@@ -19951,10 +19993,10 @@ static void audio_sync_update_audible_route_label(void)
         }
     }
 
-    if(record_source == VJ_RECORD_AUDIO_SOURCE_SILENCE)
-        audio_sync_set_named_label("audio_sync_audible_route_value", "Silence");
-    else if(record_source == VJ_RECORD_AUDIO_SOURCE_BEAT_JACK &&
-            info->status_tokens[AUDIO_SYNC_OPEN])
+    (void) record_source;
+    if(info->status_tokens[AUDIO_MUTED])
+        audio_sync_set_named_label("audio_sync_audible_route_value", "Silence (muted)");
+    else if(audio_sync_status_has_external_provider())
         audio_sync_set_named_label("audio_sync_audible_route_value", "External");
     else
         audio_sync_set_named_label("audio_sync_audible_route_value", "Original");
@@ -20033,7 +20075,7 @@ static void update_audio_sync_status_widgets(int *history, int force)
                                (external_master ? audio_sync_mode_name(mode) : "Off")));
     }
 
-    if(AS_CHANGED(AUDIO_SYNC_SOURCE) || AS_CHANGED(RECORD_AUDIO_SOURCE)) {
+    if(AS_CHANGED(AUDIO_SYNC_SOURCE) || AS_CHANGED(RECORD_AUDIO_SOURCE) || AS_CHANGED(AUDIO_MUTED)) {
         int source = AS_CUR(AUDIO_SYNC_SOURCE);
         int record_source = AS_CUR(RECORD_AUDIO_SOURCE);
         int ui_input = audio_input_selector_ui_active_local();
@@ -20047,22 +20089,20 @@ static void update_audio_sync_status_widgets(int *history, int force)
         else if(audio_sync_status_has_external_provider() ||
                 record_source == VJ_RECORD_AUDIO_SOURCE_BEAT_JACK)
             audio_beat_set_label_s(WIDGET_AUDIO_SYNC_SOURCE_VALUE, audio_sync_source_name(source));
-        else if(record_source == VJ_RECORD_AUDIO_SOURCE_SILENCE)
+        else if(AS_CUR(AUDIO_MUTED))
             audio_beat_set_label_s(WIDGET_AUDIO_SYNC_SOURCE_VALUE, "Silence");
         else
             audio_beat_set_label_s(WIDGET_AUDIO_SYNC_SOURCE_VALUE, "Original");
     }
 
-    if(AS_CHANGED(AUDIO_SYNC_MODE) || AS_CHANGED(AUDIO_SYNC_SOURCE) || AS_CHANGED(RECORD_AUDIO_SOURCE)) {
-        int ui_input = audio_input_selector_ui_active_local();
-        int ui_external = (ui_input == 1 || ui_input == 2);
-        int status_input = audio_input_selector_from_status();
+    /* the global source shows what the engine plays, except for a moment
+     * after the user picked one, while the engine switches */
+    if(!audio_sync_current_sample_has_own_audio_source() &&
+       !audio_input_selector_held() &&
+       audio_input_selector_ui_active_local() != audio_input_selector_from_status())
+        audio_input_selector_sync_from_status();
 
-        if(status_input == 2 || !ui_external)
-            audio_input_selector_sync_from_status();
-    }
-
-    if(force || AS_CHANGED(RECORD_AUDIO_SOURCE) || AS_CHANGED(AUDIO_SYNC_OPEN) ||
+    if(force || AS_CHANGED(RECORD_AUDIO_SOURCE) || AS_CHANGED(AUDIO_SYNC_OPEN) || AS_CHANGED(AUDIO_MUTED) ||
        AS_CHANGED(AUDIO_SYNC_SOURCE) || AS_CHANGED(AUDIO_SYNC_MODE) ||
        AS_CHANGED(PLAY_MODE) || AS_CHANGED(FRAME_NUM) ||
        (VIMS_STATUS_TOKENS > SAMPLE_AUDIO_SYNC_WAV_LOOP &&
@@ -20086,7 +20126,7 @@ static void update_audio_sync_status_widgets(int *history, int force)
        AS_CHANGED(AUDIO_SYNC_TARGET_MODE) || AS_CHANGED(RECORD_AUDIO_SOURCE) ||
        AS_CHANGED(AUDIO_SYNC_OPEN) || AS_CHANGED(AUDIO_SYNC_BRIDGE_ACTIVE) ||
        (VIMS_STATUS_TOKENS > SAMPLE_AUDIO_SYNC_MODE &&
-        (AS_CHANGED(PLAY_MODE) || AS_CHANGED(SAMPLE_AUDIO_SYNC_SOURCE) ||
+        (AS_CHANGED(PLAY_MODE) || AS_CHANGED(CURRENT_ID) || AS_CHANGED(SAMPLE_AUDIO_SYNC_SOURCE) ||
          AS_CHANGED(SAMPLE_AUDIO_SYNC_MODE) || AS_CHANGED(SAMPLE_AUDIO_SYNC_PROFILE))))
     {
         audio_sync_update_mode_sensitivity(AS_CUR(AUDIO_SYNC_MODE),
@@ -20278,6 +20318,1519 @@ static void update_fx_transport(int pm, gint timeline_offset)
                                    st.mode != GVR_FX_TRANSPORT_MODE_LOCKED);
 }
 
+/*
+ * Audio sync view, output meter and WAV profile slots
+ *
+ * The slot list and the waveform peaks are VIMS queries with a framed
+ * reply. Queries block until the engine answers, so they are only sent
+ * when the engine advertised the event at connect (an engine without it
+ * would never answer), and never from the status handler itself: they run
+ * from idle and timeout callbacks, one at a time.
+ */
+
+/* width of the length header of the framed replies of 470, 471 and 472 */
+#define AUDIO_QUERY_HEADER_DIGITS     8
+#define AUDIO_MASTER_VOLUME_HOLD_USEC 800000
+#define AUDIO_INPUT_HOLD_USEC         3000000
+#define AUDIO_PEAKS_CACHE_SIZE        16
+#define AUDIO_PEAKS_MAX_ATTEMPTS      6
+#define AUDIO_PEAKS_RETRY_MIN_MS      250
+#define AUDIO_PEAKS_RETRY_MAX_MS      4000
+#define AUDIO_PEAKS_SAMPLE_TTL_USEC   (120 * G_USEC_PER_SEC)
+
+typedef struct {
+    int used;
+    int length_ms;
+    int rate;
+    int channels;
+    int bits;
+    int playable;
+    char *path;
+} audio_wav_slot_t;
+
+static audio_wav_slot_t audio_wav_slots[SAMPLE_AUDIO_SYNC_PROFILE_MAX];
+static gboolean audio_wav_slots_known = FALSE;
+static guint audio_wav_slot_info_source = 0;
+static int audio_wav_slot_report = 0;
+static int audio_wav_slot_mask_seen = -1;
+static gint64 audio_master_volume_hold_until = 0;
+static gint64 audio_input_selector_hold_until = 0;
+
+static gboolean vims_event_advertised(int event_id)
+{
+    return event_id > 0 && event_id < VIMS_EVENT_LIST_SIZE &&
+           vj_event_list[event_id].event_id == event_id;
+}
+
+static void audio_master_volume_note_user_change(int volume)
+{
+    (void) volume;
+    audio_master_volume_hold_until = g_get_monotonic_time() + AUDIO_MASTER_VOLUME_HOLD_USEC;
+}
+
+static void audio_input_selector_note_user_change(void)
+{
+    audio_input_selector_hold_until = g_get_monotonic_time() + AUDIO_INPUT_HOLD_USEC;
+}
+
+static int audio_input_selector_held(void)
+{
+    return g_get_monotonic_time() < audio_input_selector_hold_until;
+}
+
+static void audio_sync_mode_combo_sync_from_status(void)
+{
+    int combo = 0;
+
+    if(audio_sync_status_has_external_provider())
+        combo = audio_sync_mode_combo_from_status(info->status_tokens[AUDIO_SYNC_MODE]);
+    if(combo >= 0)
+        audio_sync_set_combo(WIDGET_AUDIO_SYNC_MODE_COMBO, combo);
+}
+
+static int audio_wav_slot_state(int slot)
+{
+    const audio_wav_slot_t *s;
+
+    if(!audio_wav_slots_known || slot < 1 || slot > SAMPLE_AUDIO_SYNC_PROFILE_MAX)
+        return AUDIO_WAV_SLOT_UNKNOWN;
+    s = &audio_wav_slots[slot - 1];
+    if(!s->used)
+        return AUDIO_WAV_SLOT_EMPTY;
+    return s->playable ? AUDIO_WAV_SLOT_PLAYABLE : AUDIO_WAV_SLOT_UNPLAYABLE;
+}
+
+static int audio_wav_slot_first_playable(void)
+{
+    for(int i = 1; i <= SAMPLE_AUDIO_SYNC_PROFILE_MAX; i++)
+        if(audio_wav_slot_state(i) == AUDIO_WAV_SLOT_PLAYABLE)
+            return i;
+    return 0;
+}
+
+static const char *audio_wav_slot_path(int slot)
+{
+    if(!audio_wav_slots_known || slot < 1 || slot > SAMPLE_AUDIO_SYNC_PROFILE_MAX)
+        return NULL;
+    return audio_wav_slots[slot - 1].used ? audio_wav_slots[slot - 1].path : NULL;
+}
+
+static void audio_wav_slot_format_length(int ms, char *buf, size_t len)
+{
+    const int s = MAX(0, ms) / 1000;
+
+    if(s >= 3600)
+        snprintf(buf, len, "%d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60);
+    else
+        snprintf(buf, len, "%d:%02d", s / 60, s % 60);
+}
+
+/* "take3.wav · 3:12", "empty", "take3.wav · not playable"; NULL when unknown */
+static char *audio_wav_slot_describe(int slot)
+{
+    const audio_wav_slot_t *s;
+    char *base;
+    char *text;
+    char len_txt[32];
+
+    if(audio_wav_slot_state(slot) == AUDIO_WAV_SLOT_UNKNOWN)
+        return NULL;
+
+    s = &audio_wav_slots[slot - 1];
+    if(!s->used)
+        return g_strdup("empty");
+
+    base = g_path_get_basename(s->path ? s->path : "");
+    if(!s->playable) {
+        text = g_strdup_printf("%s \302\267 not playable", base);
+    }
+    else {
+        audio_wav_slot_format_length(s->length_ms, len_txt, sizeof(len_txt));
+        text = g_strdup_printf("%s \302\267 %s", base, len_txt);
+    }
+    g_free(base);
+    return text;
+}
+
+/* rename combo rows in place; the model is changed directly, so nothing is emitted */
+static void audio_wav_slot_label_combo(const char *name, int first_slot_row)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget(name);
+    GtkTreeModel *model;
+    GtkTreeIter iter;
+
+    if(!GTK_IS_COMBO_BOX_TEXT(w))
+        return;
+    model = gtk_combo_box_get_model(GTK_COMBO_BOX(w));
+    if(!GTK_IS_LIST_STORE(model))
+        return;
+
+    for(int slot = 1; slot <= SAMPLE_AUDIO_SYNC_PROFILE_MAX; slot++) {
+        char *desc = audio_wav_slot_describe(slot);
+        char *label;
+
+        if(!gtk_tree_model_iter_nth_child(model, &iter, NULL, first_slot_row + slot - 1)) {
+            g_free(desc);
+            break;
+        }
+        label = desc ? g_strdup_printf("Slot %d \302\267 %s", slot, desc) : g_strdup_printf("Slot %d", slot);
+        gtk_list_store_set(GTK_LIST_STORE(model), &iter, 0, label, -1);
+        g_free(label);
+        g_free(desc);
+    }
+}
+
+static void audio_wav_slot_clear_all(void)
+{
+    for(int i = 0; i < SAMPLE_AUDIO_SYNC_PROFILE_MAX; i++) {
+        g_free(audio_wav_slots[i].path);
+        memset(&audio_wav_slots[i], 0, sizeof(audio_wav_slots[i]));
+    }
+    audio_wav_slots_known = FALSE;
+}
+
+static void audio_peaks_cache_forget(int lane, int id);
+static void sample_audio_sync_view_slot_changed(void);
+
+/*
+ * Lines "<slot> <used> <length_ms> <rate> <channels> <bits> <playable>
+ * <path_len> <path>", one per slot; the path follows one space and is
+ * path_len bytes long.
+ */
+static int audio_wav_slot_parse(const char *buf, int len, audio_wav_slot_t *out)
+{
+    const char *p = buf;
+    const char *end = buf + len;
+    int parsed = 0;
+
+    while(p < end && parsed < SAMPLE_AUDIO_SYNC_PROFILE_MAX) {
+        int slot, used, length_ms, rate, channels, bits, playable, path_len, n = 0;
+
+        while(p < end && (*p == '\n' || *p == '\r'))
+            p++;
+        if(p >= end)
+            break;
+
+        if(sscanf(p, "%d %d %d %d %d %d %d %d%n",
+                  &slot, &used, &length_ms, &rate, &channels, &bits, &playable, &path_len, &n) != 8)
+            return parsed;
+        p += n;
+        if(slot < 1 || slot > SAMPLE_AUDIO_SYNC_PROFILE_MAX || path_len < 0 || path_len > end - p)
+            return parsed;
+        if(p < end && *p == ' ')
+            p++;
+        if(path_len > end - p)
+            return parsed;
+
+        out[slot - 1].used = used ? 1 : 0;
+        out[slot - 1].length_ms = MAX(0, length_ms);
+        out[slot - 1].rate = rate;
+        out[slot - 1].channels = channels;
+        out[slot - 1].bits = bits;
+        out[slot - 1].playable = playable ? 1 : 0;
+        g_free(out[slot - 1].path);
+        out[slot - 1].path = g_strndup(p, (gsize) path_len);
+        p += path_len;
+        parsed++;
+
+        while(p < end && *p != '\n')
+            p++;
+    }
+    return parsed;
+}
+
+static void audio_wav_slot_report_store(int slot, gboolean queried)
+{
+    char len_txt[32];
+    const audio_wav_slot_t *s;
+
+    if(!queried) {
+        vj_msg(VEEJAY_MSG_INFO,
+               "Store requested for WAV profile slot %d; this veejay does not report what a slot holds", slot);
+        return;
+    }
+
+    s = &audio_wav_slots[slot - 1];
+    if(!s->used) {
+        vj_msg(VEEJAY_MSG_WARNING,
+               "WAV profile slot %d is empty: the engine did not store the file (check the path on the veejay host)", slot);
+        return;
+    }
+    if(!s->playable) {
+        vj_msg(VEEJAY_MSG_WARNING,
+               "WAV profile slot %d holds %s, but the engine cannot play it (not a WAV file it reads, or missing)",
+               slot, s->path ? s->path : "?");
+        return;
+    }
+    audio_wav_slot_format_length(s->length_ms, len_txt, sizeof(len_txt));
+    vj_msg(VEEJAY_MSG_INFO, "WAV profile slot %d holds %s (%s, %d Hz, %d ch, %d bit)",
+           slot, s->path ? s->path : "?", len_txt, s->rate, s->channels, s->bits);
+}
+
+static gboolean audio_wav_slot_info_run(gpointer data)
+{
+    audio_wav_slot_t fresh[SAMPLE_AUDIO_SYNC_PROFILE_MAX];
+    const int report = audio_wav_slot_report;
+    gchar *reply;
+    int len = 0;
+    int parsed;
+
+    (void) data;
+    audio_wav_slot_info_source = 0;
+    audio_wav_slot_report = 0;
+
+    if(!info || !info->client)
+        return G_SOURCE_REMOVE;
+
+    if(!vims_event_advertised(VIMS_AUDIO_SYNC_WAV_SLOT_INFO)) {
+        if(report > 0)
+            audio_wav_slot_report_store(report, FALSE);
+        else if(report < 0)
+            vj_msg(VEEJAY_MSG_WARNING, "This veejay does not report its WAV profile slots");
+        return G_SOURCE_REMOVE;
+    }
+
+    single_vims(VIMS_AUDIO_SYNC_WAV_SLOT_INFO);
+    reply = recv_vims(AUDIO_QUERY_HEADER_DIGITS, &len);
+    if(!reply || len <= 0) {
+        if(reply)
+            free(reply);
+        return G_SOURCE_REMOVE;
+    }
+
+    memset(fresh, 0, sizeof(fresh));
+    parsed = audio_wav_slot_parse(reply, len, fresh);
+    free(reply);
+
+    if(parsed <= 0) {
+        for(int i = 0; i < SAMPLE_AUDIO_SYNC_PROFILE_MAX; i++)
+            g_free(fresh[i].path);
+        veejay_msg(VEEJAY_MSG_DEBUG, "Could not parse the WAV profile slot list");
+        return G_SOURCE_REMOVE;
+    }
+
+    for(int i = 0; i < SAMPLE_AUDIO_SYNC_PROFILE_MAX; i++) {
+        audio_wav_slot_t *old = &audio_wav_slots[i];
+        if(!audio_wav_slots_known ||
+           old->used != fresh[i].used ||
+           old->length_ms != fresh[i].length_ms ||
+           g_strcmp0(old->path, fresh[i].path) != 0) {
+            audio_peaks_cache_forget(GVR_AUDIO_SYNC_LANE_WAV, i + 1);
+            if(audio_wav_slots_known && info->audio_sync &&
+               info->status_tokens[SAMPLE_AUDIO_SYNC_PROFILE] == i + 1)
+                gvr_audio_sync_clear_peaks(GVR_AUDIO_SYNC(info->audio_sync), GVR_AUDIO_SYNC_LANE_WAV);
+        }
+        g_free(old->path);
+        *old = fresh[i];
+    }
+    audio_wav_slots_known = TRUE;
+
+    {
+        int old_lock = info->status_lock;
+        info->status_lock = 1;
+        audio_wav_slot_label_combo("audio_sync_wav_profile_combo", 0);
+        audio_wav_slot_label_combo("sample_audio_sync_profile_combo", 1);
+        info->status_lock = old_lock;
+    }
+
+    sample_audio_sync_view_slot_changed();
+
+    if(report > 0) {
+        audio_wav_slot_report_store(report, TRUE);
+    }
+    else if(report < 0) {
+        GString *msg = g_string_new("WAV profile slots:");
+        for(int slot = 1; slot <= SAMPLE_AUDIO_SYNC_PROFILE_MAX; slot++) {
+            char *desc = audio_wav_slot_describe(slot);
+            g_string_append_printf(msg, "%s %d %s", slot > 1 ? "," : "", slot, desc ? desc : "?");
+            g_free(desc);
+        }
+        vj_msg(VEEJAY_MSG_INFO, "%s", msg->str);
+        g_string_free(msg, TRUE);
+    }
+
+    return G_SOURCE_REMOVE;
+}
+
+/* refresh the slot list from the main loop; report_slot > 0 reports the
+ * engine's verdict on that slot afterwards, -1 a summary of all slots */
+static void audio_wav_slot_info_request(int report_slot)
+{
+    if(report_slot != 0)
+        audio_wav_slot_report = report_slot;
+    if(!audio_wav_slot_info_source)
+        audio_wav_slot_info_source = g_idle_add(audio_wav_slot_info_run, NULL);
+}
+
+/* ---------------------------------------------------------------------- */
+/* waveform peaks                                                          */
+
+typedef struct {
+    gboolean valid;
+    int lane;
+    int id;              /* sample id or WAV profile slot */
+    int from;            /* as requested */
+    int to;
+    int buckets;
+    int reply_from;      /* as answered */
+    int reply_to;
+    guint generation;
+    guint n;
+    gint8 *data;
+    gint64 stamp;
+} audio_peaks_cache_t;
+
+typedef struct {
+    gboolean active;
+    int id;
+    int from;
+    int to;
+    int buckets;
+    int attempts;
+    gint64 due;
+} audio_peaks_request_t;
+
+static audio_peaks_cache_t audio_peaks_cache[AUDIO_PEAKS_CACHE_SIZE];
+static audio_peaks_request_t audio_peaks_requests[GVR_AUDIO_SYNC_LANES];
+static guint audio_peaks_timer = 0;
+
+/*
+ * VIMS_SAMPLE_AUDIO_PEAKS addresses frames like SAMPLE_START, SAMPLE_END
+ * and the playback position do: positions in the edit list, the first and
+ * last frame inclusive. Should the engine count from the sample start
+ * instead, these two are the only place to change.
+ */
+static int audio_peaks_sample_frame_to_wire(int frame)
+{
+    return frame;
+}
+
+static int audio_peaks_sample_frame_from_wire(int frame)
+{
+    return frame;
+}
+
+static void audio_peaks_cache_forget(int lane, int id)
+{
+    for(int i = 0; i < AUDIO_PEAKS_CACHE_SIZE; i++) {
+        audio_peaks_cache_t *c = &audio_peaks_cache[i];
+        if(c->valid && c->lane == lane && (id < 0 || c->id == id)) {
+            g_free(c->data);
+            memset(c, 0, sizeof(*c));
+        }
+    }
+}
+
+static audio_peaks_cache_t *audio_peaks_cache_find(int lane, int id, int from, int to, int buckets)
+{
+    const gint64 now = g_get_monotonic_time();
+
+    for(int i = 0; i < AUDIO_PEAKS_CACHE_SIZE; i++) {
+        audio_peaks_cache_t *c = &audio_peaks_cache[i];
+        if(!c->valid || c->lane != lane || c->id != id || c->from != from ||
+           c->to != to || c->buckets != buckets)
+            continue;
+        /* a sample's edit list can change behind its id; a WAV slot is
+         * dropped from here when the slot list shows a different file */
+        if(lane == GVR_AUDIO_SYNC_LANE_ORIGINAL && now - c->stamp > AUDIO_PEAKS_SAMPLE_TTL_USEC) {
+            g_free(c->data);
+            memset(c, 0, sizeof(*c));
+            return NULL;
+        }
+        c->stamp = now;
+        return c;
+    }
+    return NULL;
+}
+
+static void audio_peaks_cache_store(int lane, int id, int from, int to, int buckets,
+                                    int reply_from, int reply_to, guint generation,
+                                    const gint8 *data, guint n)
+{
+    audio_peaks_cache_t *slot = NULL;
+
+    for(int i = 0; i < AUDIO_PEAKS_CACHE_SIZE; i++) {
+        audio_peaks_cache_t *c = &audio_peaks_cache[i];
+        if(!c->valid) {
+            slot = c;
+            break;
+        }
+        if(!slot || c->stamp < slot->stamp)
+            slot = c;
+    }
+
+    g_free(slot->data);
+    slot->valid = TRUE;
+    slot->lane = lane;
+    slot->id = id;
+    slot->from = from;
+    slot->to = to;
+    slot->buckets = buckets;
+    slot->reply_from = reply_from;
+    slot->reply_to = reply_to;
+    slot->generation = generation;
+    slot->n = n;
+    slot->data = g_new(gint8, n * 2);
+    memcpy(slot->data, data, n * 2);
+    slot->stamp = g_get_monotonic_time();
+}
+
+static int audio_peaks_hex(char c)
+{
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/*
+ * "<status> <generation> <from> <to> <buckets> <hex>": hex holds min then
+ * max of every bucket, each a signed 8 bit value stored as value + 128 in
+ * two hex digits. Returns the status, or -2 when the reply is malformed.
+ */
+static int audio_peaks_parse(const char *buf, int len, int *generation, int *from, int *to,
+                             gint8 **data, guint *n)
+{
+    int status, buckets, consumed = 0;
+    const char *hex;
+
+    *data = NULL;
+    *n = 0;
+
+    if(sscanf(buf, "%d %d %d %d %d%n", &status, generation, from, to, &buckets, &consumed) != 5)
+        return -2;
+    if(status != 0)
+        return status;
+    if(buckets <= 0 || buckets > 4096)
+        return -2;
+
+    hex = buf + consumed;
+    while(hex < buf + len && *hex == ' ')
+        hex++;
+    if((buf + len) - hex < buckets * 4)
+        return -2;
+
+    *data = g_new(gint8, buckets * 2);
+    for(int i = 0; i < buckets * 2; i++) {
+        const int hi = audio_peaks_hex(hex[i * 2]);
+        const int lo = audio_peaks_hex(hex[i * 2 + 1]);
+        if(hi < 0 || lo < 0) {
+            g_free(*data);
+            *data = NULL;
+            return -2;
+        }
+        (*data)[i] = (gint8) (((hi << 4) | lo) - 128);
+    }
+    *n = (guint) buckets;
+    return 0;
+}
+
+static int audio_peaks_current_id(int lane)
+{
+    const int *t = info->status_tokens;
+
+    if(ui_playmode_effective(t[PLAY_MODE]) != MODE_SAMPLE || t[CURRENT_ID] <= 0)
+        return 0;
+    if(lane == GVR_AUDIO_SYNC_LANE_ORIGINAL)
+        return t[CURRENT_ID];
+    return t[SAMPLE_AUDIO_SYNC_PROFILE] > 0 ? t[SAMPLE_AUDIO_SYNC_PROFILE] : 0;
+}
+
+static gboolean audio_peaks_run(gpointer data);
+
+static void audio_peaks_schedule(void)
+{
+    gint64 due = G_MAXINT64;
+    const gint64 now = g_get_monotonic_time();
+
+    for(int lane = 0; lane < GVR_AUDIO_SYNC_LANES; lane++)
+        if(audio_peaks_requests[lane].active && audio_peaks_requests[lane].due < due)
+            due = audio_peaks_requests[lane].due;
+
+    if(audio_peaks_timer) {
+        g_source_remove(audio_peaks_timer);
+        audio_peaks_timer = 0;
+    }
+    if(due == G_MAXINT64)
+        return;
+
+    audio_peaks_timer = g_timeout_add((guint) CLAMP((due - now) / 1000, 0, AUDIO_PEAKS_RETRY_MAX_MS),
+                                      audio_peaks_run, NULL);
+}
+
+static void audio_peaks_retry(int lane)
+{
+    audio_peaks_request_t *r = &audio_peaks_requests[lane];
+
+    r->attempts++;
+    if(r->attempts >= AUDIO_PEAKS_MAX_ATTEMPTS * 2) {
+        /* still pending after half a minute: let the view ask again later */
+        r->active = FALSE;
+        if(info->audio_sync)
+            gvr_audio_sync_set_peaks_status(GVR_AUDIO_SYNC(info->audio_sync), lane,
+                                            GVR_AUDIO_SYNC_PEAKS_NONE);
+        return;
+    }
+    r->due = g_get_monotonic_time() +
+             (gint64) MIN(AUDIO_PEAKS_RETRY_MAX_MS, AUDIO_PEAKS_RETRY_MIN_MS << MIN(r->attempts - 1, 6)) * 1000;
+}
+
+static void audio_peaks_query(int lane)
+{
+    audio_peaks_request_t *r = &audio_peaks_requests[lane];
+    GvrAudioSync *as = GVR_AUDIO_SYNC(info->audio_sync);
+    const int event_id = (lane == GVR_AUDIO_SYNC_LANE_ORIGINAL) ? VIMS_SAMPLE_AUDIO_PEAKS : VIMS_AUDIO_SYNC_WAV_PEAKS;
+    int generation = 0, from = 0, to = 0, status;
+    gint8 *peaks = NULL;
+    guint n = 0;
+    gchar *reply;
+    int len = 0;
+
+    if(!vims_event_advertised(event_id)) {
+        r->active = FALSE;
+        gvr_audio_sync_set_peaks_status(as, lane, GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE);
+        return;
+    }
+
+    if(lane == GVR_AUDIO_SYNC_LANE_ORIGINAL)
+        multi_vims(event_id, "%d %d %d %d", r->id,
+                   audio_peaks_sample_frame_to_wire(r->from),
+                   audio_peaks_sample_frame_to_wire(r->to),
+                   r->buckets);
+    else
+        multi_vims(event_id, "%d %d %d %d", r->id, r->from, r->to, r->buckets);
+
+    reply = recv_vims(AUDIO_QUERY_HEADER_DIGITS, &len);
+    if(!reply || len <= 0) {
+        /* an empty reply is the engine's answer to a request it could not serve */
+        if(reply)
+            free(reply);
+        if(r->attempts >= 2) {
+            r->active = FALSE;
+            gvr_audio_sync_set_peaks_status(as, lane, GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE);
+        }
+        else {
+            audio_peaks_retry(lane);
+        }
+        return;
+    }
+
+    status = audio_peaks_parse(reply, len, &generation, &from, &to, &peaks, &n);
+    free(reply);
+
+    switch(status) {
+        case 0:
+            if(lane == GVR_AUDIO_SYNC_LANE_ORIGINAL) {
+                from = audio_peaks_sample_frame_from_wire(from);
+                to = audio_peaks_sample_frame_from_wire(to);
+            }
+            audio_peaks_cache_store(lane, r->id, r->from, r->to, r->buckets, from, to,
+                                    (guint) generation, peaks, n);
+            r->active = FALSE;
+            gvr_audio_sync_set_peaks(as, lane, (guint) generation, peaks, n, from, to);
+            break;
+        case 1:
+            /* the engine is still scanning the file */
+            audio_peaks_retry(lane);
+            break;
+        case -2:
+            veejay_msg(VEEJAY_MSG_DEBUG, "Malformed waveform peaks reply (event %d)", event_id);
+            if(r->attempts >= 2) {
+                r->active = FALSE;
+                gvr_audio_sync_set_peaks_status(as, lane, GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE);
+            }
+            else {
+                audio_peaks_retry(lane);
+            }
+            break;
+        default:
+            r->active = FALSE;
+            gvr_audio_sync_set_peaks_status(as, lane, GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE);
+            break;
+    }
+    g_free(peaks);
+}
+
+static gboolean audio_peaks_run(gpointer data)
+{
+    const gint64 now = g_get_monotonic_time();
+    int pick = -1;
+
+    (void) data;
+    audio_peaks_timer = 0;
+
+    if(!info || !info->client || !info->audio_sync)
+        return G_SOURCE_REMOVE;
+
+    for(int lane = 0; lane < GVR_AUDIO_SYNC_LANES; lane++) {
+        audio_peaks_request_t *r = &audio_peaks_requests[lane];
+        if(!r->active)
+            continue;
+        /* the sample or slot changed since the view asked */
+        if(r->id != audio_peaks_current_id(lane)) {
+            r->active = FALSE;
+            continue;
+        }
+        if(r->due <= now && (pick < 0 || r->due < audio_peaks_requests[pick].due))
+            pick = lane;
+    }
+
+    /* one blocking query per run keeps the main loop responsive */
+    if(pick >= 0)
+        audio_peaks_query(pick);
+
+    audio_peaks_schedule();
+    return G_SOURCE_REMOVE;
+}
+
+static void on_audio_sync_peaks_requested(GtkWidget *widget, gint lane, gint from, gint to,
+                                          gint buckets, gpointer data)
+{
+    audio_peaks_cache_t *c;
+    audio_peaks_request_t *r;
+    const int id = audio_peaks_current_id(lane);
+
+    (void) data;
+    if(lane < 0 || lane >= GVR_AUDIO_SYNC_LANES)
+        return;
+    if(id <= 0) {
+        gvr_audio_sync_set_peaks_status(GVR_AUDIO_SYNC(widget), lane, GVR_AUDIO_SYNC_PEAKS_UNAVAILABLE);
+        return;
+    }
+
+    c = audio_peaks_cache_find(lane, id, from, to, buckets);
+    if(c) {
+        gvr_audio_sync_set_peaks(GVR_AUDIO_SYNC(widget), lane, c->generation, c->data, c->n,
+                                 c->reply_from, c->reply_to);
+        return;
+    }
+
+    /* the newest request of a lane replaces an older one */
+    r = &audio_peaks_requests[lane];
+    r->active = TRUE;
+    r->id = id;
+    r->from = from;
+    r->to = to;
+    r->buckets = buckets;
+    r->attempts = 0;
+    r->due = g_get_monotonic_time();
+    audio_peaks_schedule();
+}
+
+/* ---------------------------------------------------------------------- */
+/* view signals                                                            */
+
+static void on_audio_sync_anchor_changed(GtkWidget *widget, gint video_anchor, gint wav_anchor_ms,
+                                         gboolean final, gpointer data)
+{
+    GtkWidget *spin = vj_api_audio_sync_named_widget("sample_audio_sync_wav_anchor_ms");
+
+    (void) widget;
+    (void) data;
+
+    if(GTK_IS_SPIN_BUTTON(spin)) {
+        int old_lock = info->status_lock;
+        info->status_lock = 1;
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), (gdouble) wav_anchor_ms);
+        info->status_lock = old_lock;
+    }
+
+    if(!final) {
+        sample_audio_sync_hold_ui();
+        return;
+    }
+
+    if(sample_audio_sync_send_wav_anchor(video_anchor, wav_anchor_ms))
+        vj_msg(VEEJAY_MSG_INFO, "WAV sync: switch frame %d, WAV %d ms", video_anchor, wav_anchor_ms);
+    else
+        vj_msg(VEEJAY_MSG_WARNING, "WAV sync: the playing sample has no WAV route to move");
+}
+
+static void on_audio_sync_seek_requested(GtkWidget *widget, gint frame, gpointer data)
+{
+    (void) widget;
+    (void) data;
+
+    /* absolute position, the engine keeps it inside the sample */
+    multi_vims(VIMS_VIDEO_SET_FRAME, "%d", frame);
+}
+
+static void on_audio_sync_apply_lock_requested(GtkWidget *widget, gpointer data)
+{
+    (void) widget;
+    (void) data;
+
+    /* no reply: an engine without the event only logs it */
+    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK, "%d", 0);
+    sample_audio_sync_hold_ui();
+    vj_msg(VEEJAY_MSG_INFO, "Applying the stored Track Align lock to the anchor pair");
+}
+
+/* title and health of the slot the playing sample routes, for the WAV lane */
+static void sample_audio_sync_view_slot_changed(void)
+{
+    const int profile = info ? info->status_tokens[SAMPLE_AUDIO_SYNC_PROFILE] : 0;
+    char *base = NULL;
+    const char *path;
+
+    if(!info || !info->audio_sync)
+        return;
+
+    path = audio_wav_slot_path(profile);
+    if(path && path[0])
+        base = g_path_get_basename(path);
+
+    gvr_audio_sync_set_slot_info(GVR_AUDIO_SYNC(info->audio_sync), base,
+                                 audio_wav_slot_state(profile) != AUDIO_WAV_SLOT_UNPLAYABLE &&
+                                 audio_wav_slot_state(profile) != AUDIO_WAV_SLOT_EMPTY);
+    g_free(base);
+}
+
+static void sample_audio_sync_revert_to_engine(void)
+{
+    sample_audio_sync_ui_hold_until = 0;
+    if(sample_audio_sync_anchor_timer) {
+        g_source_remove(sample_audio_sync_anchor_timer);
+        sample_audio_sync_anchor_timer = 0;
+    }
+    sample_audio_sync_status_sync_controls(info->status_tokens, 1);
+}
+
+static int audio_sync_view_hit_seq = -1;
+
+/* the sample audio page: waveform view of the sample and its WAV route */
+static void update_audio_sync_view(int pm)
+{
+    GvrAudioSyncState st;
+    const int *t = info->status_tokens;
+    GvrAudioSync *as;
+    int sync_mode;
+
+    if(!info->audio_sync)
+        return;
+    as = GVR_AUDIO_SYNC(info->audio_sync);
+
+    if(pm != MODE_SAMPLE || t[CURRENT_ID] <= 0) {
+        gvr_audio_sync_set_idle(as);
+        audio_sync_view_hit_seq = -1;
+        return;
+    }
+
+    memset(&st, 0, sizeof(st));
+    st.sample_id = t[CURRENT_ID];
+    st.range_start = t[SAMPLE_START];
+    st.range_end = MAX(t[SAMPLE_START], t[SAMPLE_END]);
+    st.fps = info->el.fps > 0.0f ? (gdouble) info->el.fps : 25.0;
+    st.sample_pos = info->status_frame;
+
+    /* markers are counted from the sample start */
+    if(t[SAMPLE_MARKER_START] >= 0 && t[SAMPLE_MARKER_END] > t[SAMPLE_MARKER_START]) {
+        st.marker_in = st.range_start + t[SAMPLE_MARKER_START];
+        st.marker_out = st.range_start + t[SAMPLE_MARKER_END];
+    }
+    else {
+        st.marker_in = -1;
+        st.marker_out = -1;
+    }
+
+    st.profile = t[SAMPLE_AUDIO_SYNC_PROFILE];
+    st.mode = t[SAMPLE_AUDIO_SYNC_MODE];
+    st.wav_route = t[SAMPLE_AUDIO_SYNC_SOURCE] == SAMPLE_AUDIO_SYNC_SOURCE_WAV &&
+                   st.profile > 0 && st.mode != SAMPLE_AUDIO_SYNC_OFF;
+    st.video_anchor = t[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR];
+    st.wav_anchor_ms = MAX(0, t[SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS]);
+    st.wav_length_ms = MAX(0, t[SAMPLE_AUDIO_SYNC_WAV_LENGTH_MS]);
+    if(st.wav_length_ms <= 0 && audio_wav_slot_state(st.profile) >= AUDIO_WAV_SLOT_UNPLAYABLE)
+        st.wav_length_ms = audio_wav_slots[st.profile - 1].length_ms;
+    st.wav_loop = t[SAMPLE_AUDIO_SYNC_WAV_LOOP] ? TRUE : FALSE;
+    st.wav_pos_ms = t[VJ_STATUS_AUDIO_WAV_POSITION_MS];
+    st.wav_drift_ms = t[VJ_STATUS_AUDIO_WAV_DRIFT_MS];
+    st.lock_delta_frames = t[SAMPLE_AUDIO_SYNC_LOCK_DELTA_FRAMES];
+    st.lock_confidence = t[SAMPLE_AUDIO_SYNC_LOCK_CONFIDENCE];
+
+    st.fx_cursor = t[VJ_STATUS_FX_TRANSPORT_CURSOR];
+    st.fx_free = t[VJ_STATUS_FX_TRANSPORT_MODE] != GVR_FX_TRANSPORT_MODE_LOCKED;
+
+    /* same tempo source as the timeline grid */
+    sync_mode = t[AUDIO_SYNC_MODE];
+    if(t[AUDIO_SYNC_OPEN] && t[AUDIO_SYNC_BPM_X10] > 0 &&
+       ui_audio_sync_mode_uses_external_provider(sync_mode)) {
+        st.bpm_x10 = t[AUDIO_SYNC_BPM_X10];
+        st.phase_pct = t[AUDIO_SYNC_PHASE_PCT];
+        st.grid_locked = t[AUDIO_SYNC_BRIDGE_STATE] == 3 || t[AUDIO_SYNC_TRACK_ALIGN_LOCKED];
+    }
+    else if(t[AUDIO_BEAT_ENABLED] && t[AUDIO_BEAT_BPM_X10] > 0) {
+        st.bpm_x10 = t[AUDIO_BEAT_BPM_X10];
+        st.phase_pct = -1;
+    }
+
+    gvr_audio_sync_set_state(as, &st);
+
+    /* beat detector hits, classified by the loudest band */
+    if(t[AUDIO_BEAT_ENABLED] && audio_sync_view_hit_seq >= 0 &&
+       t[AUDIO_BEAT_HIT_SEQ] != audio_sync_view_hit_seq) {
+        const int bass = t[AUDIO_BEAT_BASS];
+        const int mid = t[AUDIO_BEAT_MID];
+        const int high = t[AUDIO_BEAT_HIGH];
+        int kind = GVR_AUDIO_SYNC_HIT_KICK;
+        int strength = bass;
+
+        if(mid > strength) {
+            kind = GVR_AUDIO_SYNC_HIT_SNARE;
+            strength = mid;
+        }
+        if(high > strength) {
+            kind = GVR_AUDIO_SYNC_HIT_HAT;
+            strength = high;
+        }
+        gvr_audio_sync_add_hit(as, st.sample_pos, kind, CLAMP(strength, 0, 100));
+    }
+    audio_sync_view_hit_seq = t[AUDIO_BEAT_HIT_SEQ];
+}
+
+/* master dynamics (VIMS_AUDIO_MASTER_DYNAMICS): mode, ceiling and release
+ * are sent together, a moment after the last edit; the controls follow the
+ * engine again once the edit has had time to come back in the status */
+#define AUDIO_DYNAMICS_SEND_DELAY_MS   150
+#define AUDIO_DYNAMICS_HOLD_USEC       900000
+#define AUDIO_MUX_AUTO_HOLD_USEC       900000
+#define AUDIO_MUX_START_GRACE_USEC     (3 * G_USEC_PER_SEC)
+
+static gint64 audio_dynamics_hold_until = 0;
+static guint audio_dynamics_send_source = 0;
+static int audio_dynamics_advertised_seen = -1;
+
+static int audio_mux_advertised_seen = -1;
+static int audio_mux_result_seen = INT_MIN;
+static int audio_mux_progress_seen = -1;
+static int audio_mux_finish_wait = 0;
+static gint64 audio_mux_requested_us = 0;
+static gint64 audio_mux_auto_hold_until = 0;
+static GtkWidget *audio_mux_popover = NULL;
+
+static int audio_dynamics_mode_from_ui(void)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget("audio_dynamics_mode_combo");
+    int mode = GTK_IS_COMBO_BOX(w) ? gtk_combo_box_get_active(GTK_COMBO_BOX(w)) : -1;
+
+    return (mode < 0 || mode > 2) ? 1 : mode;
+}
+
+static int audio_dynamics_spin_value(const char *name, double scale, int fallback)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget(name);
+
+    if(!GTK_IS_SPIN_BUTTON(w))
+        return fallback;
+    return (int) lrint(gtk_spin_button_get_value(GTK_SPIN_BUTTON(w)) * scale);
+}
+
+static void audio_dynamics_update_sensitivity(void)
+{
+    const int advertised = vims_event_advertised(VIMS_AUDIO_MASTER_DYNAMICS);
+    const int mode = audio_dynamics_mode_from_ui();
+    static const char *const all[] = {
+        "audio_dynamics_mode_combo", NULL
+    };
+    static const char *const ceiling[] = {
+        "audio_dynamics_ceiling_label", "audio_dynamics_ceiling_spin", "audio_dynamics_ceiling_unit", NULL
+    };
+    static const char *const release[] = {
+        "audio_dynamics_release_label", "audio_dynamics_release_spin", "audio_dynamics_release_unit", NULL
+    };
+    GtkWidget *label;
+
+    for(int i = 0; all[i]; i++)
+        audio_sync_set_named_widget_sensitive(all[i], advertised);
+    /* hard clip cuts at full scale, so only soft clip and limiter use the ceiling */
+    for(int i = 0; ceiling[i]; i++)
+        audio_sync_set_named_widget_sensitive(ceiling[i], advertised && mode >= 1);
+    for(int i = 0; release[i]; i++)
+        audio_sync_set_named_widget_sensitive(release[i], advertised && mode == 2);
+
+    label = vj_api_audio_sync_named_widget("audio_dynamics_label");
+    if(label)
+        gtk_widget_set_tooltip_text(label, advertised ?
+            "How the final mix is kept below full scale: a hard clip at full scale, a soft clip that rounds peaks off below the ceiling, or a soft clip followed by a look-ahead limiter." :
+            "The connected veejay has no master dynamics; its output is hard clipped at full scale.");
+}
+
+static gboolean audio_dynamics_send(gpointer data)
+{
+    (void) data;
+
+    audio_dynamics_send_source = 0;
+    if(!info || !vims_event_advertised(VIMS_AUDIO_MASTER_DYNAMICS))
+        return G_SOURCE_REMOVE;
+
+    multi_vims(VIMS_AUDIO_MASTER_DYNAMICS, "%d %d %d",
+               audio_dynamics_mode_from_ui(),
+               CLAMP(audio_dynamics_spin_value("audio_dynamics_ceiling_spin", 10.0, -10), -120, 0),
+               CLAMP(audio_dynamics_spin_value("audio_dynamics_release_spin", 1.0, 120), 10, 2000));
+    audio_dynamics_hold_until = g_get_monotonic_time() + AUDIO_DYNAMICS_HOLD_USEC;
+    return G_SOURCE_REMOVE;
+}
+
+static void audio_dynamics_note_user_change(void)
+{
+    audio_dynamics_update_sensitivity();
+    if(audio_dynamics_send_source)
+        g_source_remove(audio_dynamics_send_source);
+    audio_dynamics_send_source = g_timeout_add(AUDIO_DYNAMICS_SEND_DELAY_MS, audio_dynamics_send, NULL);
+    audio_dynamics_hold_until = g_get_monotonic_time() +
+                                AUDIO_DYNAMICS_SEND_DELAY_MS * 1000 + AUDIO_DYNAMICS_HOLD_USEC;
+}
+
+static void audio_dynamics_sync_from_status(int force)
+{
+    const int *t = info->status_tokens;
+    const int advertised = vims_event_advertised(VIMS_AUDIO_MASTER_DYNAMICS);
+    const int mode = t[VJ_STATUS_AUDIO_DYN_MODE];
+    const int ceiling = CLAMP(t[VJ_STATUS_AUDIO_DYN_CEILING], -120, 0);
+    const int release = CLAMP(t[VJ_STATUS_AUDIO_DYN_RELEASE], 10, 2000);
+    const int mode_valid = advertised && mode >= 0 && mode <= 2;
+    GtkWidget *w;
+
+    if(info->audio_meter) {
+        gvr_audio_meter_set_dynamics(GVR_AUDIO_METER(info->audio_meter), mode_valid ? mode : -1, ceiling);
+        if(mode_valid)
+            gvr_audio_meter_set_gain_reduction(GVR_AUDIO_METER(info->audio_meter),
+                                               MAX(0, t[VJ_STATUS_AUDIO_DYN_GAIN_REDUCTION]));
+    }
+
+    if(advertised != audio_dynamics_advertised_seen) {
+        audio_dynamics_advertised_seen = advertised;
+        audio_dynamics_update_sensitivity();
+        force = 1;
+    }
+    if(!mode_valid)
+        return;
+    if(audio_dynamics_send_source || g_get_monotonic_time() < audio_dynamics_hold_until)
+        return;
+    audio_dynamics_hold_until = 0;
+
+    w = vj_api_audio_sync_named_widget("audio_dynamics_mode_combo");
+    if(GTK_IS_COMBO_BOX(w) && (force || gtk_combo_box_get_active(GTK_COMBO_BOX(w)) != mode)) {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(w), mode);
+        audio_dynamics_update_sensitivity();
+    }
+    w = vj_api_audio_sync_named_widget("audio_dynamics_ceiling_spin");
+    if(GTK_IS_SPIN_BUTTON(w) && (force || audio_dynamics_spin_value("audio_dynamics_ceiling_spin", 10.0, ceiling) != ceiling))
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), ceiling / 10.0);
+    w = vj_api_audio_sync_named_widget("audio_dynamics_release_spin");
+    if(GTK_IS_SPIN_BUTTON(w) && (force || audio_dynamics_spin_value("audio_dynamics_release_spin", 1.0, release) != release))
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), (gdouble) release);
+}
+
+/* WAV mux (VIMS_AUDIO_MUX_WAV, VIMS_AUDIO_MUX_AUTO) */
+
+static int audio_mux_running(void)
+{
+    if(!vims_event_advertised(VIMS_AUDIO_MUX_WAV))
+        return 0;
+    if(info->status_tokens[VJ_STATUS_AUDIO_MUX_PROGRESS] >= 0)
+        return 1;
+    return audio_mux_requested_us > 0 &&
+           g_get_monotonic_time() - audio_mux_requested_us < AUDIO_MUX_START_GRACE_USEC;
+}
+
+static void audio_mux_status_text(const char *text)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget("sample_audio_mux_status");
+
+    if(GTK_IS_LABEL(w))
+        gtk_label_set_text(GTK_LABEL(w), text ? text : "");
+}
+
+static void audio_mux_progress_show(const char *name, int running, int progress)
+{
+    GtkWidget *w = vj_api_audio_sync_named_widget(name);
+    char text[64];
+
+    if(!GTK_IS_PROGRESS_BAR(w))
+        return;
+    if(!running) {
+        gtk_widget_hide(w);
+        return;
+    }
+    if(progress >= 0) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(w), CLAMP(progress, 0, 100) / 100.0);
+        snprintf(text, sizeof(text), "Muxing WAV \342\200\246 %d%%", CLAMP(progress, 0, 100));
+    }
+    else {
+        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(w));
+        snprintf(text, sizeof(text), "Starting mux \342\200\246");
+    }
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(w), text);
+    gtk_widget_show(w);
+}
+
+/* the sample the mux would start from has a WAV slot to use */
+static int audio_mux_sample_has_wav(void)
+{
+    const int *t = info->status_tokens;
+
+    if(t[SAMPLE_AUDIO_SYNC_PROFILE] > 0)
+        return 1;
+    return (t[VJ_STATUS_AUDIO_WAV_SLOT_MASK] & ((1 << SAMPLE_AUDIO_SYNC_PROFILE_MAX) - 1)) != 0;
+}
+
+static void audio_mux_update_sensitivity(void)
+{
+    const int *t = info->status_tokens;
+    const int advertised = vims_event_advertised(VIMS_AUDIO_MUX_WAV);
+    const int auto_advertised = vims_event_advertised(VIMS_AUDIO_MUX_AUTO);
+    const int sample = ui_playmode_is_sample(t[PLAY_MODE]) && t[CURRENT_ID] > 0;
+    const int has_wav = audio_mux_sample_has_wav();
+    const int running = audio_mux_running();
+    GtkWidget *button = vj_api_audio_sync_named_widget("sample_audio_mux_button");
+    GtkWidget *toggle = vj_api_audio_sync_named_widget("sample_record_mux_auto_toggle");
+    const char *tip;
+    static const char *button_tip = NULL;
+    static int toggle_state = -1;
+
+    if(button) {
+        gtk_widget_set_sensitive(button, advertised && sample && has_wav && !running);
+        if(!advertised)
+            tip = "The connected veejay cannot mux a WAV into a clip.";
+        else if(!sample)
+            tip = "Play a sample to mux a WAV into a new clip from it.";
+        else if(!has_wav)
+            tip = "Store a WAV in a profile slot on the Audio tab first.";
+        else if(running)
+            tip = "A mux is running; wait for it to finish.";
+        else
+            tip = "Render this sample with a WAV slot as its audio into a new sample. The mux runs in the background; this sample stays as it is.";
+        if(tip != button_tip) {
+            button_tip = tip;
+            gtk_widget_set_tooltip_text(button, tip);
+        }
+    }
+    if(toggle && toggle_state != auto_advertised) {
+        toggle_state = auto_advertised;
+        gtk_widget_set_sensitive(toggle, auto_advertised);
+        gtk_widget_set_tooltip_text(toggle, auto_advertised ?
+            "When a recording of a sample with a WAV route stops, render the recording with its WAV as the audio into one more new sample." :
+            "The connected veejay cannot mux a WAV into a recording.");
+    }
+}
+
+static void audio_mux_auto_note_user_change(void)
+{
+    audio_mux_auto_hold_until = g_get_monotonic_time() + AUDIO_MUX_AUTO_HOLD_USEC;
+}
+
+static void audio_mux_announce_result(int result)
+{
+    char text[128];
+
+    if(result > 0) {
+        vj_msg(VEEJAY_MSG_INFO, "Muxed clip added as sample %d", result);
+        snprintf(text, sizeof(text), "Muxed clip added as sample %d.", result);
+        audio_mux_status_text(text);
+        info->uc.reload_hint[HINT_SLIST] = 1;
+    }
+    else if(result == -1) {
+        vj_msg(VEEJAY_MSG_ERROR, "Muxing the WAV into a new clip failed; see the veejay log");
+        audio_mux_status_text("The last mux failed; see the veejay log.");
+    }
+}
+
+static void audio_mux_sync_from_status(int force)
+{
+    const int *t = info->status_tokens;
+    const int advertised = vims_event_advertised(VIMS_AUDIO_MUX_WAV);
+    const int auto_advertised = vims_event_advertised(VIMS_AUDIO_MUX_AUTO);
+    const int progress = advertised ? t[VJ_STATUS_AUDIO_MUX_PROGRESS] : -1;
+    const int result = t[VJ_STATUS_AUDIO_MUX_RESULT];
+    const int was_running = audio_mux_progress_seen >= 0;
+    int running;
+    GtkWidget *toggle;
+
+    if((advertised | (auto_advertised << 1)) != audio_mux_advertised_seen) {
+        audio_mux_advertised_seen = advertised | (auto_advertised << 1);
+        force = 1;
+    }
+
+    if(progress >= 0)
+        audio_mux_requested_us = 0;
+    else if(audio_mux_requested_us > 0 &&
+            g_get_monotonic_time() - audio_mux_requested_us >= AUDIO_MUX_START_GRACE_USEC) {
+        audio_mux_requested_us = 0;
+        vj_msg(VEEJAY_MSG_WARNING, "veejay did not start the mux; see the veejay log");
+        audio_mux_status_text("veejay did not start the mux; see the veejay log.");
+    }
+    running = audio_mux_running();
+    audio_mux_progress_show("sample_audio_mux_progress", running, progress);
+    audio_mux_progress_show("sample_record_mux_progress", running, progress);
+
+    if(advertised || auto_advertised) {
+        if(audio_mux_result_seen == INT_MIN) {
+            /* what the engine reports at connect happened before this client */
+            audio_mux_result_seen = result;
+        }
+        else if(result != audio_mux_result_seen) {
+            audio_mux_result_seen = result;
+            audio_mux_requested_us = 0;
+            audio_mux_finish_wait = 0;
+            audio_mux_announce_result(result);
+        }
+        else if(was_running && progress < 0) {
+            /* the result may follow the end of the progress a status later */
+            audio_mux_finish_wait = 3;
+        }
+        else if(audio_mux_finish_wait > 0 && --audio_mux_finish_wait == 0) {
+            /* a mux ending like the one before it (a second failure, or a
+             * new clip that got the same sample id) leaves the result
+             * token unchanged */
+            audio_mux_announce_result(result);
+        }
+    }
+    audio_mux_progress_seen = progress;
+
+    toggle = vj_api_audio_sync_named_widget("sample_record_mux_auto_toggle");
+    if(GTK_IS_TOGGLE_BUTTON(toggle) && auto_advertised &&
+       g_get_monotonic_time() >= audio_mux_auto_hold_until) {
+        const gboolean on = t[VJ_STATUS_AUDIO_MUX_AUTO] > 0;
+        audio_mux_auto_hold_until = 0;
+        if(force || gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(toggle)) != on)
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(toggle), on);
+    }
+
+    audio_mux_update_sensitivity();
+}
+
+typedef struct {
+    int sample_id;
+    GtkWidget *slot_combo;
+    GtkWidget *anchor_radio;
+    GtkWidget *ms_radio;
+    GtkWidget *ms_spin;
+    GtkWidget *mode_combo;
+} audio_mux_dialog_t;
+
+static void audio_mux_dialog_start_toggled(GtkToggleButton *button, gpointer data)
+{
+    audio_mux_dialog_t *d = data;
+    (void) button;
+    gtk_widget_set_sensitive(d->ms_spin, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(d->ms_radio)));
+}
+
+static void audio_mux_dialog_start(GtkButton *button, gpointer data)
+{
+    audio_mux_dialog_t *d = data;
+    const char *slot_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(d->slot_combo));
+    const int slot = slot_id ? atoi(slot_id) : 0;
+    const int from_anchor = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(d->anchor_radio));
+    const int wav_ms = from_anchor ? -1 : gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(d->ms_spin));
+    const int mode = gtk_combo_box_get_active(GTK_COMBO_BOX(d->mode_combo)) == 1 ? 1 : 0;
+    (void) button;
+
+    if(!vims_event_advertised(VIMS_AUDIO_MUX_WAV)) {
+        vj_msg(VEEJAY_MSG_ERROR, "The connected veejay cannot mux a WAV into a clip");
+        return;
+    }
+    multi_vims(VIMS_AUDIO_MUX_WAV, "%d %d %d %d", d->sample_id, slot, wav_ms, mode);
+    audio_mux_requested_us = g_get_monotonic_time();
+    if(slot > 0)
+        vj_msg(VEEJAY_MSG_INFO, "Muxing WAV slot %d into a new clip from sample %d", slot, d->sample_id);
+    else
+        vj_msg(VEEJAY_MSG_INFO, "Muxing the bound WAV into a new clip from sample %d", d->sample_id);
+    audio_mux_status_text("");
+    audio_mux_update_sensitivity();
+    audio_mux_progress_show("sample_audio_mux_progress", 1, -1);
+    audio_mux_progress_show("sample_record_mux_progress", 1, -1);
+    if(audio_mux_popover)
+        gtk_widget_hide(audio_mux_popover);
+}
+
+static void audio_mux_dialog_cancel(GtkButton *button, gpointer data)
+{
+    (void) button;
+    (void) data;
+    if(audio_mux_popover)
+        gtk_widget_hide(audio_mux_popover);
+}
+
+static GtkWidget *audio_mux_field_label(const char *text)
+{
+    GtkWidget *l = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(l), 0.0);
+    gtk_widget_set_valign(l, GTK_ALIGN_CENTER);
+    return l;
+}
+
+/* WAV time heard at the sample's first frame according to its anchor pair */
+static int audio_mux_anchor_start_ms(const int *t, double fps)
+{
+    const int video_anchor = t[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR];
+    const int wav_anchor_ms = t[SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS];
+    const int start = MIN(t[SAMPLE_START], t[SAMPLE_END]);
+
+    if(fps <= 0.0)
+        return MAX(0, wav_anchor_ms);
+    return MAX(0, (int) lrint(wav_anchor_ms - (video_anchor - start) * 1000.0 / fps));
+}
+
+/* the mux form for the playing sample; parent is the box the caller packs it in */
+static GtkWidget *audio_mux_dialog_build(const int *t, double fps, audio_mux_dialog_t *d)
+{
+    const int bound = t[SAMPLE_AUDIO_SYNC_PROFILE];
+    const int routed = t[SAMPLE_AUDIO_SYNC_SOURCE] == SAMPLE_AUDIO_SYNC_SOURCE_WAV &&
+                       t[SAMPLE_AUDIO_SYNC_MODE] != SAMPLE_AUDIO_SYNC_OFF && bound > 0;
+    const int mask = t[VJ_STATUS_AUDIO_WAV_SLOT_MASK];
+    GtkWidget *grid = gtk_grid_new();
+    GtkWidget *title, *ms_box, *hint, *buttons, *cancel, *start;
+    char *text;
+    char id[8];
+    int row = 0;
+
+    d->sample_id = t[CURRENT_ID];
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 10);
+
+    text = g_strdup_printf("Mux a WAV into a new clip from sample %d", d->sample_id);
+    title = gtk_label_new(text);
+    g_free(text);
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(title), "record-card-title");
+    gtk_grid_attach(GTK_GRID(grid), title, 0, row++, 2, 1);
+
+    /* slot: the bound one first, then every slot that holds a file */
+    d->slot_combo = gtk_combo_box_text_new();
+    if(bound > 0) {
+        char *desc = audio_wav_slot_describe(bound);
+        text = desc ? g_strdup_printf("Bound slot %d \302\267 %s", bound, desc) : g_strdup_printf("Bound slot %d", bound);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(d->slot_combo), "0", text);
+        g_free(text);
+        g_free(desc);
+    }
+    for(int slot = 1; slot <= SAMPLE_AUDIO_SYNC_PROFILE_MAX; slot++) {
+        char *desc;
+        if(slot == bound || !(mask & (1 << (slot - 1))))
+            continue;
+        desc = audio_wav_slot_describe(slot);
+        text = desc ? g_strdup_printf("Slot %d \302\267 %s", slot, desc) : g_strdup_printf("Slot %d", slot);
+        snprintf(id, sizeof(id), "%d", slot);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(d->slot_combo), id, text);
+        g_free(text);
+        g_free(desc);
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(d->slot_combo), 0);
+    gtk_widget_set_hexpand(d->slot_combo, TRUE);
+    gtk_widget_set_tooltip_text(d->slot_combo, "The WAV profile slot whose audio goes into the new clip.");
+    gtk_grid_attach(GTK_GRID(grid), audio_mux_field_label("WAV slot"), 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), d->slot_combo, 1, row++, 1, 1);
+
+    /* where the WAV starts against the clip */
+    d->anchor_radio = gtk_radio_button_new_with_label(NULL, "From the anchor pair");
+    d->ms_radio = gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(d->anchor_radio),
+                                                             "WAV time at the first frame");
+    d->ms_spin = gtk_spin_button_new_with_range(0, 24.0 * 3600.0 * 1000.0, 10);
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(d->ms_spin), 0);
+    gtk_entry_set_width_chars(GTK_ENTRY(d->ms_spin), 8);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(d->ms_spin), routed ? audio_mux_anchor_start_ms(t, fps) : 0);
+    gtk_widget_set_tooltip_text(d->anchor_radio,
+        "Place the WAV as the sample's audio route does: the anchor pair says which WAV time plays at which frame.");
+    gtk_widget_set_tooltip_text(d->ms_spin, "WAV time in milliseconds heard at the sample's first frame.");
+    ms_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_pack_start(GTK_BOX(ms_box), d->ms_radio, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ms_box), d->ms_spin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ms_box), gtk_label_new("ms"), FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), audio_mux_field_label("Start"), 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), d->anchor_radio, 1, row++, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), ms_box, 1, row++, 1, 1);
+    if(!routed) {
+        gtk_widget_set_sensitive(d->anchor_radio, FALSE);
+        gtk_widget_set_tooltip_text(d->anchor_radio,
+            "This sample has no WAV route with an anchor pair; give the WAV time at the first frame.");
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->ms_radio), TRUE);
+    }
+    gtk_widget_set_sensitive(d->ms_spin, !routed);
+    g_signal_connect(d->ms_radio, "toggled", G_CALLBACK(audio_mux_dialog_start_toggled), d);
+
+    d->mode_combo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(d->mode_combo), "Replace the clip's audio");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(d->mode_combo), "Mix with the original audio");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(d->mode_combo), 0);
+    gtk_grid_attach(GTK_GRID(grid), audio_mux_field_label("Audio"), 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), d->mode_combo, 1, row++, 1, 1);
+
+    hint = gtk_label_new("The mux runs in the background and adds the result as a new sample.");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), 44);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hint), "dim-label");
+    gtk_grid_attach(GTK_GRID(grid), hint, 0, row++, 2, 1);
+
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    cancel = gtk_button_new_with_label("Cancel");
+    start = gtk_button_new_with_label("Start");
+    gtk_style_context_add_class(gtk_widget_get_style_context(start), "suggested-action");
+    g_signal_connect(cancel, "clicked", G_CALLBACK(audio_mux_dialog_cancel), d);
+    g_signal_connect(start, "clicked", G_CALLBACK(audio_mux_dialog_start), d);
+    gtk_box_pack_start(GTK_BOX(buttons), cancel, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(buttons), start, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), buttons, 0, row++, 2, 1);
+
+    return grid;
+}
+
+static gboolean audio_mux_popover_destroy(gpointer data)
+{
+    gtk_widget_destroy(GTK_WIDGET(data));
+    g_object_unref(data);
+    return G_SOURCE_REMOVE;
+}
+
+/* a closed form is not reused: the next one reads the status afresh */
+static void audio_mux_popover_closed(GtkPopover *popover, gpointer data)
+{
+    (void) data;
+    if(audio_mux_popover != GTK_WIDGET(popover))
+        return;
+    audio_mux_popover = NULL;
+    g_idle_add(audio_mux_popover_destroy, g_object_ref(popover));
+}
+
+static void sample_audio_mux_open(GtkWidget *button)
+{
+    audio_mux_dialog_t *d;
+    GtkWidget *form;
+
+    if(!info || !GTK_IS_WIDGET(button))
+        return;
+    audio_mux_update_sensitivity();
+    if(!gtk_widget_is_sensitive(button))
+        return;
+    if(audio_mux_popover) {
+        GtkWidget *old = audio_mux_popover;
+        audio_mux_popover = NULL;
+        gtk_widget_destroy(old);
+    }
+
+    d = g_new0(audio_mux_dialog_t, 1);
+    form = audio_mux_dialog_build(info->status_tokens, info->el.fps, d);
+    audio_mux_popover = gtk_popover_new(button);
+    g_object_set_data_full(G_OBJECT(audio_mux_popover), "audio-mux-dialog", d, g_free);
+    gtk_popover_set_position(GTK_POPOVER(audio_mux_popover), GTK_POS_BOTTOM);
+    gtk_container_add(GTK_CONTAINER(audio_mux_popover), form);
+    g_signal_connect(audio_mux_popover, "closed", G_CALLBACK(audio_mux_popover_closed), NULL);
+    gtk_widget_show_all(form);
+    gtk_widget_show(audio_mux_popover);
+}
+
+static void audio_dynamics_mux_reset_connection(void)
+{
+    if(audio_dynamics_send_source) {
+        g_source_remove(audio_dynamics_send_source);
+        audio_dynamics_send_source = 0;
+    }
+    audio_dynamics_hold_until = 0;
+    audio_dynamics_advertised_seen = -1;
+    audio_mux_advertised_seen = -1;
+    audio_mux_result_seen = INT_MIN;
+    audio_mux_progress_seen = -1;
+    audio_mux_finish_wait = 0;
+    audio_mux_requested_us = 0;
+    audio_mux_auto_hold_until = 0;
+    if(audio_mux_popover)
+        gtk_widget_hide(audio_mux_popover);
+    if(info && info->main_window)
+        audio_mux_status_text("");
+}
+
+/* output meter, master volume, dynamics, mux and the slot list, from the status tokens */
+static void update_audio_output_status(int *history, int force)
+{
+    const int *t = info->status_tokens;
+    const int mask = t[VJ_STATUS_AUDIO_WAV_SLOT_MASK];
+
+    if(info->audio_meter) {
+        gvr_audio_meter_set_counters(GVR_AUDIO_METER(info->audio_meter),
+                                     (guint) MAX(0, t[VJ_STATUS_AUDIO_OUTPUT_CLIPS]),
+                                     (guint) MAX(0, t[VJ_STATUS_AUDIO_XRUNS]));
+        gvr_audio_meter_set_peak(GVR_AUDIO_METER(info->audio_meter),
+                                 CLAMP(t[VJ_STATUS_AUDIO_OUTPUT_PEAK], 0, 1000));
+    }
+
+    if((force || history[VJ_STATUS_AUDIO_MASTER_VOLUME] != t[VJ_STATUS_AUDIO_MASTER_VOLUME] ||
+        audio_master_volume_hold_until != 0) &&
+       g_get_monotonic_time() >= audio_master_volume_hold_until)
+    {
+        audio_master_volume_hold_until = 0;
+        volume_set_adjustment_guarded(WIDGET_AUDIO_MASTER_JACK_VOLUME_SCALE,
+                                      WIDGET_AUDIO_MASTER_JACK_VOLUME_SPIN,
+                                      CLAMP(t[VJ_STATUS_AUDIO_MASTER_VOLUME], 0, 100));
+    }
+
+    /* a slot was stored or cleared, possibly by another client */
+    if(mask != audio_wav_slot_mask_seen) {
+        audio_wav_slot_mask_seen = mask;
+        audio_wav_slot_info_request(0);
+    }
+
+    if(force || history[SAMPLE_AUDIO_SYNC_PROFILE] != t[SAMPLE_AUDIO_SYNC_PROFILE])
+        sample_audio_sync_view_slot_changed();
+
+    audio_dynamics_sync_from_status(force);
+    audio_mux_sync_from_status(force);
+}
+
+static void audio_sync_view_reset_connection(void)
+{
+    audio_wav_slot_clear_all();
+    audio_wav_slot_mask_seen = -1;
+    audio_peaks_cache_forget(GVR_AUDIO_SYNC_LANE_ORIGINAL, -1);
+    audio_peaks_cache_forget(GVR_AUDIO_SYNC_LANE_WAV, -1);
+    memset(audio_peaks_requests, 0, sizeof(audio_peaks_requests));
+    if(audio_peaks_timer) {
+        g_source_remove(audio_peaks_timer);
+        audio_peaks_timer = 0;
+    }
+    if(info && info->audio_sync) {
+        gvr_audio_sync_clear_peaks(GVR_AUDIO_SYNC(info->audio_sync), GVR_AUDIO_SYNC_LANE_ORIGINAL);
+        gvr_audio_sync_clear_peaks(GVR_AUDIO_SYNC(info->audio_sync), GVR_AUDIO_SYNC_LANE_WAV);
+    }
+    if(info && info->audio_meter)
+        gvr_audio_meter_reset(GVR_AUDIO_METER(info->audio_meter));
+    audio_dynamics_mux_reset_connection();
+}
+
+static void audio_sync_view_create(void)
+{
+    GtkWidget *box;
+
+    box = vj_api_audio_sync_named_widget("sample_audio_sync_view_box");
+    if(GTK_IS_BOX(box)) {
+        info->audio_sync = gvr_audio_sync_new();
+        g_signal_connect(info->audio_sync, "anchor-changed",
+                         G_CALLBACK(on_audio_sync_anchor_changed), NULL);
+        g_signal_connect(info->audio_sync, "seek-requested",
+                         G_CALLBACK(on_audio_sync_seek_requested), NULL);
+        g_signal_connect(info->audio_sync, "peaks-requested",
+                         G_CALLBACK(on_audio_sync_peaks_requested), NULL);
+        g_signal_connect(info->audio_sync, "apply-lock-requested",
+                         G_CALLBACK(on_audio_sync_apply_lock_requested), NULL);
+        /* the engine keeps 8 buckets per frame and 5 ms per bucket */
+        gvr_audio_sync_set_lane_resolution(GVR_AUDIO_SYNC(info->audio_sync),
+                                           GVR_AUDIO_SYNC_LANE_ORIGINAL, 8.0);
+        gvr_audio_sync_set_lane_resolution(GVR_AUDIO_SYNC(info->audio_sync),
+                                           GVR_AUDIO_SYNC_LANE_WAV, 0.2);
+        gtk_box_pack_start(GTK_BOX(box), info->audio_sync, TRUE, TRUE, 0);
+        gtk_widget_show_all(info->audio_sync);
+    }
+
+    box = vj_api_audio_sync_named_widget("audio_output_meter_box");
+    if(GTK_IS_BOX(box)) {
+        info->audio_meter = gvr_audio_meter_new();
+        gtk_box_pack_start(GTK_BOX(box), info->audio_meter, TRUE, TRUE, 0);
+        gtk_widget_show(info->audio_meter);
+    }
+}
+
 static void update_globalinfo(int *history, int pm, int last_pm)
 {
     int i;
@@ -20366,6 +21919,7 @@ static void update_globalinfo(int *history, int pm, int last_pm)
 
     curve_set_position(info->curve, (gdouble) timeline_frame);
     update_fx_transport(pm, pm == MODE_SAMPLE ? info->status_tokens[SAMPLE_START] : 0);
+    update_audio_sync_view(pm);
     timeline_update_compact_overlay();
 
     char *current_time_ = format_time( info->status_frame, (double) info->el.fps );
@@ -21466,10 +23020,33 @@ static void update_record_audio_source_from_status(int *history)
     record_audio_source_sync_groups(info->status_tokens[RECORD_AUDIO_SOURCE]);
 }
 
+/* Slow mode selector: follows the playing sample, disabled without a sample
+ * or when the engine does not know VIMS_SAMPLE_SET_SLOW_MODE */
+static void slow_mode_sync_from_status(void)
+{
+    GtkWidget *combo = glade_xml_get_widget_(info->main_window, "slow_mode_combo");
+    GtkWidget *label = glade_xml_get_widget_(info->main_window, "slow_mode_label");
+    if(!GTK_IS_COMBO_BOX(combo))
+        return;
+
+    const int advertised = vims_event_advertised(VIMS_SAMPLE_SET_SLOW_MODE);
+    const int mode = advertised ? info->status_tokens[VJ_STATUS_SLOW_MODE] : -1;
+    const gboolean usable = (mode >= 0 && mode <= 2);
+
+    gtk_widget_set_visible(combo, advertised);
+    if(GTK_IS_WIDGET(label))
+        gtk_widget_set_visible(label, advertised);
+    gtk_widget_set_sensitive(combo, usable);
+    if(usable && gtk_combo_box_get_active(GTK_COMBO_BOX(combo)) != mode)
+        gtk_combo_box_set_active(GTK_COMBO_BOX(combo), mode);
+}
+
 void update_gui(void)
 {
     int old_status_lock = info->status_lock;
     info->status_lock = 1;
+
+    slow_mode_sync_from_status();
 
     int raw_pm = info->status_tokens[PLAY_MODE];
     int raw_last_pm = info->prev_mode;
@@ -21518,6 +23095,7 @@ void update_gui(void)
     sample_volume_sync_from_status(history, last_pm < 0);
     audio_mixer_mode_sync_from_status(history, last_pm < 0);
     audio_mixer_crossfade_sync_from_status(history, last_pm < 0);
+    update_audio_output_status(history, last_pm < 0);
 
     if(status_entry_tail_changed(history, last_pm < 0))
         info->uc.reload_hint[HINT_ENTRY] = 1;
@@ -22010,6 +23588,8 @@ int vj_gui_switch_cached_track(int old_track,
     info->uc.reload_hint[HINT_ENTRY] = 1;
     info->uc.reload_hint[HINT_HISTORY] = 1;
     info->uc.reload_hint[HINT_KF] = 1;
+    /* slots, peaks, dynamics and mux results belong to the previous engine */
+    audio_sync_view_reset_connection();
 
     single_vims(VIMS_PROMOTION);
     vj_gui_update_sync_samplelist_sensitivity();
@@ -26335,6 +27915,8 @@ void vj_gui_init(const char *glade_file,
     gtk_box_pack_start(GTK_BOX(curve_box), gui->fx_transport, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(curve_container), curve_box);
 
+    audio_sync_view_create();
+
     GtkWidget *shape_combo = widget_cache[WIDGET_CURVE_COMBO_ANIMATION];
 
     for (int shape = 0; shape < FX_ANIM_SHAPE_MAX; shape++)
@@ -26671,6 +28253,7 @@ int vj_gui_reconnect(char *hostname,char *group_name, int port_num)
 
     veejay_memset( vims_keys_list, 0 , sizeof(vims_keys_list));
     veejay_memset( vj_event_list,  0, sizeof( vj_event_list));
+    audio_sync_view_reset_connection();
 
     load_effectlist_info();
     reload_vimslist();

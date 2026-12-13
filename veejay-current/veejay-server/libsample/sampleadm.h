@@ -60,6 +60,7 @@
 #define XMLTAG_EFFECTAUDIOVOLUME "chain_volume"
 #define XMLTAG_SPEED      "speed"
 #define XMLTAG_FRAMEDUP   "frameduplicator"
+#define XMLTAG_SLOWMODE   "slow_mode"
 #define XMLTAG_LOOPTYPE   "looptype"
 #define XMLTAG_MAXLOOPS   "maxloops"
 #define XMLTAG_NEXTSAMPLE "nextsample"
@@ -102,6 +103,11 @@
 #define XMLTAG_AUDIO_SYNC_WAV_ANCHOR_MS "audio_sync_wav_anchor_ms"
 #define XMLTAG_AUDIO_SYNC_LOCK_DELTA_FRAMES "audio_sync_lock_delta_frames"
 #define XMLTAG_AUDIO_SYNC_LOCK_CONFIDENCE "audio_sync_lock_confidence"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILES "audio_sync_wav_profiles"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILE "wav_profile"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILE_SLOT "slot"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILE_LOOP "loop"
+#define XMLTAG_AUDIO_SYNC_WAV_PROFILE_PATH "path"
 
 #endif
 #define SAMPLE_FREEZE_NONE 0
@@ -219,6 +225,7 @@ typedef struct sample_info_t {
     int marker_end;
     int dup;			/* frame duplicator */
     int dups;
+    int slow_mode;		/* how repeated frames are filled, SAMPLE_SLOW_MODE_* */
     int loop_dec;
     int loop_periods;
     int marker_speed;
@@ -281,6 +288,13 @@ typedef enum {
 } SampleLoadMode;
 
 #define SAMPLE_YUV420_BUFSIZE 16
+
+/* how a sample slowed by frame repeat (VIMS_VIDEO_SET_SLOW) fills the
+   repeated frames (VIMS_SAMPLE_SET_SLOW_MODE, VJ_STATUS_SLOW_MODE) */
+#define SAMPLE_SLOW_MODE_BLEND  0   /* opacity crossfade toward the next frame */
+#define SAMPLE_SLOW_MODE_HOLD   1   /* plain repeat */
+#define SAMPLE_SLOW_MODE_MOTION 2   /* motion-compensated in-between frames */
+#define SAMPLE_SLOW_MODE_MAX    SAMPLE_SLOW_MODE_MOTION
 #define SAMPLE_MAX_DEPTH 4
 #define SAMPLE_DEC_BIBBER 1
 #define SAMPLE_DEC_FREEZE 2
@@ -339,6 +353,8 @@ extern int sample_set_framedups(int s1, int n);
 extern int sample_get_framedups(int s1);
 extern int sample_marker_clear(int sample_id); 
 extern int sample_set_looptype(int s1, int looptype);
+extern int sample_set_slow_mode(int s1, int mode);
+extern int sample_get_slow_mode(int s1);
 extern int sample_get_speed(int s1);
 extern int sample_get_looptype(int s1);
 extern int sample_set_next(int s1, int next_sample_id);

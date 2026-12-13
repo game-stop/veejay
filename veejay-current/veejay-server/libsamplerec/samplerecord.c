@@ -287,6 +287,21 @@ int sample_continue_record( int s1 )
 	return 0;
 }
 
+/* An encoder that holds frames back returns them later, one per call or
+   at the drain: every frame is a chunk of its own, and the audio of every
+   frame is written with the call that brought it, so the file ends with as
+   many frames as there were calls and the audio of each. */
+static int sample_write_video(sample_info *si, int buf_len)
+{
+	if(si->encoder_file &&
+	   lav_write_frame( (lav_file_t*) si->encoder_file,vj_avcodec_get_buf(si->encoder),buf_len,1) < 0)
+	{
+		veejay_msg(VEEJAY_MSG_ERROR, "%s", lav_strerror());
+		return -1;
+	}
+	return 0;
+}
+
 int sample_record_frame(int s1, uint8_t *buffer[4], uint8_t *abuff, int audio_size, int pix_fmt) {
    sample_info *si = sample_get(s1);
    int buf_len = 0;
@@ -307,33 +322,22 @@ int sample_record_frame(int s1, uint8_t *buffer[4], uint8_t *abuff, int audio_si
 	return -1;
    }
 
-   if(buf_len == 0) {
-		return sample_continue_record(s1);
+   while(buf_len > 0) {
+	if(sample_write_video(si, buf_len) < 0) {
+		if( si->encoder_frames_recorded > 1 ) {
+			veejay_msg(VEEJAY_MSG_ERROR, "Recorded only %ld frames", si->encoder_frames_recorded );
+			return 1;
+		}
+		return -1;
+	}
+	buf_len = vj_avcodec_encode_pending(si->encoder, vj_avcodec_get_buf(si->encoder), si->encoder_max_size);
    }
 
-
-//	si->rec_total_bytes += buf_len;
-
-
-   //@ if writing to AVI/QT
-   if( si->encoder_file != NULL ) {
-
-    if(lav_write_frame( (lav_file_t*) si->encoder_file,vj_avcodec_get_buf(si->encoder),buf_len,1) < 0)
+   if(si->encoder_file && audio_size > 0 && abuff)
+   {
+	if(lav_write_audio( (lav_file_t*) si->encoder_file, (uint8_t*)abuff, audio_size))
 	{
-			veejay_msg(VEEJAY_MSG_ERROR, "%s", lav_strerror());
-			if( si->encoder_frames_recorded > 1 ) {
-				veejay_msg(VEEJAY_MSG_ERROR, "Recorded only %ld frames", si->encoder_frames_recorded );
-				return 1;
-			}
-			return -1;
-	}
-
-	if(audio_size > 0 && abuff)
-	{
-		if(lav_write_audio( (lav_file_t*) si->encoder_file, (uint8_t*)abuff, audio_size))
-		{
-	 	    veejay_msg(VEEJAY_MSG_ERROR, "Error writing output audio [%s] (%d)",lav_strerror(),audio_size);
-		}
+		veejay_msg(VEEJAY_MSG_ERROR, "Error writing output audio [%s] (%d)",lav_strerror(),audio_size);
 	}
    }
 
@@ -343,6 +347,18 @@ int sample_record_frame(int s1, uint8_t *buffer[4], uint8_t *abuff, int audio_si
 	return (sample_continue_record(s1));
 }
 
+/* the frames the encoder still holds */
+static void sample_drain_encoder(sample_info *si)
+{
+	int buf_len;
+
+	if(!si->encoder)
+		return;
+	while((buf_len = vj_avcodec_encode_drain(si->encoder, vj_avcodec_get_buf(si->encoder), si->encoder_max_size)) > 0) {
+		if(sample_write_video(si, buf_len) < 0)
+			break;
+	}
+}
 
 
 int sample_stop_encoder(int s1) {
@@ -354,6 +370,7 @@ int sample_stop_encoder(int s1) {
 	}
 
 	if( si->encoder) {
+		sample_drain_encoder(si);
 		vj_avcodec_stop( si->encoder, si->encoder_format );
 		si->encoder = NULL;
 	}

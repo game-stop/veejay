@@ -98,6 +98,14 @@ enum {
 	VIMS_SAMPLE_AUDIO_SYNC_SET           = 275,
 	VIMS_SAMPLE_AUDIO_SYNC_CLEAR         = 276,
 	VIMS_SAMPLE_AUDIO_SYNC_REARM         = 277,
+	VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK    = 282,
+	VIMS_AUDIO_MASTER_DYNAMICS           = 284,
+	VIMS_AUDIO_MUX_WAV                   = 288,
+	VIMS_AUDIO_MUX_AUTO                  = 290,
+	VIMS_SAMPLE_SET_SLOW_MODE            = 294,
+	VIMS_AUDIO_SYNC_WAV_SLOT_INFO        = 470,
+	VIMS_AUDIO_SYNC_WAV_PEAKS            = 471,
+	VIMS_SAMPLE_AUDIO_PEAKS              = 472,
 
     VIMS_PERF_STATUS                    = 482,
     VIMS_PERF_RESET                     = 283,
@@ -473,9 +481,13 @@ enum {
 #define VJ_MULTITRACK_STATUS_TOKENS       10
 #define VJ_FX_TRANSPORT_STATUS_TOKENS     13
 #define VJ_GEOMETRY_STATUS_TOKENS         9
+#define VJ_AUDIO_OUTPUT_STATUS_TOKENS     7
+#define VJ_AUDIO_DYNAMICS_STATUS_TOKENS   4
+#define VJ_AUDIO_MUX_STATUS_TOKENS        3
+#define VJ_SLOW_MOTION_STATUS_TOKENS      1
 
 #define VJ_STATUS_EXPECTED_TOKENS \
-    (VJ_STATUS_BASE_TOKENS + VJ_AUDIO_STATUS_TOKENS + VJ_CHAIN_ENTRY_STATUS_TOKENS + VJ_SEQUENCE_STATUS_TOKENS + VJ_AUDIO_BEAT_CONFIG_STATUS_TOKENS + VJ_AUDIO_MIXER_STATUS_TOKENS + VJ_STREAM_TRICKPLAY_STATUS_TOKENS + VJ_STATUS_SAMPLE_AUDIO_SYNC_TOKENS + VJ_ALPHA_STATUS_TOKENS + VJ_MULTITRACK_STATUS_TOKENS + VJ_FX_TRANSPORT_STATUS_TOKENS + VJ_GEOMETRY_STATUS_TOKENS)
+    (VJ_STATUS_BASE_TOKENS + VJ_AUDIO_STATUS_TOKENS + VJ_CHAIN_ENTRY_STATUS_TOKENS + VJ_SEQUENCE_STATUS_TOKENS + VJ_AUDIO_BEAT_CONFIG_STATUS_TOKENS + VJ_AUDIO_MIXER_STATUS_TOKENS + VJ_STREAM_TRICKPLAY_STATUS_TOKENS + VJ_STATUS_SAMPLE_AUDIO_SYNC_TOKENS + VJ_ALPHA_STATUS_TOKENS + VJ_MULTITRACK_STATUS_TOKENS + VJ_FX_TRANSPORT_STATUS_TOKENS + VJ_GEOMETRY_STATUS_TOKENS + VJ_AUDIO_OUTPUT_STATUS_TOKENS + VJ_AUDIO_DYNAMICS_STATUS_TOKENS + VJ_AUDIO_MUX_STATUS_TOKENS + VJ_SLOW_MOTION_STATUS_TOKENS)
 
 #define VIMS_STATUS_TOKENS VJ_STATUS_EXPECTED_TOKENS
 #define VJ_STATUS_ARRAY_SIZE (VIMS_STATUS_TOKENS + 1)
@@ -630,8 +642,58 @@ enum {
 #define VJ_STATUS_GEOMETRY_ZONE                       (VJ_STATUS_GEOMETRY_SOURCE + 8)
 #define VJ_STATUS_GEOMETRY_LAST                       (VJ_STATUS_GEOMETRY_SOURCE + 9)
 
-#if VIMS_STATUS_TOKENS != 185
-#error "VIMS_STATUS_TOKENS must be 185 for status fields 0..184"
+/* audio output and WAV playhead
+ * WAV_POSITION_MS  position of the WAV that is audible now, -1 when none plays
+ * WAV_DRIFT_MS     WAV position minus the position the anchor pair expects
+ *                  for the current video frame, 0 when no anchor applies
+ * OUTPUT_PEAK      peak of the final mix since the previous status, 0..1000
+ * OUTPUT_CLIPS     audio periods with a clipped sample since start
+ * XRUNS            output xruns and underruns since start
+ * MASTER_VOLUME    master output gain, 0..100
+ * WAV_SLOT_MASK    bit n-1 is set when WAV profile slot n holds a file */
+#define VJ_STATUS_AUDIO_WAV_POSITION_MS               VJ_STATUS_GEOMETRY_LAST
+#define VJ_STATUS_AUDIO_WAV_DRIFT_MS                  (VJ_STATUS_AUDIO_WAV_POSITION_MS + 1)
+#define VJ_STATUS_AUDIO_OUTPUT_PEAK                   (VJ_STATUS_AUDIO_WAV_POSITION_MS + 2)
+#define VJ_STATUS_AUDIO_OUTPUT_CLIPS                  (VJ_STATUS_AUDIO_WAV_POSITION_MS + 3)
+#define VJ_STATUS_AUDIO_XRUNS                         (VJ_STATUS_AUDIO_WAV_POSITION_MS + 4)
+#define VJ_STATUS_AUDIO_MASTER_VOLUME                 (VJ_STATUS_AUDIO_WAV_POSITION_MS + 5)
+#define VJ_STATUS_AUDIO_WAV_SLOT_MASK                 (VJ_STATUS_AUDIO_WAV_POSITION_MS + 6)
+#define VJ_STATUS_AUDIO_OUTPUT_LAST                   (VJ_STATUS_AUDIO_WAV_POSITION_MS + 7)
+
+/* master dynamics on the final output
+ * DYN_MODE            0 hard clip at full scale, 1 soft clip, 2 soft clip
+ *                     and look-ahead limiter
+ * DYN_CEILING         output ceiling in 0.1 dBFS, -120..0
+ * DYN_RELEASE         limiter release in ms
+ * DYN_GAIN_REDUCTION  largest gain reduction since the previous status,
+ *                     0.1 dB, 0 = none */
+#define VJ_STATUS_AUDIO_DYN_MODE                      VJ_STATUS_AUDIO_OUTPUT_LAST
+#define VJ_STATUS_AUDIO_DYN_CEILING                   (VJ_STATUS_AUDIO_DYN_MODE + 1)
+#define VJ_STATUS_AUDIO_DYN_RELEASE                   (VJ_STATUS_AUDIO_DYN_MODE + 2)
+#define VJ_STATUS_AUDIO_DYN_GAIN_REDUCTION            (VJ_STATUS_AUDIO_DYN_MODE + 3)
+#define VJ_STATUS_AUDIO_DYN_LAST                      (VJ_STATUS_AUDIO_DYN_MODE + 4)
+
+/* muxing a WAV into a recorded clip
+ * MUX_AUTO      1 when a finished recording of a WAV-routed sample is
+ *               muxed with its WAV automatically
+ * MUX_PROGRESS  -1 idle, 0..100 while a mux runs
+ * MUX_RESULT    id of the sample the last mux created, 0 none yet,
+ *               -1 when the last mux failed */
+#define VJ_STATUS_AUDIO_MUX_AUTO                      VJ_STATUS_AUDIO_DYN_LAST
+#define VJ_STATUS_AUDIO_MUX_PROGRESS                  (VJ_STATUS_AUDIO_MUX_AUTO + 1)
+#define VJ_STATUS_AUDIO_MUX_RESULT                    (VJ_STATUS_AUDIO_MUX_AUTO + 2)
+#define VJ_STATUS_AUDIO_MUX_LAST                      (VJ_STATUS_AUDIO_MUX_AUTO + 3)
+
+/* slow motion (frame repeat) of the playing sample
+ * SLOW_MODE  how a sample slowed by VIMS_VIDEO_SET_SLOW fills the repeated
+ *            frames: 0 blend (opacity crossfade, the default), 1 hold
+ *            (plain repeat), 2 motion (motion-compensated in-between
+ *            frames); -1 when no sample is playing */
+#define VJ_STATUS_SLOW_MODE                           VJ_STATUS_AUDIO_MUX_LAST
+#define VJ_STATUS_SLOW_MODE_LAST                      (VJ_STATUS_SLOW_MODE + 1)
+
+#if VIMS_STATUS_TOKENS != 200
+#error "VIMS_STATUS_TOKENS must be 200 for status fields 0..199"
 #endif
 
 #define VJ_INT_FIELD_MAX             12

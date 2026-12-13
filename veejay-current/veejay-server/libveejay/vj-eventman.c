@@ -52,6 +52,12 @@ extern void vj_event_audio_sync_wav_profile_clear(void *ptr, const char format[]
 extern void vj_event_sample_audio_sync_set(void *ptr, const char format[], va_list ap);
 extern void vj_event_sample_audio_sync_clear(void *ptr, const char format[], va_list ap);
 extern void vj_event_sample_audio_sync_rearm(void *ptr, const char format[], va_list ap);
+extern void vj_event_sample_audio_sync_apply_lock(void *ptr, const char format[], va_list ap);
+extern void vj_event_audio_sync_wav_slot_info(void *ptr, const char format[], va_list ap);
+extern void vj_event_audio_sync_wav_peaks(void *ptr, const char format[], va_list ap);
+extern void vj_event_sample_audio_peaks(void *ptr, const char format[], va_list ap);
+extern void vj_event_audio_mux_wav(void *ptr, const char format[], va_list ap);
+extern void vj_event_audio_mux_auto(void *ptr, const char format[], va_list ap);
 extern void vj_event_el_move_range(void *ptr, const char format[], va_list ap);
 static	vevo_port_t **index_map_ = NULL;
 static  int *requires_id_map_ = NULL;
@@ -137,6 +143,7 @@ void vj_event_audio_beat_monitor_latency(void *ptr, const char format[], va_list
 void vj_event_audio_beat_fx_param(void *ptr, const char format[], va_list ap);
 void vj_event_audio_mix_mode(void *ptr, const char format[], va_list ap);
 void vj_event_audio_mix_crossfade(void *ptr, const char format[], va_list ap);
+void vj_event_audio_master_dynamics(void *ptr, const char format[], va_list ap);
 void vj_event_play_sync_start(void *ptr, const char format[], va_list ap);
 void vj_event_multitrack_transition_take(void *ptr, const char format[], va_list ap);
 void vj_event_play_sync_adjust(void *ptr, const char format[], va_list ap);
@@ -1347,6 +1354,19 @@ void		vj_init_vevo_events(void)
 				0,
 				"Looptype (0=Play once,1=Normal,2=Pingpong,3=Random frame,4=Play once (no pause))",
 				1,
+				NULL );
+
+	index_map_[VIMS_SAMPLE_SET_SLOW_MODE]	=	_new_event(
+				"%d %d",
+				VIMS_SAMPLE_SET_SLOW_MODE,
+				"Set how a sample slowed by frame repeat fills the repeated frames",
+				vj_event_sample_set_slow_mode,
+				2,
+				VIMS_REQUIRE_ALL_PARAMS,
+				SAMPLE_ID_HELP,
+				0,
+				"Mode (0=Blend: crossfade toward the next frame, 1=Hold: plain repeat, 2=Motion: motion-compensated in-between frames)",
+				0,
 				NULL );
 
     index_map_[VIMS_SAMPLE_SET_LOOPS]   = _new_event(
@@ -2749,7 +2769,7 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
                 2,
                 "Loop WAV source, 0 or 1",
                 0,
-                "Path to PCM WAV file",
+                "Path to WAV file (PCM 8/16/24/32-bit or 32/64-bit float, mono or stereo)",
                 NULL,
                 NULL );
 
@@ -2765,7 +2785,7 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
                 1,
                 "Loop WAV source, 0 or 1",
                 0,
-                "Path to PCM WAV file",
+                "Path to WAV file (PCM 8/16/24/32-bit or 32/64-bit float, mono or stereo)",
                 NULL,
                 NULL );
 
@@ -2820,6 +2840,88 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
                 1,
                 VIMS_ALLOW_ANY,
                 SAMPLE_ID_HELP,
+                0,
+                NULL );
+
+    index_map_[VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK] = _new_event(
+                "%d",
+                VIMS_SAMPLE_AUDIO_SYNC_APPLY_LOCK,
+                "Track Align with a confident correction: fold the stored correction of the WAV route into its anchors, clear it and re-arm once; otherwise nothing changes",
+                vj_event_sample_audio_sync_apply_lock,
+                1,
+                VIMS_ALLOW_ANY,
+                SAMPLE_ID_HELP,
+                0,
+                NULL );
+
+    index_map_[VIMS_AUDIO_SYNC_WAV_SLOT_INFO] = _new_event(
+                NULL,
+                VIMS_AUDIO_SYNC_WAV_SLOT_INFO,
+                "GUI: Get the WAV profile slots; one line per slot: slot used length_ms rate channels bits playable path_len path",
+                vj_event_audio_sync_wav_slot_info,
+                0,
+                VIMS_ALLOW_ANY,
+                NULL );
+
+    index_map_[VIMS_AUDIO_SYNC_WAV_PEAKS] = _new_event(
+                "%d %d %d %d",
+                VIMS_AUDIO_SYNC_WAV_PEAKS,
+                "GUI: Get waveform peaks of a WAV profile slot; reply: status generation from_ms to_ms buckets hex(min,max int8+128 per bucket); status 1 = pending, ask again",
+                vj_event_audio_sync_wav_peaks,
+                4,
+                VIMS_ALLOW_ANY,
+                "WAV profile slot, 1-4",
+                1,
+                "From position in milliseconds",
+                0,
+                "To position in milliseconds (exclusive)",
+                0,
+                "Number of buckets, 1-4096",
+                1024,
+                NULL );
+
+    index_map_[VIMS_SAMPLE_AUDIO_PEAKS] = _new_event(
+                "%d %d %d %d",
+                VIMS_SAMPLE_AUDIO_PEAKS,
+                "GUI: Get waveform peaks of the sample's original audio; frames as in the sample start/end and playback position, clamped to the sample range; reply as WAV peaks with from/to in frames",
+                vj_event_sample_audio_peaks,
+                4,
+                VIMS_ALLOW_ANY,
+                SAMPLE_ID_HELP,
+                0,
+                "Start frame (inclusive)",
+                0,
+                "End frame (inclusive)",
+                0,
+                "Number of buckets, 1-4096",
+                1024,
+                NULL );
+
+    index_map_[VIMS_AUDIO_MUX_WAV] = _new_event(
+                "%d %d %d %d",
+                VIMS_AUDIO_MUX_WAV,
+                "Mux a WAV slot into a new copy of the sample's clip, in the background; the copy is added as a new sample",
+                vj_event_audio_mux_wav,
+                4,
+                VIMS_ALLOW_ANY,
+                SAMPLE_ID_HELP,
+                0,
+                "WAV profile slot 1-4, 0 = the slot the sample is bound to",
+                0,
+                "WAV time in milliseconds at the first frame, -1 = from the sample's anchor pair",
+                -1,
+                "Mode: 0 = replace the audio, 1 = mix with the original audio",
+                0,
+                NULL );
+
+    index_map_[VIMS_AUDIO_MUX_AUTO] = _new_event(
+                "%d",
+                VIMS_AUDIO_MUX_AUTO,
+                "Mux finished recordings of a sample with an audible WAV route with that WAV",
+                vj_event_audio_mux_auto,
+                1,
+                VIMS_ALLOW_ANY,
+                "0 = off, 1 = on",
                 0,
                 NULL );
 
@@ -2913,6 +3015,21 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
 				VIMS_ALLOW_ANY,
 				"Crossfade 0=original, 50=equal-power blend, 100=external provider",
 				0,
+				NULL );
+
+	index_map_[VIMS_AUDIO_MASTER_DYNAMICS]	=	_new_event(
+				"%d %d %d",
+				VIMS_AUDIO_MASTER_DYNAMICS,
+				"Set the master dynamics of the audio output (after the master volume)",
+				vj_event_audio_master_dynamics,
+				3,
+				VIMS_ALLOW_ANY,
+				"Mode: 0=hard clip at full scale, 1=soft clip, 2=soft clip and look-ahead limiter (3 ms latency)",
+				1,
+				"Ceiling in 0.1 dBFS (-120..0)",
+				-10,
+				"Limiter release in ms (10..2000)",
+				120,
 				NULL );
 
 	index_map_[VIMS_AUDIO_BEAT_STATE]		=	_new_event(
@@ -3760,7 +3877,7 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
 	index_map_[VIMS_SET_VOLUME]			=	_new_event(
 				"%d",
 				VIMS_SET_VOLUME,
-				"Set audio volume",
+				"Set master output volume (gain of the JACK output, all audio sources)",
 				vj_event_set_volume,
 				1,
 				VIMS_REQUIRE_ALL_PARAMS,

@@ -127,6 +127,20 @@
     <property name="step-increment">1</property>
     <property name="page-increment">10</property>
   </object>
+  <object class="GtkAdjustment" id="audio_dynamics_ceiling_adj">
+    <property name="lower">-12</property>
+    <property name="upper">0</property>
+    <property name="value">-1</property>
+    <property name="step-increment">0.1</property>
+    <property name="page-increment">1</property>
+  </object>
+  <object class="GtkAdjustment" id="audio_dynamics_release_adj">
+    <property name="lower">10</property>
+    <property name="upper">2000</property>
+    <property name="value">120</property>
+    <property name="step-increment">10</property>
+    <property name="page-increment">100</property>
+  </object>
   <object class="GtkAdjustment" id="audio_mixer_crossfade_adj">
     <property name="lower">0</property>
     <property name="upper">100</property>
@@ -11992,7 +12006,7 @@
                                         <property name="can-focus">True</property>
                                         <property name="receives-default">False</property>
                                         <property name="has-tooltip">True</property>
-                                        <property name="tooltip-text" translatable="yes">Print the current Audio Sync backend state and refresh visible status values.</property>
+                                        <property name="tooltip-text" translatable="yes">Read the WAV profile slots from the engine again and list what each one holds.</property>
                                         <signal name="clicked" handler="on_audio_sync_refresh_button_clicked" swapped="no"/>
                                       </object>
                                       <packing>
@@ -12029,6 +12043,7 @@
                                             <property name="can-focus">True</property>
                                             <property name="placeholder-text" translatable="yes">/path/to/master.wav</property>
                                             <property name="hexpand">True</property>
+                                            <property name="tooltip-text" translatable="yes">WAV file on the veejay host. With WAV file as the audio source, Enter plays it; otherwise it is the file the Store button puts in a slot.</property>
                                             <signal name="activate" handler="on_audio_sync_wav_path_activate" swapped="no"/>
                                           </object>
                                           <packing>
@@ -12089,7 +12104,7 @@
                                           <object class="GtkLabel" id="audio_sync_wav_profile_label">
                                             <property name="visible">True</property>
                                             <property name="can-focus">False</property>
-                                            <property name="label" translatable="yes">WAV profile</property>
+                                            <property name="label" translatable="yes">WAV profile slot</property>
                                             <property name="xalign">0</property>
                                           </object>
                                           <packing>
@@ -12110,6 +12125,8 @@
                                               <item translatable="yes">Slot 3</item>
                                               <item translatable="yes">Slot 4</item>
                                             </items>
+                                            <property name="tooltip-text" translatable="yes">WAV profile slot to store into or clear. Choosing a slot that holds a file loads its path.</property>
+                                            <signal name="changed" handler="on_audio_sync_wav_profile_combo_changed" swapped="no"/>
                                           </object>
                                           <packing>
                                             <property name="left-attach">1</property>
@@ -12130,6 +12147,7 @@
                                                 <property name="visible">True</property>
                                                 <property name="can-focus">True</property>
                                                 <property name="receives-default">True</property>
+                                                <property name="tooltip-text" translatable="yes">Store the WAV path and the loop setting in the selected slot. The engine checks the file and the slot list shows whether it can play it.</property>
                                                 <signal name="clicked" handler="on_audio_sync_wav_profile_store_button_clicked" swapped="no"/>
                                               </object>
                                               <packing>
@@ -12144,6 +12162,7 @@
                                                 <property name="visible">True</property>
                                                 <property name="can-focus">True</property>
                                                 <property name="receives-default">True</property>
+                                                <property name="tooltip-text" translatable="yes">Empty the selected slot.</property>
                                                 <signal name="clicked" handler="on_audio_sync_wav_profile_clear_button_clicked" swapped="no"/>
                                               </object>
                                               <packing>
@@ -12163,7 +12182,7 @@
                                       </object>
                                       <packing>
                                         <property name="left-attach">0</property>
-                                        <property name="top-attach">1</property>
+                                        <property name="top-attach">2</property>
                                         <property name="width">3</property>
                                         <property name="height">1</property>
                                       </packing>
@@ -12276,8 +12295,8 @@
                                           <object class="GtkLabel" id="audio_master_jack_volume_label">
                                             <property name="visible">True</property>
                                             <property name="can-focus">False</property>
-                                            <property name="label" translatable="yes">JACK volume</property>
-                                            <property name="tooltip-text" translatable="yes">Output volume for JACK external audio playback.</property>
+                                            <property name="label" translatable="yes">Master volume</property>
+                                            <property name="tooltip-text" translatable="yes">Master output volume of everything veejay plays, whatever the audio source.</property>
                                             <property name="xalign">0</property>
                                           </object>
                                           <packing>
@@ -12291,7 +12310,7 @@
                                           <object class="GtkScale" id="audio_master_jack_volume_scale">
                                             <property name="visible">True</property>
                                             <property name="can-focus">True</property>
-                                            <property name="tooltip-text" translatable="yes">Set JACK external audio volume, from muted to full level.</property>
+                                            <property name="tooltip-text" translatable="yes">Master output volume, from muted to full level. It applies to original audio, JACK and WAV alike.</property>
                                             <property name="hexpand">True</property>
                                             <property name="adjustment">audio_master_jack_volume_adj</property>
                                             <property name="round-digits">0</property>
@@ -12310,7 +12329,7 @@
                                           <object class="GtkSpinButton" id="audio_master_jack_volume_spin">
                                             <property name="visible">True</property>
                                             <property name="can-focus">True</property>
-                                            <property name="tooltip-text" translatable="yes">Set JACK external audio volume, from muted to full level.</property>
+                                            <property name="tooltip-text" translatable="yes">Master output volume, from muted to full level. It applies to original audio, JACK and WAV alike.</property>
                                             <property name="adjustment">audio_master_jack_volume_adj</property>
                                             <property name="numeric">True</property>
                                             <property name="width-chars">6</property>
@@ -12319,6 +12338,174 @@
                                             <property name="left-attach">2</property>
                                             <property name="top-attach">3</property>
                                             <property name="width">1</property>
+                                            <property name="height">1</property>
+                                          </packing>
+                                        </child>
+                                        <child>
+                                          <object class="GtkLabel" id="audio_output_meter_label">
+                                            <property name="visible">True</property>
+                                            <property name="can-focus">False</property>
+                                            <property name="label" translatable="yes">Output level</property>
+                                            <property name="tooltip-text" translatable="yes">Peak level of the final mix leaving veejay, with clip and xrun indicators.</property>
+                                            <property name="xalign">0</property>
+                                          </object>
+                                          <packing>
+                                            <property name="left-attach">0</property>
+                                            <property name="top-attach">4</property>
+                                            <property name="width">1</property>
+                                            <property name="height">1</property>
+                                          </packing>
+                                        </child>
+                                        <child>
+                                          <object class="GtkBox" id="audio_output_meter_box">
+                                            <property name="visible">True</property>
+                                            <property name="can-focus">False</property>
+                                            <property name="orientation">horizontal</property>
+                                            <property name="hexpand">True</property>
+                                          </object>
+                                          <packing>
+                                            <property name="left-attach">1</property>
+                                            <property name="top-attach">4</property>
+                                            <property name="width">2</property>
+                                            <property name="height">1</property>
+                                          </packing>
+                                        </child>
+                                        <child>
+                                          <object class="GtkLabel" id="audio_dynamics_label">
+                                            <property name="visible">True</property>
+                                            <property name="can-focus">False</property>
+                                            <property name="label" translatable="yes">Output dynamics</property>
+                                            <property name="tooltip-text" translatable="yes">How the final mix is kept below full scale: a hard clip at full scale, a soft clip that rounds peaks off below the ceiling, or a soft clip followed by a look-ahead limiter.</property>
+                                            <property name="xalign">0</property>
+                                          </object>
+                                          <packing>
+                                            <property name="left-attach">0</property>
+                                            <property name="top-attach">5</property>
+                                            <property name="width">1</property>
+                                            <property name="height">1</property>
+                                          </packing>
+                                        </child>
+                                        <child>
+                                          <object class="GtkBox" id="audio_dynamics_box">
+                                            <property name="visible">True</property>
+                                            <property name="can-focus">False</property>
+                                            <property name="orientation">horizontal</property>
+                                            <property name="spacing">6</property>
+                                            <property name="hexpand">True</property>
+                                            <child>
+                                              <object class="GtkComboBoxText" id="audio_dynamics_mode_combo">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="active">1</property>
+                                                <property name="tooltip-text" translatable="yes">Hard clip cuts the output at full scale. Soft clip rounds peaks off smoothly below the ceiling. Limiter adds a look-ahead limiter after the soft clip that holds the output at the ceiling.</property>
+                                                <items>
+                                                  <item translatable="yes">Hard clip</item>
+                                                  <item translatable="yes">Soft clip</item>
+                                                  <item translatable="yes">Limiter</item>
+                                                </items>
+                                                <signal name="changed" handler="on_audio_dynamics_mode_combo_changed" swapped="no"/>
+                                              </object>
+                                              <packing>
+                                                <property name="expand">False</property>
+                                                <property name="fill">True</property>
+                                                <property name="position">0</property>
+                                              </packing>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="audio_dynamics_ceiling_label">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="margin-left">6</property>
+                                                <property name="label" translatable="yes">Ceiling</property>
+                                              </object>
+                                              <packing>
+                                                <property name="expand">False</property>
+                                                <property name="fill">True</property>
+                                                <property name="position">1</property>
+                                              </packing>
+                                            </child>
+                                            <child>
+                                              <object class="GtkSpinButton" id="audio_dynamics_ceiling_spin">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">True</property>
+                                                <property name="tooltip-text" translatable="yes">Highest output level in dBFS. Soft clip and limiter keep the output below it; the output meter marks it with a line.</property>
+                                                <property name="adjustment">audio_dynamics_ceiling_adj</property>
+                                                <property name="digits">1</property>
+                                                <property name="numeric">True</property>
+                                                <property name="width-chars">5</property>
+                                                <signal name="value-changed" handler="on_audio_dynamics_ceiling_spin_value_changed" swapped="no"/>
+                                              </object>
+                                              <packing>
+                                                <property name="expand">False</property>
+                                                <property name="fill">True</property>
+                                                <property name="position">2</property>
+                                              </packing>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="audio_dynamics_ceiling_unit">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="label" translatable="yes">dBFS</property>
+                                                <style>
+                                                  <class name="dim-label"/>
+                                                </style>
+                                              </object>
+                                              <packing>
+                                                <property name="expand">False</property>
+                                                <property name="fill">True</property>
+                                                <property name="position">3</property>
+                                              </packing>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="audio_dynamics_release_label">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="margin-left">6</property>
+                                                <property name="label" translatable="yes">Release</property>
+                                              </object>
+                                              <packing>
+                                                <property name="expand">False</property>
+                                                <property name="fill">True</property>
+                                                <property name="position">4</property>
+                                              </packing>
+                                            </child>
+                                            <child>
+                                              <object class="GtkSpinButton" id="audio_dynamics_release_spin">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">True</property>
+                                                <property name="tooltip-text" translatable="yes">How fast the limiter lets the gain recover after a peak, in milliseconds. Only the limiter has a release.</property>
+                                                <property name="adjustment">audio_dynamics_release_adj</property>
+                                                <property name="digits">0</property>
+                                                <property name="numeric">True</property>
+                                                <property name="width-chars">5</property>
+                                                <signal name="value-changed" handler="on_audio_dynamics_release_spin_value_changed" swapped="no"/>
+                                              </object>
+                                              <packing>
+                                                <property name="expand">False</property>
+                                                <property name="fill">True</property>
+                                                <property name="position">5</property>
+                                              </packing>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="audio_dynamics_release_unit">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="label" translatable="yes">ms</property>
+                                                <style>
+                                                  <class name="dim-label"/>
+                                                </style>
+                                              </object>
+                                              <packing>
+                                                <property name="expand">False</property>
+                                                <property name="fill">True</property>
+                                                <property name="position">6</property>
+                                              </packing>
+                                            </child>
+                                          </object>
+                                          <packing>
+                                            <property name="left-attach">1</property>
+                                            <property name="top-attach">5</property>
+                                            <property name="width">2</property>
                                             <property name="height">1</property>
                                           </packing>
                                         </child>
@@ -12332,7 +12519,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">0</property>
-                                            <property name="top-attach">4</property>
+                                            <property name="top-attach">6</property>
                                             <property name="width">1</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -12425,7 +12612,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">1</property>
-                                            <property name="top-attach">4</property>
+                                            <property name="top-attach">6</property>
                                             <property name="width">2</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -12441,7 +12628,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">0</property>
-                                            <property name="top-attach">5</property>
+                                            <property name="top-attach">7</property>
                                             <property name="width">1</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -12461,7 +12648,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">1</property>
-                                            <property name="top-attach">5</property>
+                                            <property name="top-attach">7</property>
                                             <property name="width">1</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -12479,7 +12666,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">2</property>
-                                            <property name="top-attach">5</property>
+                                            <property name="top-attach">7</property>
                                             <property name="width">1</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -14221,6 +14408,52 @@
                 </object>
                 <packing><property name="expand">False</property><property name="fill">True</property><property name="position">1</property></packing>
               </child>
+              <child>
+                <object class="GtkBox" id="sample_record_mux_row">
+                  <property name="visible">True</property>
+                  <property name="can-focus">False</property>
+                  <property name="spacing">10</property>
+                  <property name="margin-top">2</property>
+                  <child>
+                    <object class="GtkCheckButton" id="sample_record_mux_auto_toggle">
+                      <property name="label" translatable="yes">Mux WAV into the recording when it stops</property>
+                      <property name="visible">True</property>
+                      <property name="can-focus">True</property>
+                      <property name="receives-default">False</property>
+                      <property name="tooltip-text" translatable="yes">When a recording of a sample with a WAV route stops, render the recording with its WAV as the audio into one more new sample.</property>
+                      <property name="draw-indicator">True</property>
+                      <signal name="toggled" handler="on_sample_record_mux_auto_toggled" swapped="no"/>
+                    </object>
+                    <packing>
+                      <property name="expand">False</property>
+                      <property name="fill">False</property>
+                      <property name="position">0</property>
+                    </packing>
+                  </child>
+                  <child>
+                    <object class="GtkProgressBar" id="sample_record_mux_progress">
+                      <property name="visible">False</property>
+                      <property name="no-show-all">True</property>
+                      <property name="can-focus">False</property>
+                      <property name="valign">center</property>
+                      <property name="hexpand">True</property>
+                      <property name="show-text">True</property>
+                      <property name="text" translatable="yes">Muxing…</property>
+                      <property name="pulse-step">0.2</property>
+                    </object>
+                    <packing>
+                      <property name="expand">True</property>
+                      <property name="fill">True</property>
+                      <property name="position">1</property>
+                    </packing>
+                  </child>
+                </object>
+                <packing>
+                  <property name="expand">False</property>
+                  <property name="fill">True</property>
+                  <property name="position">2</property>
+                </packing>
+              </child>
             </object>
           </child>
           <child type="label">
@@ -14862,7 +15095,7 @@
                                               <object class="GtkLabel" id="label707">
                                                 <property name="visible">True</property>
                                                 <property name="can-focus">False</property>
-                                                <property name="tooltip-text" translatable="yes">Duplicate and interpolate each frame for slow-motion playback</property>
+                                                <property name="tooltip-text" translatable="yes">Repeat each frame for slow-motion playback; the Slow mode selects how the repeats are filled</property>
                                                 <property name="label" translatable="yes">Frame duplication</property>
                                                 <property name="width-chars">15</property>
                                                 <property name="xalign">0</property>
@@ -14871,16 +15104,50 @@
                                               <packing><property name="left-attach">0</property><property name="top-attach">1</property></packing>
                                             </child>
                                             <child>
-                                              <object class="GtkSpinButton" id="spin_framedelay">
+                                              <object class="GtkBox" id="slow_mode_box">
                                                 <property name="visible">True</property>
-                                                <property name="can-focus">True</property>
+                                                <property name="can-focus">False</property>
                                                 <property name="halign">start</property>
-                                                <property name="width-chars">7</property>
-                                                <property name="adjustment">frame_dup</property>
-                                                <property name="climb-rate">1</property>
-                                                <signal name="value-changed" handler="on_spin_framedelay_value_changed" swapped="no"/>
+                                                <property name="spacing">8</property>
+                                                <child>
+                                                  <object class="GtkSpinButton" id="spin_framedelay">
+                                                    <property name="visible">True</property>
+                                                    <property name="can-focus">True</property>
+                                                    <property name="halign">start</property>
+                                                    <property name="width-chars">7</property>
+                                                    <property name="adjustment">frame_dup</property>
+                                                    <property name="climb-rate">1</property>
+                                                    <signal name="value-changed" handler="on_spin_framedelay_value_changed" swapped="no"/>
+                                                  </object>
+                                                  <packing><property name="expand">False</property><property name="fill">False</property><property name="position">0</property></packing>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkLabel" id="slow_mode_label">
+                                                    <property name="visible">True</property>
+                                                    <property name="can-focus">False</property>
+                                                    <property name="tooltip-text" translatable="yes">How the repeated frames are filled when the sample is slowed by frame duplication</property>
+                                                    <property name="label" translatable="yes">Slow</property>
+                                                    <style><class name="property-label"/></style>
+                                                  </object>
+                                                  <packing><property name="expand">False</property><property name="fill">False</property><property name="position">1</property></packing>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkComboBoxText" id="slow_mode_combo">
+                                                    <property name="visible">True</property>
+                                                    <property name="can-focus">False</property>
+                                                    <property name="tooltip-text" translatable="yes">How the repeated frames are filled when the sample is slowed by frame duplication. Blend: crossfade between frames. Hold: repeat each frame unchanged. Motion: motion-compensated in-between frames.</property>
+                                                    <property name="active">0</property>
+                                                    <items>
+                                                      <item translatable="yes">Blend</item>
+                                                      <item translatable="yes">Hold</item>
+                                                      <item translatable="yes">Motion</item>
+                                                    </items>
+                                                    <signal name="changed" handler="on_slow_mode_combo_changed" swapped="no"/>
+                                                  </object>
+                                                  <packing><property name="expand">False</property><property name="fill">False</property><property name="position">2</property></packing>
+                                                </child>
                                               </object>
-                                              <packing><property name="left-attach">1</property><property name="top-attach">1</property></packing>
+                                              <packing><property name="left-attach">1</property><property name="top-attach">1</property><property name="width">2</property></packing>
                                             </child>
                                             <child>
                                               <object class="GtkLabel" id="sample_volume_label">
@@ -14926,7 +15193,7 @@
                                                 <property name="can-focus">False</property>
                                                 <property name="xalign">0</property>
                                                 <property name="wrap">True</property>
-                                                <property name="label" translatable="yes">Negative speed reverses playback. Frame duplication adds interpolated slow motion without changing the sample range.</property>
+                                                <property name="label" translatable="yes">Negative speed reverses playback. Frame duplication slows the sample; Slow sets how repeated frames are filled.</property>
                                                 <style><class name="property-hint"/></style>
                                               </object>
                                               <packing><property name="left-attach">0</property><property name="top-attach">3</property><property name="width">3</property></packing>
@@ -15133,10 +15400,10 @@
                                 <property name="margin-right">6</property>
                                 <property name="margin-top">8</property>
                                 <property name="margin-bottom">6</property>
-                                <property name="halign">start</property>
-                                <property name="valign">start</property>
-                                <property name="hexpand">False</property>
-                                <property name="vexpand">False</property>
+                                <property name="halign">fill</property>
+                                <property name="valign">fill</property>
+                                <property name="hexpand">True</property>
+                                <property name="vexpand">True</property>
                                 <child>
                                   <object class="GtkFrame" id="sample_audio_sync_frame">
                                     <property name="visible">True</property>
@@ -15188,7 +15455,7 @@
                                                   <item translatable="yes">Slot 3</item>
                                                   <item translatable="yes">Slot 4</item>
                                                 </items>
-                                                <property name="tooltip-text" translatable="yes">Stored WAV profile used by this sample. Choose the slot first, then select WAV profile as the sample source, or change the slot while WAV profile is selected.</property>
+                                                <property name="tooltip-text" translatable="yes">WAV profile slot this sample plays. Pick a slot that holds a playable file, then choose WAV profile as the sample source; with WAV profile selected, a new slot applies at once.</property>
                                                 <signal name="changed" handler="on_sample_audio_sync_profile_combo_changed" swapped="no"/>
                                               </object>
                                               <packing>
@@ -15256,7 +15523,8 @@
                                                 <property name="can-focus">True</property>
                                                 <property name="adjustment">sample_audio_sync_wav_anchor_ms_adj</property>
                                                 <property name="numeric">True</property>
-                                                <property name="tooltip-text" translatable="yes">WAV time, in milliseconds, heard at the sample timeline switch frame.</property>
+                                                <property name="tooltip-text" translatable="yes">WAV time, in milliseconds, heard at the switch frame. A change is sent to the engine a moment after you stop typing or stepping.</property>
+                                                <signal name="value-changed" handler="on_sample_audio_sync_wav_anchor_ms_value_changed" swapped="no"/>
                                               </object>
                                               <packing>
                                                 <property name="left-attach">1</property>
@@ -15322,6 +15590,35 @@
                                               </packing>
                                             </child>
                                             <child>
+                                              <object class="GtkLabel" id="sample_audio_sync_lock_label">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="label" translatable="yes">Track Align lock</property>
+                                                <property name="xalign">0</property>
+                                              </object>
+                                              <packing>
+                                                <property name="left-attach">2</property>
+                                                <property name="top-attach">0</property>
+                                                <property name="width">1</property>
+                                                <property name="height">1</property>
+                                              </packing>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="sample_audio_sync_lock_value">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="label">none</property>
+                                                <property name="xalign">0</property>
+                                                <property name="tooltip-text" translatable="yes">Offset and confidence Track Align stored for this sample. Apply lock under the waveform folds it into the anchor pair.</property>
+                                              </object>
+                                              <packing>
+                                                <property name="left-attach">3</property>
+                                                <property name="top-attach">0</property>
+                                                <property name="width">1</property>
+                                                <property name="height">1</property>
+                                              </packing>
+                                            </child>
+                                            <child>
                                               <object class="GtkLabel" id="sample_audio_sync_source_label">
                                                 <property name="visible">True</property>
                                                 <property name="can-focus">False</property>
@@ -15357,6 +15654,71 @@
                                                 <property name="height">1</property>
                                               </packing>
                                             </child>
+                                            <child>
+                                              <object class="GtkBox" id="sample_audio_mux_box">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="orientation">horizontal</property>
+                                                <property name="spacing">8</property>
+                                                <property name="margin-top">2</property>
+                                                <child>
+                                                  <object class="GtkButton" id="sample_audio_mux_button">
+                                                    <property name="label" translatable="yes">Mux WAV into new clip…</property>
+                                                    <property name="visible">True</property>
+                                                    <property name="can-focus">True</property>
+                                                    <property name="receives-default">False</property>
+                                                    <property name="tooltip-text" translatable="yes">Render this sample with a WAV slot as its audio into a new sample. The mux runs in the background; this sample stays as it is.</property>
+                                                    <signal name="clicked" handler="on_sample_audio_mux_button_clicked" swapped="no"/>
+                                                  </object>
+                                                  <packing>
+                                                    <property name="expand">False</property>
+                                                    <property name="fill">True</property>
+                                                    <property name="position">0</property>
+                                                  </packing>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkProgressBar" id="sample_audio_mux_progress">
+                                                    <property name="visible">False</property>
+                                                    <property name="no-show-all">True</property>
+                                                    <property name="can-focus">False</property>
+                                                    <property name="valign">center</property>
+                                                    <property name="hexpand">True</property>
+                                                    <property name="show-text">True</property>
+                                                    <property name="text" translatable="yes">Muxing…</property>
+                                                    <property name="pulse-step">0.2</property>
+                                                  </object>
+                                                  <packing>
+                                                    <property name="expand">True</property>
+                                                    <property name="fill">True</property>
+                                                    <property name="position">1</property>
+                                                  </packing>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkLabel" id="sample_audio_mux_status">
+                                                    <property name="visible">True</property>
+                                                    <property name="can-focus">False</property>
+                                                    <property name="hexpand">True</property>
+                                                    <property name="xalign">0</property>
+                                                    <property name="ellipsize">end</property>
+                                                    <property name="label"></property>
+                                                    <style>
+                                                      <class name="dim-label"/>
+                                                    </style>
+                                                  </object>
+                                                  <packing>
+                                                    <property name="expand">True</property>
+                                                    <property name="fill">True</property>
+                                                    <property name="position">2</property>
+                                                  </packing>
+                                                </child>
+                                              </object>
+                                              <packing>
+                                                <property name="left-attach">0</property>
+                                                <property name="top-attach">3</property>
+                                                <property name="width">4</property>
+                                                <property name="height">1</property>
+                                              </packing>
+                                            </child>
                                           </object>
                                         </child>
                                       </object>
@@ -15373,6 +15735,20 @@
                                     <property name="expand">False</property>
                                     <property name="fill">False</property>
                                     <property name="position">0</property>
+                                  </packing>
+                                </child>
+                                <child>
+                                  <object class="GtkBox" id="sample_audio_sync_view_box">
+                                    <property name="visible">True</property>
+                                    <property name="can-focus">False</property>
+                                    <property name="orientation">vertical</property>
+                                    <property name="hexpand">True</property>
+                                    <property name="vexpand">True</property>
+                                  </object>
+                                  <packing>
+                                    <property name="expand">True</property>
+                                    <property name="fill">True</property>
+                                    <property name="position">1</property>
                                   </packing>
                                 </child>
                               </object>

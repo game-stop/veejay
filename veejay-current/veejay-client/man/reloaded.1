@@ -172,6 +172,14 @@ Move the playhead by about two seconds.
 The speed slider controls playback speed. The slow-motion slider divides the
 current frame rate by the selected multiplier. Ctrl-clicking these sliders
 resets them to neutral.
+.PP
+The Slow selector next to the frame duplication control of the sample panel
+chooses how a sample slowed by frame duplication fills the repeated frames.
+Blend crossfades between the frames and is the default, Hold repeats each frame
+unchanged, and Motion creates motion-compensated in-between frames. The
+selector belongs to the playing sample, follows changes made by other clients,
+is disabled while no sample plays and is hidden when the backend does not
+support it.
 .SH EDIT LIST
 The Edit List page is a visual editor for the current edit decision list. It
 shows the source files opened by the backend, the timeline segments that
@@ -632,8 +640,16 @@ backend that does not report its upstream role. It also reports VIMS forwarding
 state where available.
 .PP
 Each video-track header shows its host and port, source type and id, frame and
-length, speed, frame rate, loop mode, FX state, mute state, active sequence bank
-and slot, and clock drift. The lane preview is independent from on-air output.
+length, speed, frame rate, loop mode, FX state, active sequence bank and slot,
+and clock drift. The lane preview is independent from on-air output.
+.PP
+Below the status line, an audio strip shows the instance's own audio output: a
+mute button, a route badge (Original, WAV with its profile slot, JACK, Silence,
+or Mix) and an output level meter whose end lamp lights when that output
+clipped. Every instance plays through its own audio output; the A/B switcher
+moves video only. An instance whose status does not report the output level
+shows no meter. An instance with an older, shorter status line plays in
+MultiTrack Edit, but the main Reloaded controls cannot be switched to it.
 .TP
 .B Click a video-track header
 Select the video track for timeline and track operations.
@@ -708,6 +724,15 @@ Run the selected transition operator for the configured duration.
 Transition controls are disabled while a transition is active. The progress
 bar reports source, destination, operator, and completion percentage. While Bus
 B is on air, switch back to Bus A before assigning another Bus B source.
+.SS AUDIO FOLLOWS PROGRAM
+When enabled, the instance on air is unmuted and every other instance is
+muted, again at each program change. An instance whose mute is changed
+elsewhere is set back within a few seconds. The on-air instance is the one the
+project master shows; during a transition the audio changes over at the
+transition's midpoint. While enabled the per-track mute buttons are disabled.
+Disabling it gives every instance back the mute it had when it was enabled or
+first seen; an instance that disconnects and reconnects in between keeps that
+mute, recognized by its host and port.
 .SS DRIFT LOCK
 Drift Lock preserves each follower's relative phase against the project-master
 clock. Small accumulated timing errors are nudged without forcing all sources
@@ -890,8 +915,7 @@ current sample does not have its own saved audio route:
 Use the audio track associated with the current sample or stream.
 .TP
 .B JACK external
-Use JACK as the external audio provider. The JACK master volume control sends
-the external master volume only while this source is selected.
+Use JACK as the external audio provider.
 .TP
 .B WAV file
 Use a configured WAV file as the external audio provider. WAV paths are stored
@@ -906,6 +930,28 @@ WAV also exposes the WAV path, loop, and profile controls.
 .PP
 The status area reports whether the active route is global, internal beat
 analysis, an external JACK/WAV route, or a sample-specific route.
+.TP
+.B Master volume
+Output gain of everything VeeJay plays, whatever the source.
+.TP
+.B Output level
+Peak meter of the final mix in dBFS with peak hold. CLIP lights when the
+output clipped and stays lit; XRUN counts output dropouts. Click the meter to
+clear CLIP and restart the XRUN count. When the backend reports master
+dynamics, a line on the scale marks the output ceiling, an amber strip along
+the top of the bar grows down the scale from the ceiling by the gain the
+dynamics take off, and the GR readout holds the largest gain reduction for a
+moment.
+.TP
+.B Output dynamics
+How the final mix is kept below full scale. Hard clip cuts the output at full
+scale. Soft clip rounds peaks off below the ceiling. Limiter adds a look-ahead
+limiter after the soft clip that holds the output at the ceiling. Ceiling sets
+the highest output level from -12.0 to 0.0 dBFS and applies to Soft clip and
+Limiter. Release sets, in milliseconds, how fast the limiter lets the gain
+recover and applies to Limiter only. The three values are sent together a
+moment after the last change; the controls then follow the backend again. The
+controls are disabled when the backend does not offer master dynamics.
 .SH AUDIO MIXING
 The audio mixer chooses how Original audio and the external provider are heard
 when the global default route is active. It is independent from per-sample
@@ -983,6 +1029,19 @@ global/default.
 The status label reports routes such as Sample Original, WAV slot N with mode
 and switch frame, JACK with mode and switch frame, or Silence with switch
 frame.
+.TP
+.B Mux WAV into new clip
+Open a form that renders the playing sample with a WAV as its audio into a new
+sample; the sample itself is left as it is. WAV slot defaults to the slot the
+sample is bound to and lists every other slot that holds a file. Start defaults
+to the anchor pair of the sample's WAV route; WAV time at the first frame
+places the WAV explicitly, in milliseconds, and is the only choice for a sample
+without a WAV route. Audio replaces the clip's audio or mixes the WAV with it.
+The mux runs in the background: a progress bar shows its completion, the
+status bar reports "Muxed clip added as sample N" and the sample bank lists the
+new sample, or an error when the mux failed. The button is disabled while a mux
+runs, when no WAV slot holds a file, outside sample playback, and when the
+backend does not offer muxing.
 .SH AUDIO BEAT DETECTOR
 The Audio Beat Detector analyses the selected audio source and can drive visual
 and transport actions. It analyses Original video audio when that source is
@@ -1117,6 +1176,12 @@ to show that the sample route overrides the global default for that sample.
 Recording controls choose the audio source for disk recording, including
 automatic, original audio, external JACK/WAV provider, or silence where
 available. Sample and stream recording controls have separate source selectors.
+.PP
+.B Mux WAV into the recording when it stops
+on the sample recording page makes the backend render a finished recording of
+a sample with a WAV route once more, with that WAV as its audio, into another
+new sample. The setting is global and follows the backend; the mux progress
+appears next to it.
 .PP
 Sequence recording records Play Grid output into a new sample. Start, stop,
 and progress controls are placed in the recording row below the sequence

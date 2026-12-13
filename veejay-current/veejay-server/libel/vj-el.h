@@ -124,6 +124,9 @@ typedef struct
     int is_clone;
     void *scaler;
     uint64_t source_hash;
+    int no_frame_cache;      /* decode without the shared frame cache: set on
+                                a private clone read by a thread other than
+                                the renderer */
 } editlist;
 
 void el_cache_configure(int t);

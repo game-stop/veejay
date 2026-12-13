@@ -899,13 +899,61 @@ void on_audio_master_jack_volume_value_changed(GtkWidget *widget, gpointer user_
     if(info->status_lock)
         return;
 
-    if(audio_input_selector_active_from_ui() != AUDIO_MASTER_JACK_UI_VALUE)
-        return;
-
+    /* master output gain: applies whatever the audio source is */
     volume = volume_widget_int_value(widget);
+    audio_master_volume_note_user_change(volume);
 
     multi_vims(VIMS_SET_VOLUME, "%d", volume);
     vj_midi_learning_vims_simple(info->midi, "audio_master_jack_volume", VIMS_SET_VOLUME);
+}
+
+/* master dynamics: the three controls are sent together, a moment after the last edit */
+void on_audio_dynamics_mode_combo_changed(GtkWidget *widget, gpointer user_data)
+{
+    (void)widget;
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+    audio_dynamics_note_user_change();
+}
+
+void on_audio_dynamics_ceiling_spin_value_changed(GtkWidget *widget, gpointer user_data)
+{
+    (void)widget;
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+    audio_dynamics_note_user_change();
+}
+
+void on_audio_dynamics_release_spin_value_changed(GtkWidget *widget, gpointer user_data)
+{
+    (void)widget;
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+    audio_dynamics_note_user_change();
+}
+
+void on_sample_audio_mux_button_clicked(GtkWidget *widget, gpointer user_data)
+{
+    (void)user_data;
+
+    sample_audio_mux_open(widget);
+}
+
+void on_sample_record_mux_auto_toggled(GtkWidget *widget, gpointer user_data)
+{
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+    audio_mux_auto_note_user_change();
+    multi_vims(VIMS_AUDIO_MUX_AUTO, "%d",
+               gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)) ? 1 : 0);
 }
 
 static int audio_mixer_mode_from_ui(void)
@@ -970,7 +1018,7 @@ static void audio_mixer_update_crossfade_sensitivity(void)
 {
     const int blend = (audio_mixer_mode_from_ui() == AUDIO_MIX_MODE_ORIGINAL_EXTERNAL);
 
-    audio_mixer_set_crossfade_sensitive(audio_global_source_controls_allowed() && blend);
+    audio_mixer_set_crossfade_sensitive(blend);
 }
 
 static void audio_mixer_set_mode_guarded(int mode)
@@ -1084,9 +1132,6 @@ static void audio_mixer_commit_mode_from_ui(const char *midi_widget)
     if(info->status_lock)
         return;
 
-    if(!audio_global_source_controls_allowed())
-        return;
-
     mode = audio_mixer_mode_from_ui();
     crossfade = audio_mixer_crossfade_from_ui();
 
@@ -1151,12 +1196,6 @@ void on_audio_mixer_route_toggled(GtkWidget *widget, gpointer user_data)
     audio_mixer_commit_mode_from_ui("audio_mixer_route");
 }
 
-void on_audio_mixer_mode_combo_changed(GtkWidget *widget, gpointer user_data)
-{
-    (void) widget;
-    (void) user_data;
-}
-
 void on_audio_mixer_crossfade_value_changed(GtkWidget *widget, gpointer user_data)
 {
     int crossfade;
@@ -1165,9 +1204,6 @@ void on_audio_mixer_crossfade_value_changed(GtkWidget *widget, gpointer user_dat
     (void)user_data;
 
     if(info->status_lock)
-        return;
-
-    if(!audio_global_source_controls_allowed())
         return;
 
     mode = audio_mixer_mode_from_ui();
@@ -1412,7 +1448,7 @@ enum {
 static int audio_input_selector_active_from_ui(void);
 static const char *audio_input_selector_name_from_active(int active);
 
-static int G_GNUC_UNUSED audio_current_sample_has_own_audio_source(void)
+static int audio_current_sample_has_own_audio_source(void)
 {
     int source;
     int mode;
@@ -1446,9 +1482,15 @@ static int G_GNUC_UNUSED audio_current_sample_has_own_audio_source(void)
     return 0;
 }
 
+/*
+ * The global source, provider mode and enable switch fight a sample that
+ * routes its own audio, so they wait until the sample is cleared or another
+ * one plays. The audio output override and master volume still apply on top
+ * of a sample route and are not gated here.
+ */
 static int audio_global_source_controls_allowed(void)
 {
-    return 1;
+    return !audio_current_sample_has_own_audio_source();
 }
 
 static int G_GNUC_UNUSED audio_input_selector_external_from_ui(void)
@@ -1820,18 +1862,26 @@ static void audio_sync_remember_non_jack_master(int record_source)
         audio_sync_last_non_jack_master = record_source;
 }
 
+/*
+ * Original or Silence, the audible source when no external provider plays.
+ * The engine's record audio source only steers the recorder and the clock
+ * heuristics and never silences playback, so the audible Silence is the
+ * global mute.
+ */
 static int audio_sync_non_jack_master_from_status(void)
 {
-    int source = info->status_tokens[RECORD_AUDIO_SOURCE];
+    return info->status_tokens[AUDIO_MUTED] ? VJ_RECORD_AUDIO_SOURCE_SILENCE
+                                            : VJ_RECORD_AUDIO_SOURCE_ORIGINAL;
+}
 
-    if(source == VJ_RECORD_AUDIO_SOURCE_ORIGINAL ||
-       source == VJ_RECORD_AUDIO_SOURCE_SILENCE)
-    {
-        audio_sync_last_non_jack_master = source;
-        return source;
-    }
+/* VIMS_AUDIO_TOGGLE_MUTE takes the state itself; the status may not show
+ * a mute sent a moment ago, so the state is always sent */
+static void audio_output_apply_audible(int record_source)
+{
+    const int mute = (record_source == VJ_RECORD_AUDIO_SOURCE_SILENCE) ? 1 : 0;
 
-    return audio_sync_last_non_jack_master;
+    audio_sync_last_non_jack_master = record_source;
+    multi_vims(VIMS_AUDIO_TOGGLE_MUTE, "%d", mute);
 }
 
 static int audio_sync_get_combo_active(int widget_id, int fallback)
@@ -1999,21 +2049,27 @@ static int audio_sync_loop_from_ui(void)
     return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w)) ? 1 : 0;
 }
 
+/*
+ * The WAV options double as the editor of the WAV profile slots, which
+ * sample routes use whatever the global source is, so they stay visible.
+ */
 static void audio_sync_set_master_wav_options_visible(int visible)
 {
     GtkWidget *w = widget_cache[WIDGET_AUDIO_MASTER_WAV_OPTIONS_GRID];
 
+    (void) visible;
+
     if(!w)
         return;
 
-    gtk_widget_set_no_show_all(w, visible ? FALSE : TRUE);
-    gtk_widget_set_visible(w, visible ? TRUE : FALSE);
+    gtk_widget_set_no_show_all(w, FALSE);
+    gtk_widget_set_visible(w, TRUE);
 }
 
 static void audio_sync_set_external_source_guarded(int use_wav)
 {
     audio_input_selector_set_guarded(use_wav ? AUDIO_MASTER_WAV : AUDIO_MASTER_JACK);
-    audio_sync_set_master_wav_options_visible(use_wav);
+    audio_sync_set_master_wav_options_visible(1);
 }
 
 static int audio_sync_wav_path_vims_safe(const char *path)
@@ -2181,9 +2237,12 @@ void on_audio_sync_wav_profile_store_button_clicked(GtkWidget *widget, gpointer 
 
     multi_vims(VIMS_AUDIO_SYNC_WAV_PROFILE_SET, "%d %d %s", profile, loop, path);
     vj_msg(VEEJAY_MSG_INFO,
-           "Stored WAV sync profile slot %d (%s)",
+           "Storing %s in WAV profile slot %d (%s)",
+           path,
            profile,
            loop ? "loop" : "one-shot");
+    /* the engine's verdict comes from the slot list */
+    audio_wav_slot_info_request(profile);
 }
 
 void on_audio_sync_wav_profile_clear_button_clicked(GtkWidget *widget, gpointer user_data)
@@ -2196,6 +2255,24 @@ void on_audio_sync_wav_profile_clear_button_clicked(GtkWidget *widget, gpointer 
     profile = audio_sync_profile_slot_from_combo("audio_sync_wav_profile_combo", 0);
     multi_vims(VIMS_AUDIO_SYNC_WAV_PROFILE_CLEAR, "%d", profile);
     vj_msg(VEEJAY_MSG_INFO, "Cleared WAV sync profile slot %d", profile);
+    audio_wav_slot_info_request(0);
+}
+
+void on_audio_sync_wav_profile_combo_changed(GtkWidget *widget, gpointer user_data)
+{
+    const char *path;
+    int profile;
+
+    (void)widget;
+    (void)user_data;
+
+    if(info->status_lock)
+        return;
+
+    profile = audio_sync_profile_slot_from_combo("audio_sync_wav_profile_combo", 0);
+    path = audio_wav_slot_path(profile);
+    if(path && path[0])
+        put_text("audio_sync_wav_path", path);
 }
 static int sample_audio_sync_source_from_label(const char *label, int fallback)
 {
@@ -2314,8 +2391,104 @@ static void sample_audio_sync_update_ui_sensitivity(void)
     sample_audio_sync_set_named_sensitive("sample_audio_sync_set_here_button", can_arm);
     sample_audio_sync_set_named_sensitive("sample_audio_sync_rearm_button", is_external);
 }
+/*
+ * After the client sends a sample audio route, the engine needs a status
+ * round trip before it reports it. Until then (or until the WAV time spin
+ * has been sent) the status sync leaves the sample audio controls alone;
+ * after that they always show what the engine has.
+ */
+#define SAMPLE_AUDIO_SYNC_UI_HOLD_USEC   1500000
+#define SAMPLE_AUDIO_SYNC_ANCHOR_DELAY_MS    400
+
+static gint64 sample_audio_sync_ui_hold_until = 0;
+static guint sample_audio_sync_anchor_timer = 0;
+/* the WAV time the anchor spin itself sent last, -1 = none */
+static int sample_audio_sync_spin_sent_ms = -1;
+
+static void sample_audio_sync_hold_ui(void)
+{
+    sample_audio_sync_ui_hold_until = g_get_monotonic_time() + SAMPLE_AUDIO_SYNC_UI_HOLD_USEC;
+}
+
+static int sample_audio_sync_ui_held(void)
+{
+    return sample_audio_sync_anchor_timer != 0 ||
+           g_get_monotonic_time() < sample_audio_sync_ui_hold_until;
+}
+
+static int sample_audio_sync_current_sample(void)
+{
+    if(!info || !callback_playmode_is_sample(info->status_tokens[PLAY_MODE]))
+        return 0;
+    return info->status_tokens[CURRENT_ID] > 0 ? info->status_tokens[CURRENT_ID] : 0;
+}
+
+/* switch frame to keep: the engine's while a route is bound, else the playhead */
+static int sample_audio_sync_video_anchor_for_set(void)
+{
+    if(info->status_tokens[SAMPLE_AUDIO_SYNC_MODE] != SAMPLE_AUDIO_SYNC_OFF &&
+       info->status_tokens[SAMPLE_AUDIO_SYNC_SOURCE] != SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL)
+        return info->status_tokens[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR];
+    return info->status_tokens[FRAME_NUM];
+}
+
+static void sample_audio_sync_send_set(int sample_id, int source, int profile, int mode,
+                                       int video_anchor, int wav_anchor_ms)
+{
+    /* SET re-arms a sample that is playing; no REARM after it */
+    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET, "%d %d %d %d %d %d",
+               sample_id, source, profile, mode, video_anchor, MAX(0, wav_anchor_ms));
+    sample_audio_sync_hold_ui();
+}
+
+static void sample_audio_sync_send_clear(int sample_id)
+{
+    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_CLEAR, "%d", sample_id);
+    sample_audio_sync_hold_ui();
+}
+
+/*
+ * A WAV route needs a slot. With none chosen, take the first slot that
+ * holds a playable file; with none, say so and show the engine's route.
+ */
+static int sample_audio_sync_wav_profile_or_warn(void)
+{
+    int profile = audio_sync_profile_slot_from_combo("sample_audio_sync_profile_combo", 1);
+
+    if(profile > 0) {
+        if(audio_wav_slot_state(profile) == AUDIO_WAV_SLOT_EMPTY) {
+            vj_msg(VEEJAY_MSG_WARNING,
+                   "WAV profile slot %d is empty; store a WAV file in it on the Audio tab first", profile);
+            sample_audio_sync_revert_to_engine();
+            return 0;
+        }
+        if(audio_wav_slot_state(profile) == AUDIO_WAV_SLOT_UNPLAYABLE)
+            vj_msg(VEEJAY_MSG_WARNING,
+                   "WAV profile slot %d holds a file the engine cannot play; the route stays silent", profile);
+        return profile;
+    }
+
+    profile = audio_wav_slot_first_playable();
+    if(profile > 0) {
+        GtkWidget *combo = audio_sync_named_widget("sample_audio_sync_profile_combo");
+        int old_lock = info->status_lock;
+        info->status_lock = 1;
+        if(GTK_IS_COMBO_BOX(combo))
+            gtk_combo_box_set_active(GTK_COMBO_BOX(combo), profile);
+        info->status_lock = old_lock;
+        vj_msg(VEEJAY_MSG_INFO, "Using WAV profile slot %d", profile);
+        return profile;
+    }
+
+    vj_msg(VEEJAY_MSG_WARNING,
+           "Choose a WAV profile slot first; store a WAV file in a slot on the Audio tab if none holds one");
+    sample_audio_sync_revert_to_engine();
+    return 0;
+}
+
 static int sample_audio_sync_apply_selection_preserve_anchor(const char *reason)
 {
+    char route[32];
     int sample_id;
     int source;
     int profile = 0;
@@ -2323,79 +2496,54 @@ static int sample_audio_sync_apply_selection_preserve_anchor(const char *reason)
     int video_anchor;
     int wav_anchor_ms;
 
-    if(!info)
-        return 0;
-    if(!callback_playmode_is_sample(info->status_tokens[PLAY_MODE]))
-        return 0;
-    if(info->status_tokens[CURRENT_ID] <= 0)
+    sample_id = sample_audio_sync_current_sample();
+    if(sample_id <= 0)
         return 0;
 
-    sample_id = info->status_tokens[CURRENT_ID];
     source = sample_audio_sync_source_from_ui();
     sample_audio_sync_update_ui_sensitivity();
 
     if(source == SAMPLE_AUDIO_SYNC_UI_SOURCE_NONE) {
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_CLEAR, "%d", sample_id);
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-        if(reason)
-            vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route: follow global/default (%s)", sample_id, reason);
-        else
-            vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route: follow global/default", sample_id);
+        sample_audio_sync_send_clear(sample_id);
+        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route: follow global%s%s%s", sample_id,
+               reason ? " (" : "", reason ? reason : "", reason ? ")" : "");
         return 1;
     }
 
     if(source == SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL) {
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET, "%d %d %d %d %d %d",
-                   sample_id, source, 0, SAMPLE_AUDIO_SYNC_QUEUE, 0, 0);
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route: saved original override", sample_id);
+        sample_audio_sync_send_set(sample_id, source, 0, SAMPLE_AUDIO_SYNC_QUEUE, 0, 0);
+        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route: original audio", sample_id);
         return 1;
     }
 
     if(source == SAMPLE_AUDIO_SYNC_SOURCE_SILENCE) {
-        mode = SAMPLE_AUDIO_SYNC_QUEUE;
-        if(info->status_tokens[SAMPLE_AUDIO_SYNC_MODE] != SAMPLE_AUDIO_SYNC_OFF)
-            video_anchor = info->status_tokens[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR];
-        else
-            video_anchor = info->status_tokens[FRAME_NUM];
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET, "%d %d %d %d %d %d", sample_id, source, 0, mode, video_anchor, 0);
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route: saved silence frame=%d", sample_id, video_anchor);
+        video_anchor = sample_audio_sync_video_anchor_for_set();
+        sample_audio_sync_send_set(sample_id, source, 0, SAMPLE_AUDIO_SYNC_QUEUE, video_anchor, 0);
+        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route: silence from frame %d", sample_id, video_anchor);
         return 1;
     }
 
     if(source == SAMPLE_AUDIO_SYNC_SOURCE_WAV) {
-        profile = audio_sync_profile_slot_from_combo("sample_audio_sync_profile_combo", 1);
+        profile = sample_audio_sync_wav_profile_or_warn();
         if(profile <= 0)
             return 0;
     }
 
     mode = sample_audio_sync_mode_from_ui();
+    video_anchor = sample_audio_sync_video_anchor_for_set();
+    wav_anchor_ms = MAX(0, audio_sync_named_spin_int("sample_audio_sync_wav_anchor_ms", 0));
 
-    if(info->status_tokens[SAMPLE_AUDIO_SYNC_MODE] != SAMPLE_AUDIO_SYNC_OFF)
-        video_anchor = info->status_tokens[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR];
+    sample_audio_sync_send_set(sample_id, source, profile, mode, video_anchor, wav_anchor_ms);
+
+    if(source == SAMPLE_AUDIO_SYNC_SOURCE_WAV)
+        snprintf(route, sizeof(route), "WAV slot %d", profile);
     else
-        video_anchor = info->status_tokens[FRAME_NUM];
-
-    wav_anchor_ms = audio_sync_named_spin_int("sample_audio_sync_wav_anchor_ms", 0);
-    if(wav_anchor_ms < 0)
-        wav_anchor_ms = 0;
-
-    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET,
-               "%d %d %d %d %d %d",
-               sample_id,
-               source,
-               profile,
-               mode,
-               video_anchor,
-               wav_anchor_ms);
-    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
+        snprintf(route, sizeof(route), "JACK");
 
     vj_msg(VEEJAY_MSG_INFO,
-           "Sample %d audio route: saved %s profile=%d frame=%d wav=%dms (%s%s%s)",
+           "Sample %d audio route: %s, switch frame %d, WAV %d ms (%s%s%s)",
            sample_id,
-           source == SAMPLE_AUDIO_SYNC_SOURCE_WAV ? "WAV" : (source == SAMPLE_AUDIO_SYNC_SOURCE_JACK ? "JACK" : "Silence"),
-           profile,
+           route,
            video_anchor,
            wav_anchor_ms,
            sample_audio_sync_mode_name(mode),
@@ -2426,6 +2574,7 @@ void on_sample_audio_sync_profile_combo_changed(GtkWidget *widget, gpointer user
         return;
 
     sample_audio_sync_update_ui_sensitivity();
+    sample_audio_sync_view_slot_changed();
 
     if(sample_audio_sync_source_from_ui() != SAMPLE_AUDIO_SYNC_SOURCE_WAV)
         return;
@@ -2444,11 +2593,80 @@ void on_sample_audio_sync_mode_combo_changed(GtkWidget *widget, gpointer user_da
     sample_audio_sync_apply_selection_preserve_anchor("mode change");
 }
 
+/*
+ * Send a new WAV anchor for the bound WAV route, keeping the engine's
+ * switch frame. Used by the WAV time spin and the waveform view.
+ */
+static int sample_audio_sync_send_wav_anchor(int video_anchor, int wav_anchor_ms)
+{
+    const int sample_id = sample_audio_sync_current_sample();
+    int mode;
+
+    if(sample_id <= 0)
+        return 0;
+
+    if(info->status_tokens[SAMPLE_AUDIO_SYNC_SOURCE] != SAMPLE_AUDIO_SYNC_SOURCE_WAV ||
+       info->status_tokens[SAMPLE_AUDIO_SYNC_PROFILE] <= 0 ||
+       info->status_tokens[SAMPLE_AUDIO_SYNC_MODE] == SAMPLE_AUDIO_SYNC_OFF)
+        return 0;
+
+    mode = info->status_tokens[SAMPLE_AUDIO_SYNC_MODE];
+    sample_audio_sync_send_set(sample_id,
+                               SAMPLE_AUDIO_SYNC_SOURCE_WAV,
+                               info->status_tokens[SAMPLE_AUDIO_SYNC_PROFILE],
+                               mode,
+                               video_anchor,
+                               wav_anchor_ms);
+    return 1;
+}
+
+static gboolean sample_audio_sync_anchor_commit(gpointer data)
+{
+    int wav_anchor_ms;
+
+    (void) data;
+    sample_audio_sync_anchor_timer = 0;
+
+    if(!info || sample_audio_sync_current_sample() <= 0)
+        return G_SOURCE_REMOVE;
+
+    wav_anchor_ms = MAX(0, audio_sync_named_spin_int("sample_audio_sync_wav_anchor_ms", 0));
+    sample_audio_sync_spin_sent_ms = wav_anchor_ms;
+
+    if(info->status_tokens[SAMPLE_AUDIO_SYNC_SOURCE] == SAMPLE_AUDIO_SYNC_SOURCE_WAV &&
+       info->status_tokens[SAMPLE_AUDIO_SYNC_MODE] != SAMPLE_AUDIO_SYNC_OFF &&
+       info->status_tokens[SAMPLE_AUDIO_SYNC_PROFILE] > 0) {
+        if(wav_anchor_ms != info->status_tokens[SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS] &&
+           sample_audio_sync_send_wav_anchor(info->status_tokens[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR], wav_anchor_ms))
+            vj_msg(VEEJAY_MSG_INFO, "WAV time at the switch frame: %d ms", wav_anchor_ms);
+        return G_SOURCE_REMOVE;
+    }
+
+    if(sample_audio_sync_source_from_ui() == SAMPLE_AUDIO_SYNC_SOURCE_WAV)
+        sample_audio_sync_apply_selection_preserve_anchor("WAV time");
+
+    return G_SOURCE_REMOVE;
+}
+
+void on_sample_audio_sync_wav_anchor_ms_value_changed(GtkWidget *widget, gpointer user_data)
+{
+    (void) widget;
+    (void) user_data;
+
+    if(!info || info->status_lock)
+        return;
+
+    if(sample_audio_sync_anchor_timer)
+        g_source_remove(sample_audio_sync_anchor_timer);
+    sample_audio_sync_anchor_timer = g_timeout_add(SAMPLE_AUDIO_SYNC_ANCHOR_DELAY_MS,
+                                                   sample_audio_sync_anchor_commit, NULL);
+}
+
 void on_sample_audio_sync_set_here_button_clicked(GtkWidget *widget, gpointer user_data)
 {
     int sample_id;
     int source;
-    int profile;
+    int profile = 0;
     int mode;
     int video_anchor;
     int wav_anchor_ms;
@@ -2456,158 +2674,88 @@ void on_sample_audio_sync_set_here_button_clicked(GtkWidget *widget, gpointer us
     (void)widget;
     (void)user_data;
 
-    if(!callback_playmode_is_sample(info->status_tokens[PLAY_MODE]) || info->status_tokens[CURRENT_ID] <= 0) {
+    sample_id = sample_audio_sync_current_sample();
+    if(sample_id <= 0) {
         vj_msg(VEEJAY_MSG_WARNING,
                "Select/play a sample before binding an audio sync source");
         return;
     }
 
-    sample_id = info->status_tokens[CURRENT_ID];
     source = sample_audio_sync_source_from_ui();
     sample_audio_sync_update_ui_sensitivity();
 
-    if(source == SAMPLE_AUDIO_SYNC_UI_SOURCE_NONE) {
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_CLEAR, "%d", sample_id);
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route set to follow global/default", sample_id);
+    if(source == SAMPLE_AUDIO_SYNC_UI_SOURCE_NONE || source == SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL) {
+        sample_audio_sync_apply_selection_preserve_anchor("set here");
         return;
     }
 
-    if(source == SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL) {
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET, "%d %d %d %d %d %d",
-                   sample_id, source, 0, SAMPLE_AUDIO_SYNC_QUEUE, 0, 0);
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route set to saved original override", sample_id);
-        return;
-    }
+    video_anchor = info->status_tokens[FRAME_NUM];
 
     if(source == SAMPLE_AUDIO_SYNC_SOURCE_SILENCE) {
-        video_anchor = info->status_tokens[FRAME_NUM];
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET, "%d %d %d %d %d %d", sample_id, source, 0, SAMPLE_AUDIO_SYNC_QUEUE, video_anchor, 0);
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
+        sample_audio_sync_send_set(sample_id, source, 0, SAMPLE_AUDIO_SYNC_QUEUE, video_anchor, 0);
         vj_msg(VEEJAY_MSG_INFO, "Sample %d audio source set to silence from frame %d", sample_id, video_anchor);
         return;
     }
 
-    profile = 0;
     if(source == SAMPLE_AUDIO_SYNC_SOURCE_WAV) {
-        profile = audio_sync_profile_slot_from_combo("sample_audio_sync_profile_combo", 1);
-        if(profile <= 0) {
-            multi_vims(VIMS_SAMPLE_AUDIO_SYNC_CLEAR, "%d", sample_id);
-            vj_msg(VEEJAY_MSG_INFO, "Sample %d WAV sync disabled", sample_id);
+        profile = sample_audio_sync_wav_profile_or_warn();
+        if(profile <= 0)
             return;
-        }
     }
 
     mode = sample_audio_sync_mode_from_ui();
-    video_anchor = info->status_tokens[FRAME_NUM];
-    wav_anchor_ms = audio_sync_named_spin_int("sample_audio_sync_wav_anchor_ms", 0);
-    if(wav_anchor_ms < 0)
-        wav_anchor_ms = 0;
+    wav_anchor_ms = MAX(0, audio_sync_named_spin_int("sample_audio_sync_wav_anchor_ms", 0));
 
-    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET,
-               "%d %d %d %d %d %d",
-               sample_id,
-               source,
-               profile,
-               mode,
-               video_anchor,
-               wav_anchor_ms);
+    sample_audio_sync_send_set(sample_id, source, profile, mode, video_anchor, wav_anchor_ms);
 
     vj_msg(VEEJAY_MSG_INFO,
-           "Sample %d audio sync source=%d profile=%d frame=%d -> %dms (%s)",
+           "Sample %d audio switches at frame %d to %s, WAV %d ms (%s)",
            sample_id,
-           source,
-           profile,
            video_anchor,
+           source == SAMPLE_AUDIO_SYNC_SOURCE_WAV ? "WAV" : "JACK",
            wav_anchor_ms,
            sample_audio_sync_mode_name(mode));
 }
 
+/*
+ * Re-arm restarts the bound route from its anchor pair. When the controls
+ * differ from what the engine has, the controls are sent instead; SET arms
+ * a playing sample by itself.
+ */
 void on_sample_audio_sync_rearm_button_clicked(GtkWidget *widget, gpointer user_data)
 {
     int sample_id;
     int source;
     int profile;
-    int mode;
-    int video_anchor;
-    int wav_anchor_ms;
+    int engine_source;
+    int engine_mode;
 
     (void)widget;
     (void)user_data;
 
-    sample_id = callback_playmode_is_sample(info->status_tokens[PLAY_MODE]) ? info->status_tokens[CURRENT_ID] : 0;
+    sample_id = sample_audio_sync_current_sample();
     if(sample_id <= 0)
         return;
 
     source = sample_audio_sync_source_from_ui();
-    sample_audio_sync_update_ui_sensitivity();
-    if(source == SAMPLE_AUDIO_SYNC_UI_SOURCE_NONE) {
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_CLEAR, "%d", sample_id);
+    profile = audio_sync_profile_slot_from_combo("sample_audio_sync_profile_combo", 1);
+    engine_source = info->status_tokens[SAMPLE_AUDIO_SYNC_SOURCE];
+    engine_mode = info->status_tokens[SAMPLE_AUDIO_SYNC_MODE];
+
+    if(engine_mode != SAMPLE_AUDIO_SYNC_OFF &&
+       source == engine_source &&
+       (source != SAMPLE_AUDIO_SYNC_SOURCE_WAV || profile == info->status_tokens[SAMPLE_AUDIO_SYNC_PROFILE]) &&
+       (source == SAMPLE_AUDIO_SYNC_SOURCE_SILENCE || sample_audio_sync_mode_from_ui() == engine_mode) &&
+       (source != SAMPLE_AUDIO_SYNC_SOURCE_WAV ||
+        MAX(0, audio_sync_named_spin_int("sample_audio_sync_wav_anchor_ms", 0)) ==
+            info->status_tokens[SAMPLE_AUDIO_SYNC_WAV_ANCHOR_MS]))
+    {
         multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route follows global/default", sample_id);
+        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route re-armed", sample_id);
         return;
     }
 
-    if(source == SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL) {
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET, "%d %d %d %d %d %d",
-                   sample_id, source, 0, SAMPLE_AUDIO_SYNC_QUEUE, 0, 0);
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio route rearmed as saved original override", sample_id);
-        return;
-    }
-
-    if(source == SAMPLE_AUDIO_SYNC_SOURCE_SILENCE) {
-        if(info->status_tokens[SAMPLE_AUDIO_SYNC_SOURCE] == SAMPLE_AUDIO_SYNC_SOURCE_SILENCE)
-            video_anchor = info->status_tokens[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR];
-        else
-            video_anchor = info->status_tokens[FRAME_NUM];
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET, "%d %d %d %d %d %d", sample_id, source, 0, SAMPLE_AUDIO_SYNC_QUEUE, video_anchor, 0);
-        multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-        vj_msg(VEEJAY_MSG_INFO, "Sample %d audio sync source set to silence", sample_id);
-        return;
-    }
-
-    profile = 0;
-    if(source == SAMPLE_AUDIO_SYNC_SOURCE_WAV) {
-        profile = audio_sync_profile_slot_from_combo("sample_audio_sync_profile_combo", 1);
-        if(profile <= 0) {
-            multi_vims(VIMS_SAMPLE_AUDIO_SYNC_CLEAR, "%d", sample_id);
-            multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-            vj_msg(VEEJAY_MSG_INFO, "Sample %d WAV sync disabled", sample_id);
-            return;
-        }
-    }
-
-    mode = sample_audio_sync_mode_from_ui();
-    if(info->status_tokens[SAMPLE_AUDIO_SYNC_SOURCE] == SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL)
-        video_anchor = info->status_tokens[FRAME_NUM];
-    else
-        video_anchor = info->status_tokens[SAMPLE_AUDIO_SYNC_VIDEO_ANCHOR];
-
-    wav_anchor_ms = audio_sync_named_spin_int("sample_audio_sync_wav_anchor_ms", 0);
-    if(wav_anchor_ms < 0)
-        wav_anchor_ms = 0;
-
-    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET,
-               "%d %d %d %d %d %d",
-               sample_id,
-               source,
-               profile,
-               mode,
-               video_anchor,
-               wav_anchor_ms);
-
-    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
-
-    vj_msg(VEEJAY_MSG_INFO,
-           "Sample %d audio sync rearm source=%d profile=%d frame=%d -> %dms (%s)",
-           sample_id,
-           source,
-           profile,
-           video_anchor,
-           wav_anchor_ms,
-           sample_audio_sync_mode_name(mode));
+    sample_audio_sync_apply_selection_preserve_anchor("re-arm");
 }
 
 void on_sample_audio_sync_clear_button_clicked(GtkWidget *widget, gpointer user_data)
@@ -2617,8 +2765,11 @@ void on_sample_audio_sync_clear_button_clicked(GtkWidget *widget, gpointer user_
     (void)widget;
     (void)user_data;
 
-    sample_id = callback_playmode_is_sample(info->status_tokens[PLAY_MODE]) ? info->status_tokens[CURRENT_ID] : 0;
-    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_CLEAR, "%d", sample_id);
+    sample_id = sample_audio_sync_current_sample();
+    if(sample_id <= 0)
+        return;
+
+    sample_audio_sync_send_clear(sample_id);
     {
         GtkWidget *combo = audio_sync_named_widget("sample_audio_sync_source_combo");
         int old_lock = info->status_lock;
@@ -2953,8 +3104,11 @@ void on_audio_input_selector_combo_changed(GtkWidget *widget, gpointer user_data
     if(!GTK_IS_COMBO_BOX(widget))
         return;
 
+    audio_input_selector_note_user_change();
+
     if(!audio_global_source_controls_allowed()) {
-        vj_msg(VEEJAY_MSG_INFO, "Current sample has its own audio source; clear Sample audio source to use the global provider");
+        vj_msg(VEEJAY_MSG_WARNING, "The playing sample has its own audio route; set its Sample audio source to Follow global to use the global source");
+        audio_input_selector_sync_from_status();
         audio_mixer_update_crossfade_sensitivity();
         return;
     }
@@ -2973,8 +3127,8 @@ void on_audio_input_selector_combo_changed(GtkWidget *widget, gpointer user_data
             audio_sync_remember_non_jack_master(record_source);
             audio_sync_set_mode_combo_guarded(0);
             audio_sync_set_enable_toggle_guarded(0);
-            multi_vims(VIMS_RECORD_AUDIO_SOURCE, "%d", record_source);
             audio_sync_deactivate_playback();
+            audio_output_apply_audible(record_source);
             audio_sync_set_master_wav_options_visible(0);
             audio_beat_enforce_action_for_master(active, 1);
             vj_msg(VEEJAY_MSG_INFO, "Audio source / sync provider: %s",
@@ -2983,6 +3137,7 @@ void on_audio_input_selector_combo_changed(GtkWidget *widget, gpointer user_data
 
         case AUDIO_MASTER_JACK:
             audio_mixer_update_crossfade_sensitivity();
+            audio_output_apply_audible(VJ_RECORD_AUDIO_SOURCE_ORIGINAL);
             if(audio_sync_mode_from_ui() == 0)
                 audio_sync_set_mode_combo_guarded(VJ_AUDIO_SYNC_MODE_MONITOR);
             audio_input_selector_use_jack_playback();
@@ -2990,24 +3145,28 @@ void on_audio_input_selector_combo_changed(GtkWidget *widget, gpointer user_data
                    audio_sync_mode_name(audio_sync_mode_from_ui()));
             break;
 
-        case AUDIO_MASTER_WAV:
+        case AUDIO_MASTER_WAV: {
+            /* what to go back to, from before anything is sent */
+            const int fallback = audio_sync_non_jack_master_from_status();
             audio_mixer_update_crossfade_sensitivity();
             if(audio_sync_mode_from_ui() == 0)
                 audio_sync_set_mode_combo_guarded(VJ_AUDIO_SYNC_MODE_MONITOR);
             if(audio_input_selector_use_external_playback(1, 1)) {
+                /* the WAV plays: unmute only now */
+                audio_output_apply_audible(VJ_RECORD_AUDIO_SOURCE_ORIGINAL);
                 vj_msg(VEEJAY_MSG_INFO, "Audio source / sync provider: WAV file, mode: %s%s",
                        audio_sync_mode_name(audio_sync_mode_from_ui()),
                        audio_sync_loop_from_ui() ? " (loop)" : "");
             } else {
-                int fallback = audio_sync_non_jack_master_from_status();
                 audio_input_selector_set_guarded(audio_input_selector_active_from_record_source(fallback));
-                multi_vims(VIMS_RECORD_AUDIO_SOURCE, "%d", fallback);
                 audio_sync_deactivate_playback();
+                audio_output_apply_audible(fallback);
                 vj_msg(VEEJAY_MSG_WARNING,
                        "No WAV sync provider file selected; audio source restored to %s",
                        audio_sync_master_track_name(fallback));
             }
             break;
+        }
 
         default:
             break;
@@ -3079,8 +3238,8 @@ void on_audio_sync_enable_toggle_toggled(GtkWidget *widget, gpointer user_data)
 
             audio_sync_set_mode_combo_guarded(0);
             audio_input_selector_set_guarded(audio_input_selector_active_from_record_source(fallback));
-            multi_vims(VIMS_RECORD_AUDIO_SOURCE, "%d", fallback);
             audio_sync_deactivate_playback();
+            audio_output_apply_audible(fallback);
             audio_sync_set_master_wav_options_visible(0);
 
             old_lock = info->status_lock;
@@ -3096,8 +3255,8 @@ void on_audio_sync_enable_toggle_toggled(GtkWidget *widget, gpointer user_data)
         int fallback = audio_sync_non_jack_master_from_status();
         audio_sync_set_mode_combo_guarded(0);
         audio_input_selector_set_guarded(audio_input_selector_active_from_record_source(fallback));
-        multi_vims(VIMS_RECORD_AUDIO_SOURCE, "%d", fallback);
         audio_sync_deactivate_playback();
+        audio_output_apply_audible(fallback);
         audio_sync_set_master_wav_options_visible(0);
         vj_msg(VEEJAY_MSG_INFO, "Audio sync disabled, audio source: %s",
                audio_sync_master_track_name(fallback));
@@ -3112,8 +3271,9 @@ void on_audio_sync_mode_combo_changed(GtkWidget *widget, gpointer user_data)
         return;
 
     if(!audio_global_source_controls_allowed()) {
-        vj_msg(VEEJAY_MSG_INFO,
-               "Global audio mode change ignored; current sample owns its audio route");
+        vj_msg(VEEJAY_MSG_WARNING,
+               "Global audio mode change ignored; the playing sample has its own audio route");
+        audio_sync_mode_combo_sync_from_status();
         return;
     }
 
@@ -3123,8 +3283,8 @@ void on_audio_sync_mode_combo_changed(GtkWidget *widget, gpointer user_data)
         int fallback = audio_sync_non_jack_master_from_status();
         audio_sync_set_enable_toggle_guarded(0);
         audio_input_selector_set_guarded(audio_input_selector_active_from_record_source(fallback));
-        multi_vims(VIMS_RECORD_AUDIO_SOURCE, "%d", fallback);
         audio_sync_deactivate_playback();
+        audio_output_apply_audible(fallback);
         vj_msg(VEEJAY_MSG_INFO, "Audio sync mode: None, audio source: %s",
                audio_sync_master_track_name(fallback));
         return;
@@ -3159,45 +3319,6 @@ void on_audio_sync_mode_combo_changed(GtkWidget *widget, gpointer user_data)
         vj_msg(VEEJAY_MSG_INFO, "%s mode: %s",
                audio_input_selector_wav_from_ui() ? "WAV" : "JACK",
                audio_sync_mode_name(mode));
-    }
-}
-
-void on_audio_sync_source_combo_changed(GtkWidget *widget, gpointer user_data)
-{
-    int mode;
-    int active = 0;
-
-    if(info->status_lock)
-        return;
-
-    mode = audio_sync_mode_from_ui();
-    if(mode == 0)
-        return;
-
-    if(GTK_IS_COMBO_BOX(widget))
-        active = gtk_combo_box_get_active(GTK_COMBO_BOX(widget));
-
-    if(!audio_sync_mode_supports_wav(mode)) {
-        audio_sync_set_external_source_guarded(0);
-        vj_msg(VEEJAY_MSG_INFO, "%s uses JACK input as external sync provider", audio_sync_mode_name(mode));
-    }
-    else if(active == VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
-        audio_sync_set_external_source_guarded(1);
-    else if(active == VJ_AUDIO_SYNC_SOURCE_JACK)
-        audio_sync_set_external_source_guarded(0);
-
-    if(audio_sync_mode_is_provider_only(mode)) {
-        if(audio_sync_activate_provider_only(mode, active == VJ_AUDIO_SYNC_SOURCE_WAV_FILE))
-            vj_msg(VEEJAY_MSG_INFO, "External sync provider: %s",
-                   audio_input_selector_wav_from_ui() ? "WAV file" : "JACK input");
-        return;
-    }
-
-    if(audio_sync_send_selected_source()) {
-        audio_sync_send_bridge_settings_if_needed(mode);
-        multi_vims(VIMS_AUDIO_SYNC_STATUS, "%d", 1);
-        vj_msg(VEEJAY_MSG_INFO, "External sync provider: %s",
-               audio_input_selector_wav_from_ui() ? "WAV file" : "JACK input");
     }
 }
 
@@ -3526,6 +3647,12 @@ void on_audio_sync_wav_browse_button_clicked(GtkWidget *widget, gpointer user_da
         return;
     }
 
+    if(!audio_input_selector_wav_from_ui()) {
+        vj_msg(VEEJAY_MSG_INFO,
+               "WAV path set; Store puts it in the selected profile slot. Choose WAV file as the audio source to play it globally");
+        return;
+    }
+
     audio_sync_set_external_source_guarded(1);
     if(audio_sync_mode_is_provider_only(audio_sync_mode_from_ui()))
         audio_sync_activate_provider_only(audio_sync_mode_from_ui(), 0);
@@ -3553,6 +3680,12 @@ void on_audio_sync_wav_path_activate(GtkWidget *widget, gpointer user_data)
     if(audio_sync_mode_from_ui() != 0 && !audio_sync_mode_supports_wav(audio_sync_mode_from_ui())) {
         vj_msg(VEEJAY_MSG_INFO, "%s uses JACK input; WAV path stored but not activated",
                audio_sync_mode_name(audio_sync_mode_from_ui()));
+        return;
+    }
+
+    if(!audio_input_selector_wav_from_ui()) {
+        vj_msg(VEEJAY_MSG_INFO,
+               "WAV path set; Store puts it in the selected profile slot. Choose WAV file as the audio source to play it globally");
         return;
     }
 
@@ -3596,8 +3729,7 @@ void on_audio_sync_refresh_button_clicked(GtkWidget *widget, gpointer user_data)
     if(info->status_lock)
         return;
 
-    single_vims(VIMS_AUDIO_SYNC_PRINT);
-    vj_msg(VEEJAY_MSG_INFO, "Requested Audio panel status refresh");
+    audio_wav_slot_info_request(-1);
 }
 
 
@@ -8289,16 +8421,7 @@ void on_timeline_audio_offset_changed(GtkWidget *widget, gpointer user_data)
         info->status_lock = old_lock;
     }
 
-    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_SET,
-               "%d %d %d %d %d %d",
-               sample_id,
-               source,
-               profile,
-               mode,
-               video_anchor,
-               wav_anchor_ms);
-
-    multi_vims(VIMS_SAMPLE_AUDIO_SYNC_REARM, "%d", sample_id);
+    sample_audio_sync_send_set(sample_id, source, profile, mode, video_anchor, wav_anchor_ms);
 
     vj_msg(VEEJAY_MSG_INFO,
            "Sample %d WAV lane offset -> profile %d frame %d -> %dms (%s)",
@@ -8722,6 +8845,17 @@ void 	on_spin_framedelay_value_changed(GtkWidget *w, gpointer user_data)
 	multi_vims(VIMS_VIDEO_SET_SLOW, "%d", get_nums("spin_framedelay"));
 
 	vj_midi_learning_vims_spin( info->midi, "spin_framedelay", VIMS_VIDEO_SET_SLOW );
+}
+
+void	on_slow_mode_combo_changed(GtkWidget *w, gpointer user_data)
+{
+	if( info->status_lock )
+		return;
+	gint mode = gtk_combo_box_get_active( GTK_COMBO_BOX(w) );
+	if( mode < 0 )
+		return;
+	multi_vims( VIMS_SAMPLE_SET_SLOW_MODE, "%d %d", 0, mode );
+	vj_midi_learning_vims_msg2( info->midi, NULL, VIMS_SAMPLE_SET_SLOW_MODE, 0, mode );
 }
 
 void	on_alpha_effects_toggled(GtkWidget *w, gpointer user_data)
@@ -9847,53 +9981,12 @@ void on_spin_bufferedstreamlength_value_changed(GtkWidget *widget, gpointer user
 	/* Handler referenced by the UI definition; this event needs no action. */
 }
 
-static int record_audio_source_enable_external_provider(void)
-{
-    int active = audio_input_selector_active_from_ui();
-    int use_wav;
-    int mode;
-
-    if(active != AUDIO_MASTER_JACK && active != AUDIO_MASTER_WAV) {
-        active = AUDIO_MASTER_JACK;
-        audio_input_selector_set_guarded(active);
-    }
-
-    mode = audio_sync_mode_from_ui();
-    if(mode == 0) {
-        mode = VJ_AUDIO_SYNC_MODE_MONITOR;
-        audio_sync_set_mode_combo_guarded(mode);
-    }
-
-    use_wav = (active == AUDIO_MASTER_WAV);
-    if(use_wav && !audio_sync_mode_supports_wav(mode)) {
-        use_wav = 0;
-        audio_input_selector_set_guarded(AUDIO_MASTER_JACK);
-    }
-
-    audio_sync_set_master_wav_options_visible(use_wav);
-    audio_sync_set_external_source_guarded(use_wav);
-
-    if(use_wav && !audio_sync_wav_path_ready(1)) {
-        audio_input_selector_set_guarded(AUDIO_MASTER_JACK);
-        audio_sync_set_master_wav_options_visible(0);
-        use_wav = 0;
-        audio_sync_set_external_source_guarded(0);
-    }
-
-    multi_vims(VIMS_RECORD_AUDIO_SOURCE, "%d", VJ_RECORD_AUDIO_SOURCE_BEAT_JACK);
-
-    if(!audio_sync_send_selected_source())
-        return 0;
-
-    audio_sync_send_mode_settings_if_needed(mode);
-    multi_vims(VIMS_AUDIO_SYNC_STATUS, "%d", 1);
-
-    vj_msg(VEEJAY_MSG_INFO, "Recording audio from external %s provider (%s)",
-           use_wav ? "WAV" : "JACK",
-           audio_sync_mode_name(mode));
-    return 1;
-}
-
+/*
+ * The recorder radios pick what a recording takes its audio from. They do
+ * not start or stop the external provider; that is the Audio tab's source.
+ * The engine keeps one setting for both, so Silence also silences an
+ * external provider while it is selected.
+ */
 static void record_audio_source_changed(GtkWidget *widget, int source)
 {
     if(info->status_lock)
@@ -9907,29 +10000,16 @@ static void record_audio_source_changed(GtkWidget *widget, int source)
     if(!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)))
         return;
 
-    if(source == VJ_RECORD_AUDIO_SOURCE_BEAT_JACK) {
-        record_audio_source_sync_groups(source);
-        if(!record_audio_source_enable_external_provider()) {
-            source = VJ_RECORD_AUDIO_SOURCE_ORIGINAL;
-            audio_sync_set_mode_combo_guarded(0);
-            audio_sync_set_enable_toggle_guarded(0);
-            audio_sync_deactivate_playback();
-            audio_sync_set_master_wav_options_visible(0);
-            record_audio_source_sync_groups(source);
-            multi_vims(VIMS_RECORD_AUDIO_SOURCE, "%d", source);
-            vj_msg(VEEJAY_MSG_WARNING, "External recorder provider was not available; restored Original audio");
-        }
+    if(source == VJ_RECORD_AUDIO_SOURCE_BEAT_JACK && !audio_sync_status_has_external_provider()) {
+        vj_msg(VEEJAY_MSG_WARNING,
+               "No external audio provider is running; choose JACK or WAV file as the audio source on the Audio tab first");
+        record_audio_source_sync_groups(info->status_tokens[RECORD_AUDIO_SOURCE]);
         return;
     }
 
     if(source == VJ_RECORD_AUDIO_SOURCE_ORIGINAL ||
        source == VJ_RECORD_AUDIO_SOURCE_SILENCE)
         audio_sync_remember_non_jack_master(source);
-
-    audio_sync_set_mode_combo_guarded(0);
-    audio_sync_set_enable_toggle_guarded(0);
-    audio_sync_deactivate_playback();
-    audio_sync_set_master_wav_options_visible(0);
 
     record_audio_source_sync_groups(source);
 

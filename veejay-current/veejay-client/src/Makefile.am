@@ -24,6 +24,8 @@ reloaded_headers = \
     format_codes.h \
     gtk3curve.h \
     gtkfxtransport.h \
+    gtkaudiosync.h \
+    gtkaudiometer.h \
     gtkeditlistview.h \
     gtkmediaview.h \
     gtkmidicontrol.h \
@@ -74,6 +76,8 @@ reloaded_SOURCES = \
     yuv4mpeg_ratio.c \
     gtk3curve.c \
     gtkfxtransport.c \
+    gtkaudiosync.c \
+    gtkaudiometer.c \
     gtksequencebankview.c \
     gtksamplebankview.c \
     gtkvimspatternview.c \

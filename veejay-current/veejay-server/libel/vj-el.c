@@ -2770,7 +2770,9 @@ int vj_el_get_video_frame_ex(editlist *el,
     int res = 0;
     uint64_t n = el->frame_list[nframe];
     int file_index = (int)N_EL_FILE(n);
-    global_raw_frame_cache_t *cache = get_global_cache();
+    /* the shared cache belongs to the renderer; without it every request
+       is a miss that admits nothing */
+    global_raw_frame_cache_t *cache = el->no_frame_cache ? NULL : get_global_cache();
 
     if(el->backend[file_index] == VJ_EL_BACKEND_FFMPEG) {
         uint64_t source_frame = N_EL_FRAME(n);
