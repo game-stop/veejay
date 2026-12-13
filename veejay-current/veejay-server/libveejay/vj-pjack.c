@@ -124,6 +124,10 @@ static volatile int master_volume = 100;
    cannot process the output format: then the device applies the master
    volume. -1: not set since the device opened. */
 static volatile int device_volume = -1;
+/* the check, set and store of the device gain: the VIMS thread
+   (vj_jack_set_volume) and the audio producer (vj_jack_engine_volume,
+   which only tries it and catches up the next block) */
+static pthread_mutex_t device_volume_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* device id when open, -1 otherwise */
 static inline int _vj_jack_dev(void)
@@ -166,7 +170,9 @@ static void _vj_jack_clear_open_state(void)
     atomic_store_int(&driver, -1);
     atomic_store_int(&driver_input_channels, 0);
     atomic_store_int(&driver_output_channels, 0);
+    pthread_mutex_lock(&device_volume_lock);
     atomic_store_int(&device_volume, -1);
+    pthread_mutex_unlock(&device_volume_lock);
 }
 
 static void _vj_jack_set_open_state(int dev, int input_channels, int output_channels)
@@ -289,8 +295,10 @@ static int _vj_jack_start_ex(int bytes_per_frame,
     }
 
     if(output_channels > 0) {
+        pthread_mutex_lock(&device_volume_lock);
         JACK_SetAllVolume(dev, 100);
         atomic_store_int(&device_volume, 100);
+        pthread_mutex_unlock(&device_volume_lock);
     }
 
     _vj_jack_set_open_state(dev, input_channels, output_channels);
@@ -643,13 +651,20 @@ int vj_jack_set_volume(int volume)
     if(dev < 0)
         return 0;
 
-    /* the engine picks the new volume up with its next block */
-    if(atomic_load_int(&device_volume) == 100)
-        return 1;
-    if(JACK_SetAllVolume(dev, (unsigned int)volume) != 0)
-        return 0;
-    atomic_store_int(&device_volume, volume);
-    return 1;
+    /* the engine picks the new volume up with its next block; the device
+       gain follows only while the device applies the master volume */
+    {
+        int rc = 1;
+        pthread_mutex_lock(&device_volume_lock);
+        if(atomic_load_int(&device_volume) != 100) {
+            if(JACK_SetAllVolume(dev, (unsigned int)volume) == 0)
+                atomic_store_int(&device_volume, volume);
+            else
+                rc = 0;
+        }
+        pthread_mutex_unlock(&device_volume_lock);
+        return rc;
+    }
 }
 
 int vj_jack_engine_volume(int engine_can_apply)
@@ -666,8 +681,12 @@ int vj_jack_engine_volume(int engine_can_apply)
     want = engine_applies ? 100 : master;
 
     if(atomic_load_int(&device_volume) != want &&
-       JACK_SetAllVolume(dev, (unsigned int)want) == 0)
-        atomic_store_int(&device_volume, want);
+       pthread_mutex_trylock(&device_volume_lock) == 0) {
+        if(atomic_load_int(&device_volume) != want &&
+           JACK_SetAllVolume(dev, (unsigned int)want) == 0)
+            atomic_store_int(&device_volume, want);
+        pthread_mutex_unlock(&device_volume_lock);
+    }
 
     return engine_applies ? master : 100;
 }

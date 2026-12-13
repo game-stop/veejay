@@ -490,6 +490,12 @@ typedef struct {
     int audio_sync_sample_bound_mode;
     vj_audio_sync_default_t audio_sync_default;
     vj_audio_sync_route_state_t audio_sync_route;
+    /* route lock: a route borrowed the engine from the global default and
+       did not give it back yet (also after an arm that failed) */
+    int audio_sync_route_borrowed;
+    /* sample whose route the global audio commands switched off while it
+       plays (STATUS 0, MODE OFF); 0: none. Read by the producer. */
+    volatile int audio_sync_route_suspended_id;
     /* bumped by every edge or seek of the sample transport and by every
        arm of a WAV route; the producer re-seats the WAV on a change */
     volatile int audio_wav_reseat_seq;

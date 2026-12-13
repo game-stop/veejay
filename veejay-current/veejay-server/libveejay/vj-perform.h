@@ -129,6 +129,8 @@ void vj_perform_record_output_audio_tap_configure(veejay_t *info, int frame_byte
 
 #ifdef HAVE_JACK
 int vj_perform_audio_sync_sample_seek_rearm(veejay_t *info, int sample_id, long target_frame, const char *reason);
+int vj_perform_audio_sync_sample_seek_rearm_try(veejay_t *info, int sample_id, long target_frame, const char *reason);
+int veejay_audio_sync_route_suspended(veejay_t *info, int sample_id);
 int vj_perform_audio_output_peak_take(void);
 long vj_perform_audio_output_clip_blocks(void);
 void vj_perform_audio_source_transition_guard(int blocks);

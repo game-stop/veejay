@@ -1715,6 +1715,8 @@ static void veejay_seek(veejay_t *info, int speed, int max_sfd)
 static int veejay_audio_sync_activate_sample_profile(veejay_t *info, int sample_id, long current_frame, int force);
 static void veejay_audio_sync_leave_external_playback(veejay_t *info);
 static void veejay_audio_sync_route_tick(veejay_t *info);
+static void veejay_audio_sync_route_resume(veejay_t *info, int sample_id);
+static void veejay_audio_sync_route_borrow(veejay_t *info);
 
 /*
  * Serializes the code that hands the audio sync engine between the global
@@ -1751,16 +1753,6 @@ static int veejay_audio_route_trylock(void)
 static void veejay_audio_route_unlock(void)
 {
     pthread_mutex_unlock(&veejay_audio_route_mutex);
-}
-
-void veejay_audio_sync_route_lock(void)
-{
-    veejay_audio_route_lock();
-}
-
-void veejay_audio_sync_route_unlock(void)
-{
-    veejay_audio_route_unlock();
 }
 
 static long veejay_audio_route_now_ms(void)
@@ -4641,7 +4633,10 @@ static void veejay_sample_resume_at(veejay_t *info, int cur_id)
     veejay_set_frame(info, pos);
 
 #ifdef HAVE_JACK
+    veejay_audio_route_lock();
+    veejay_audio_sync_route_resume(info, cur_id);
     vj_perform_audio_sync_sample_seek_rearm(info, cur_id, pos, "sample-activate");
+    veejay_audio_route_unlock();
 #endif
 
     veejay_msg(
@@ -15821,6 +15816,8 @@ static int veejay_audio_sync_wav_profile_arm(veejay_t *info,
 
     limit_ms = p->loop ? 0 : veejay_audio_sync_wav_plain_limit_ms(info);
 
+    /* from here on the engine is the route's */
+    veejay_audio_sync_route_borrow(info);
     veejay_audio_sync_thread_startup(info);
     vj_audio_sync_set_mode(&settings->audio_sync, mode);
     if(mode == VJ_AUDIO_SYNC_MODE_TRACK_ALIGN)
@@ -15870,7 +15867,7 @@ static int veejay_audio_sync_wav_profile_arm(veejay_t *info,
  * or was switched off): the engine is switched off and each sample plays
  * its own audio.
  */
-void veejay_audio_sync_default_capture(veejay_t *info)
+static void veejay_audio_sync_default_capture(veejay_t *info)
 {
     video_playback_setup *settings = info->settings;
     vj_audio_sync_shared_t *s = &settings->audio_sync;
@@ -15903,6 +15900,8 @@ static void veejay_audio_sync_default_restore(veejay_t *info)
     video_playback_setup *settings = info->settings;
     vj_audio_sync_shared_t *s = &settings->audio_sync;
     const vj_audio_sync_default_t *d = &settings->audio_sync_default;
+
+    settings->audio_sync_route_borrowed = 0;
 
     if(!d->valid || !d->enabled || d->mode == VJ_AUDIO_SYNC_MODE_OFF ||
        (d->source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE && !d->path[0]) ||
@@ -15965,7 +15964,8 @@ static int veejay_audio_sync_sample_release_external(veejay_t *info, int sample_
     veejay_audio_route_lock();
 
     if(sample_id <= 0 || settings->audio_sync_sample_bound_id == sample_id) {
-        was_bound = (settings->audio_sync_sample_bound_id != 0);
+        was_bound = (settings->audio_sync_sample_bound_id != 0 ||
+                     settings->audio_sync_route_borrowed);
 
         settings->audio_sync_sample_bound_id = 0;
         settings->audio_sync_sample_bound_source = SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL;
@@ -15984,15 +15984,24 @@ static int veejay_audio_sync_sample_release_external(veejay_t *info, int sample_
     return 0;
 }
 
-/* a route is about to borrow the engine: remember what it borrows from */
+/* a route is about to borrow the engine: remember what it borrows from.
+   Only the first borrow captures: after an arm that failed the engine is
+   half way to the route and no longer the default, and while one route
+   hands over to the next the engine is the route's. */
 static void veejay_audio_sync_route_borrow(veejay_t *info)
 {
-    if(info->settings->audio_sync_sample_bound_id == 0)
+    video_playback_setup *settings = info->settings;
+
+    if(settings->audio_sync_sample_bound_id == 0 && !settings->audio_sync_route_borrowed)
         veejay_audio_sync_default_capture(info);
+    settings->audio_sync_route_borrowed = 1;
 }
 
 static int veejay_audio_sync_jack_profile_arm(veejay_t *info, int mode)
 {
+    if(veejay_audio_sync_thread_disabled(info->settings))
+        return -1;
+    veejay_audio_sync_route_borrow(info);
     return veejay_audio_sync_set_external_jack(info,
                                                veejay_sample_audio_sync_mode_to_vj_mode(mode),
                                                2);
@@ -16112,7 +16121,6 @@ static int veejay_audio_sync_activate_sample_profile_locked(veejay_t *info,
         return veejay_audio_sync_sample_release_external(info, sample_id);
 
     if(source == SAMPLE_AUDIO_SYNC_SOURCE_JACK) {
-        veejay_audio_sync_route_borrow(info);
         rc = veejay_audio_sync_jack_profile_arm(info, mode);
         if(rc > 0) {
             info->settings->audio_sync_sample_bound_id = sample_id;
@@ -16157,7 +16165,6 @@ static int veejay_audio_sync_activate_sample_profile_locked(veejay_t *info,
                                                     use_delta);
     }
 
-    veejay_audio_sync_route_borrow(info);
     rc = veejay_audio_sync_wav_profile_arm(info, profile, sync_mode, start_ms);
     if(rc > 0) {
         info->settings->audio_sync_sample_bound_id = sample_id;
@@ -16251,6 +16258,19 @@ int vj_perform_audio_sync_sample_seek_rearm(veejay_t *info, int sample_id, long 
     return rc;
 }
 
+/* the audio producer: as above, but without waiting for the route lock.
+   Returns -2 when another thread holds it; the caller tries again with its
+   next block. */
+int vj_perform_audio_sync_sample_seek_rearm_try(veejay_t *info, int sample_id, long target_frame, const char *reason)
+{
+    int rc;
+    if(!veejay_audio_route_trylock())
+        return -2;
+    rc = veejay_audio_sync_sample_seek_rearm_locked(info, sample_id, target_frame, reason);
+    veejay_audio_route_unlock();
+    return rc;
+}
+
 static int veejay_audio_sync_sample_seek_rearm_locked(veejay_t *info, int sample_id, long target_frame, const char *reason)
 {
     int source = SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL;
@@ -16269,6 +16289,10 @@ static int veejay_audio_sync_sample_seek_rearm_locked(veejay_t *info, int sample
 
     if(sample_id <= 0 || !sample_exists(sample_id))
         return -1;
+
+    /* audio sync was switched off while this sample plays */
+    if(veejay_audio_sync_route_suspended(info, sample_id))
+        return 0;
 
     if(!sample_get_audio_sync_profile(sample_id,
                                       &source,
@@ -16358,7 +16382,6 @@ static int veejay_audio_sync_sample_seek_rearm_locked(veejay_t *info, int sample
                                                      use_delta);
     }
 
-    veejay_audio_sync_route_borrow(info);
     rc = veejay_audio_sync_wav_profile_arm(info, profile, sync_mode, start_ms);
     if(rc > 0) {
         info->settings->audio_sync_sample_bound_id = sample_id;
@@ -16466,6 +16489,16 @@ static void veejay_audio_sync_route_tick(veejay_t *info)
             has_route = 1;
     }
 
+    /* audio sync switched off while a routed sample plays lasts until the
+       sample is left */
+    {
+        const int suspended = atomic_load_int(&settings->audio_sync_route_suspended_id);
+        if(suspended != 0 && suspended != sid)
+            atomic_store_int(&settings->audio_sync_route_suspended_id, 0);
+        else if(suspended != 0)
+            has_route = has_wav = 0;
+    }
+
     /* the route of a sample that no longer plays: hand the engine to the
        route of the sample that does, or back to the global default */
     if(settings->audio_sync_sample_bound_id != 0 &&
@@ -16476,6 +16509,11 @@ static void veejay_audio_sync_route_tick(veejay_t *info)
            settings->audio_sync_sample_bound_id != sid)
             veejay_audio_sync_sample_release_external(info, 0);
     }
+    /* an arm that failed left the engine borrowed but unbound */
+    else if(settings->audio_sync_route_borrowed &&
+            settings->audio_sync_sample_bound_id == 0 &&
+            !has_route)
+        veejay_audio_sync_sample_release_external(info, 0);
 
     /* a global audio command took the engine while the route's sample
        plays: the route takes it back */
@@ -16587,6 +16625,7 @@ int veejay_audio_sync_sample_profile_set(veejay_t *info,
     }
 
     current_frame = (long)atomic_load_long_long(&info->settings->current_frame_num);
+    veejay_audio_sync_route_resume(info, sample_id);
     if(info->uc && info->uc->playback_mode == VJ_PLAYBACK_MODE_SAMPLE && info->uc->sample_id == sample_id)
         vj_perform_audio_sync_sample_seek_rearm(info, sample_id, current_frame, "sample-bind");
     veejay_audio_route_unlock();
@@ -16608,6 +16647,7 @@ int veejay_audio_sync_sample_profile_clear(veejay_t *info, int sample_id)
         return -1;
     }
 
+    veejay_audio_sync_route_resume(info, sample_id);
     veejay_audio_sync_sample_release_external(info, sample_id);
     veejay_audio_route_unlock();
 
@@ -16641,7 +16681,10 @@ int veejay_audio_sync_sample_profile_rearm(veejay_t *info, int sample_id)
         return 0;
 
     current_frame = (long)atomic_load_long_long(&info->settings->current_frame_num);
+    veejay_audio_route_lock();
+    veejay_audio_sync_route_resume(info, sample_id);
     rc = vj_perform_audio_sync_sample_seek_rearm(info, sample_id, current_frame, "manual-rearm");
+    veejay_audio_route_unlock();
     if(rc < 0)
         return -1;
     return rc > 0 ? 1 : 0;
@@ -16777,7 +16820,10 @@ int veejay_audio_sync_sample_apply_lock(veejay_t *info, int sample_id)
 
     if(veejay_audio_sync_sample_is_playing(info, sample_id)) {
         long current_frame = (long)atomic_load_long_long(&info->settings->current_frame_num);
+        veejay_audio_route_lock();
+        veejay_audio_sync_route_resume(info, sample_id);
         vj_perform_audio_sync_sample_seek_rearm(info, sample_id, current_frame, "apply-lock");
+        veejay_audio_route_unlock();
     }
 
     return 1;
@@ -16966,12 +17012,11 @@ static int veejay_audio_sync_wav_plain_limit_ms(veejay_t *info)
     return (int)(((double)frames * 1000.0 / fps) + 0.5);
 }
 
-int veejay_audio_sync_set_external_wav(veejay_t *info, const char *path, int loop, int mode)
+/* checks a WAV for the global WAV source (file access and format) and
+   puts *mode in range; no locks are held for this */
+static int veejay_audio_sync_external_wav_check(const char *path, int *mode)
 {
-    video_playback_setup *settings;
     struct stat st;
-    int limit_ms;
-    int enable_rc;
 
     if(!path || !path[0]) {
         veejay_msg(VEEJAY_MSG_WARNING,
@@ -16979,25 +17024,23 @@ int veejay_audio_sync_set_external_wav(veejay_t *info, const char *path, int loo
         return -1;
     }
 
-    if(mode < VJ_AUDIO_SYNC_MODE_LIVE_EXTERNAL ||
-       mode > VJ_AUDIO_SYNC_MODE_MAX)
+    if(*mode < VJ_AUDIO_SYNC_MODE_LIVE_EXTERNAL ||
+       *mode > VJ_AUDIO_SYNC_MODE_MAX)
     {
         veejay_msg(VEEJAY_MSG_WARNING,
                    "[AUDIO-SYNC][WAV] invalid mode=%d, forcing clean monitor(%d)",
-                   mode,
+                   *mode,
                    VJ_AUDIO_SYNC_MODE_MONITOR);
-        mode = VJ_AUDIO_SYNC_MODE_MONITOR;
+        *mode = VJ_AUDIO_SYNC_MODE_MONITOR;
     }
 
-    if(!vj_audio_sync_mode_supports_wav_master(mode)) {
+    if(!vj_audio_sync_mode_supports_wav_master(*mode)) {
         veejay_msg(VEEJAY_MSG_WARNING,
                    "[AUDIO-SYNC][WAV] mode=%d does not support a WAV master, forcing clean monitor(%d)",
-                   mode,
+                   *mode,
                    VJ_AUDIO_SYNC_MODE_MONITOR);
-        mode = VJ_AUDIO_SYNC_MODE_MONITOR;
+        *mode = VJ_AUDIO_SYNC_MODE_MONITOR;
     }
-
-    loop = loop ? 1 : 0;
 
     if(stat(path, &st) != 0) {
         veejay_msg(VEEJAY_MSG_WARNING,
@@ -17036,7 +17079,15 @@ int veejay_audio_sync_set_external_wav(veejay_t *info, const char *path, int loo
             return -1;
     }
 
-    settings = info->settings;
+    return 0;
+}
+
+/* the global WAV source onto the engine, after veejay_audio_sync_external_wav_check */
+static int veejay_audio_sync_external_wav_apply(veejay_t *info, const char *path, int loop, int mode)
+{
+    video_playback_setup *settings = info->settings;
+    int limit_ms;
+    int enable_rc;
 
     if(veejay_audio_sync_thread_disabled(settings)) {
         veejay_msg(VEEJAY_MSG_WARNING,
@@ -17044,14 +17095,14 @@ int veejay_audio_sync_set_external_wav(veejay_t *info, const char *path, int loo
         return -1;
     }
 
+    loop = loop ? 1 : 0;
     limit_ms = loop ? 0 : veejay_audio_sync_wav_plain_limit_ms(info);
 
     veejay_msg(VEEJAY_MSG_INFO,
-               "[AUDIO-SYNC][WAV] request mode=%d loop=%d limit=%dms size=%lld path='%s'",
+               "[AUDIO-SYNC][WAV] request mode=%d loop=%d limit=%dms path='%s'",
                mode,
                loop,
                limit_ms,
-               (long long)st.st_size,
                path);
 
     veejay_audio_sync_thread_startup(info);
@@ -17091,6 +17142,339 @@ int veejay_audio_sync_set_external_wav(veejay_t *info, const char *path, int loo
                path);
 
     return 1;
+}
+
+int veejay_audio_sync_set_external_wav(veejay_t *info, const char *path, int loop, int mode)
+{
+    if(veejay_audio_sync_external_wav_check(path, &mode) < 0)
+        return -1;
+    return veejay_audio_sync_external_wav_apply(info, path, loop, mode);
+}
+
+/*
+ * The global audio commands: VIMS_AUDIO_SYNC_STATUS, _MODE, _JACK, _WAV.
+ *
+ * They set the global default (veejay_audio_sync_default_capture). While
+ * no sample route applies to what plays, the engine is the default and
+ * the command acts on it. While the playing sample has a WAV or JACK route
+ * the route stays in force: the command changes only what it names in the
+ * default the route borrowed the engine from, and that default comes back
+ * when the sample is left.
+ *
+ * Switching audio sync off (STATUS 0, MODE OFF) is the exception: it also
+ * switches the route of the playing sample off, and the sample plays its
+ * own audio. That lasts until the sample is left or started again, until
+ * its route is armed again (route edited, re-armed, correction applied),
+ * or until a global command switches audio sync on again, which hands the
+ * engine back to the route.
+ */
+
+/* the sample whose WAV or JACK route applies to what plays now, else 0 */
+static int veejay_audio_sync_current_route_sample(veejay_t *info)
+{
+    int sid = 0;
+    int source = SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL;
+    int profile = 0;
+    const int mode = veejay_audio_sync_current_sample_profile_mode(info, &sid, &source, &profile);
+
+    if(mode == SAMPLE_AUDIO_SYNC_OFF || sid <= 0)
+        return 0;
+    if(source == SAMPLE_AUDIO_SYNC_SOURCE_JACK)
+        return sid;
+    /* a route to an empty slot never takes the engine */
+    if(source == SAMPLE_AUDIO_SYNC_SOURCE_WAV &&
+       profile > 0 && profile <= VJ_AUDIO_SYNC_WAV_PROFILES &&
+       info->settings->audio_sync_wav_profiles[profile - 1].used &&
+       info->settings->audio_sync_wav_profiles[profile - 1].path[0])
+        return sid;
+    return 0;
+}
+
+static void veejay_audio_sync_route_resume(veejay_t *info, int sample_id)
+{
+    const int cur = atomic_load_int(&info->settings->audio_sync_route_suspended_id);
+
+    if(cur != 0 && (sample_id <= 0 || cur == sample_id))
+        atomic_store_int(&info->settings->audio_sync_route_suspended_id, 0);
+}
+
+int veejay_audio_sync_route_suspended(veejay_t *info, int sample_id)
+{
+    return sample_id > 0 &&
+           atomic_load_int(&info->settings->audio_sync_route_suspended_id) == sample_id;
+}
+
+/* the route of the playing sample lets go of the engine; caller holds the
+   route lock and has switched the default off */
+static void veejay_audio_sync_route_suspend(veejay_t *info, int sample_id)
+{
+    atomic_store_int(&info->settings->audio_sync_route_suspended_id, sample_id);
+    veejay_audio_sync_sample_release_external(info, 0);
+    veejay_msg(VEEJAY_MSG_INFO,
+               "[AUDIO-ROUTE] audio sync off: sample %d plays its own audio until it is left",
+               sample_id);
+}
+
+/* the default a route borrowed from, made ready for a command to change:
+   a WAV that plays is brought up to now */
+static vj_audio_sync_default_t *veejay_audio_sync_default_edit(veejay_t *info)
+{
+    video_playback_setup *settings = info->settings;
+    vj_audio_sync_default_t *d = &settings->audio_sync_default;
+    const long now_ms = veejay_audio_route_now_ms();
+
+    if(!d->valid && settings->audio_sync_sample_bound_id == 0 && !settings->audio_sync_route_borrowed)
+        veejay_audio_sync_default_capture(info);
+
+    if(!d->valid) {
+        d->enabled = 0;
+        d->mode = VJ_AUDIO_SYNC_MODE_OFF;
+        d->source = VJ_AUDIO_SYNC_SOURCE_NONE;
+        d->target_mode = vj_audio_sync_get_target_mode(&settings->audio_sync);
+        d->channels = 2;
+        d->loop = 0;
+        d->wav_ms = 0;
+        d->path[0] = '\0';
+        d->valid = 1;
+    }
+    else if(d->enabled &&
+            d->source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE &&
+            veejay_audio_sync_mode_is_playback(d->mode))
+        d->wav_ms += now_ms - d->stamp_ms;
+
+    d->stamp_ms = now_ms;
+    return d;
+}
+
+/* a default with nothing to play (fresh, or switched off) takes JACK input */
+static void veejay_audio_sync_default_need_source(vj_audio_sync_default_t *d)
+{
+    if(d->source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE && d->path[0])
+        return;
+    if(d->source == VJ_AUDIO_SYNC_SOURCE_JACK)
+        return;
+    d->source = VJ_AUDIO_SYNC_SOURCE_JACK;
+    if(d->channels < 1 || d->channels > 2)
+        d->channels = 2;
+}
+
+/* no route applies: one left over from a sample that no longer plays, or
+   an arm that failed, gives the engine back first */
+static void veejay_audio_sync_global_release(veejay_t *info)
+{
+    if(info->settings->audio_sync_sample_bound_id != 0 ||
+       info->settings->audio_sync_route_borrowed)
+        veejay_audio_sync_sample_release_external(info, 0);
+}
+
+/* switching on with no route: the engine takes the default's source again
+   when a route left its own behind (the default was off when it came back) */
+static void veejay_audio_sync_default_source_resume(veejay_t *info)
+{
+    video_playback_setup *settings = info->settings;
+    vj_audio_sync_shared_t *s = &settings->audio_sync;
+    const vj_audio_sync_default_t *d = &settings->audio_sync_default;
+    const int source = atomic_load_int(&s->source);
+
+    if(!d->valid)
+        return;
+
+    if(d->source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE && d->path[0]) {
+        if(source != VJ_AUDIO_SYNC_SOURCE_WAV_FILE ||
+           atomic_load_int(&s->wav_loop) != (d->loop ? 1 : 0) ||
+           strncmp(s->wav_path, d->path, sizeof(s->wav_path)) != 0)
+        {
+            const int limit_ms = d->loop ? 0 : veejay_audio_sync_wav_plain_limit_ms(info);
+            vj_audio_sync_set_source_wav_limited_at(s, d->path, d->loop, limit_ms, d->wav_ms);
+            vj_audio_sync_wav_seek(s, d->wav_ms, VJ_AUDIO_SYNC_SEEK_FRESH);
+        }
+    }
+    else if(source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE) {
+        vj_audio_sync_set_source_jack(s, (d->channels >= 1 && d->channels <= 2) ? d->channels : 2);
+    }
+}
+
+static void veejay_audio_sync_global_kept_msg(int sample_id)
+{
+    veejay_msg(VEEJAY_MSG_INFO,
+               "[AUDIO-ROUTE] sample %d keeps its route; the global default applies when it is left",
+               sample_id);
+}
+
+static int veejay_audio_sync_global_target_mode(int mode, int with_bridge)
+{
+    return mode == VJ_AUDIO_SYNC_MODE_TRACK_ALIGN ||
+           mode == VJ_AUDIO_SYNC_MODE_TEMPO_FOLLOW ||
+           (with_bridge && mode == VJ_AUDIO_SYNC_MODE_TEMPO_BRIDGE);
+}
+
+int veejay_audio_sync_global_status(veejay_t *info, int enabled)
+{
+    int sid;
+    int rc;
+
+    if(veejay_audio_sync_thread_disabled(info->settings)) {
+        veejay_msg(VEEJAY_MSG_WARNING,
+                   "[AUDIO-SYNC] request ignored; audio sync/control thread is disabled");
+        return -1;
+    }
+
+    veejay_audio_route_lock();
+    sid = veejay_audio_sync_current_route_sample(info);
+    if(sid > 0) {
+        vj_audio_sync_default_t *d = veejay_audio_sync_default_edit(info);
+        if(!enabled) {
+            d->enabled = 0;
+            veejay_audio_sync_route_suspend(info, sid);
+            rc = veejay_audio_sync_set_enabled(info, 0);
+        }
+        else {
+            d->enabled = 1;
+            if(d->mode == VJ_AUDIO_SYNC_MODE_OFF)
+                d->mode = VJ_AUDIO_SYNC_MODE_LIVE_EXTERNAL;
+            veejay_audio_sync_default_need_source(d);
+            veejay_audio_sync_route_resume(info, sid);
+            veejay_audio_sync_global_kept_msg(sid);
+            rc = 1;
+        }
+    }
+    else {
+        veejay_audio_sync_global_release(info);
+        if(enabled)
+            veejay_audio_sync_default_source_resume(info);
+        rc = veejay_audio_sync_set_enabled(info, enabled);
+        if(rc >= 0)
+            veejay_audio_sync_default_capture(info);
+    }
+    veejay_audio_route_unlock();
+    return rc;
+}
+
+int veejay_audio_sync_global_mode(veejay_t *info, int mode)
+{
+    int sid;
+    int rc;
+
+    if(mode < VJ_AUDIO_SYNC_MODE_OFF)
+        mode = VJ_AUDIO_SYNC_MODE_OFF;
+    else if(mode > VJ_AUDIO_SYNC_MODE_MAX)
+        mode = VJ_AUDIO_SYNC_MODE_MAX;
+
+    if(veejay_audio_sync_thread_disabled(info->settings)) {
+        veejay_msg(VEEJAY_MSG_WARNING,
+                   "[AUDIO-SYNC] mode request ignored; audio sync/control thread is disabled");
+        return -1;
+    }
+
+    veejay_audio_route_lock();
+    sid = veejay_audio_sync_current_route_sample(info);
+    if(sid > 0) {
+        vj_audio_sync_default_t *d = veejay_audio_sync_default_edit(info);
+        if(mode == VJ_AUDIO_SYNC_MODE_OFF) {
+            d->mode = VJ_AUDIO_SYNC_MODE_OFF;
+            d->enabled = 0;
+            veejay_audio_sync_route_suspend(info, sid);
+            rc = veejay_audio_sync_set_mode_control(info, VJ_AUDIO_SYNC_MODE_OFF);
+        }
+        else {
+            d->mode = mode;
+            d->enabled = 1;
+            veejay_audio_sync_default_need_source(d);
+            if(veejay_audio_sync_global_target_mode(mode, 1))
+                d->target_mode = VJ_AUDIO_SYNC_TARGET_CURRENT_CLIP;
+            veejay_audio_sync_route_resume(info, sid);
+            veejay_audio_sync_global_kept_msg(sid);
+            rc = mode;
+        }
+    }
+    else {
+        veejay_audio_sync_global_release(info);
+        if(mode != VJ_AUDIO_SYNC_MODE_OFF)
+            veejay_audio_sync_default_source_resume(info);
+        rc = veejay_audio_sync_set_mode_control(info, mode);
+        if(rc >= 0)
+            veejay_audio_sync_default_capture(info);
+    }
+    veejay_audio_route_unlock();
+    return rc;
+}
+
+int veejay_audio_sync_global_jack(veejay_t *info, int mode, int channels)
+{
+    int sid;
+    int rc;
+
+    if(veejay_audio_sync_thread_disabled(info->settings)) {
+        veejay_msg(VEEJAY_MSG_WARNING,
+                   "[AUDIO-SYNC] external JACK request ignored; audio sync/control thread is disabled");
+        return -1;
+    }
+
+    veejay_audio_route_lock();
+    sid = veejay_audio_sync_current_route_sample(info);
+    if(sid > 0) {
+        vj_audio_sync_default_t *d = veejay_audio_sync_default_edit(info);
+        d->enabled = 1;
+        d->mode = mode;
+        d->source = VJ_AUDIO_SYNC_SOURCE_JACK;
+        d->channels = channels;
+        if(veejay_audio_sync_global_target_mode(mode, 0))
+            d->target_mode = VJ_AUDIO_SYNC_TARGET_CURRENT_CLIP;
+        veejay_audio_sync_route_resume(info, sid);
+        veejay_audio_sync_global_kept_msg(sid);
+        rc = 1;
+    }
+    else {
+        veejay_audio_sync_global_release(info);
+        rc = veejay_audio_sync_set_external_jack(info, mode, channels);
+        if(rc >= 0)
+            veejay_audio_sync_default_capture(info);
+    }
+    veejay_audio_route_unlock();
+    return rc;
+}
+
+int veejay_audio_sync_global_wav(veejay_t *info, const char *path, int loop, int mode)
+{
+    int sid;
+    int rc;
+
+    /* file access without the route lock: the audio producer tries that
+       lock every block */
+    if(veejay_audio_sync_external_wav_check(path, &mode) < 0)
+        return -1;
+
+    if(veejay_audio_sync_thread_disabled(info->settings)) {
+        veejay_msg(VEEJAY_MSG_WARNING,
+                   "[AUDIO-SYNC][WAV] request ignored; audio sync/control thread is disabled");
+        return -1;
+    }
+
+    veejay_audio_route_lock();
+    sid = veejay_audio_sync_current_route_sample(info);
+    if(sid > 0) {
+        vj_audio_sync_default_t *d = veejay_audio_sync_default_edit(info);
+        d->enabled = 1;
+        d->mode = mode;
+        d->source = VJ_AUDIO_SYNC_SOURCE_WAV_FILE;
+        d->loop = loop ? 1 : 0;
+        strncpy(d->path, path, sizeof(d->path) - 1);
+        d->path[sizeof(d->path) - 1] = '\0';
+        d->wav_ms = 0;
+        if(veejay_audio_sync_global_target_mode(mode, 0))
+            d->target_mode = VJ_AUDIO_SYNC_TARGET_CURRENT_CLIP;
+        veejay_audio_sync_route_resume(info, sid);
+        veejay_audio_sync_global_kept_msg(sid);
+        rc = 1;
+    }
+    else {
+        veejay_audio_sync_global_release(info);
+        rc = veejay_audio_sync_external_wav_apply(info, path, loop, mode);
+        if(rc >= 0)
+            veejay_audio_sync_default_capture(info);
+    }
+    veejay_audio_route_unlock();
+    return rc;
 }
 
 int veejay_audio_sync_set_target_clock(veejay_t *info, int bpm_x10, int phase_pct, int confidence_pct)

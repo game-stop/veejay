@@ -283,8 +283,16 @@ int vj_audio_dyn_process_s16(const int16_t *in,
         int limit;
         int lim_sample;
 
-        st->vol += (vol_target - st->vol) * k_ramp;
-        st->ceil += (ceil_target - st->ceil) * k_ramp;
+        /* the ramps land on their target: an exponential approach to 0
+           would otherwise run on into denormals */
+        if(fabsf(vol_target - st->vol) < 1e-7f)
+            st->vol = vol_target;
+        else
+            st->vol += (vol_target - st->vol) * k_ramp;
+        if(fabsf(ceil_target - st->ceil) < 1e-7f)
+            st->ceil = ceil_target;
+        else
+            st->ceil += (ceil_target - st->ceil) * k_ramp;
         knee = st->ceil * 0.79432823f;      /* VJ_AUDIO_DYN_SOFT_KNEE_DB below */
         clip_top = st->ceil * 1.25892541f;  /* VJ_AUDIO_DYN_CLIP_HEADROOM_DB above */
 
@@ -305,6 +313,12 @@ int vj_audio_dyn_process_s16(const int16_t *in,
         /* detector */
         req = (peak > st->ceil) ? st->ceil / peak : 1.0f;
 
+        /* drop what left the window first: frames n-L .. n-1 remain, at
+           most L, so with frame n the queue holds at most L+1 */
+        while(st->q_count > 0 && st->q_idx[st->q_head] < st->n - L) {
+            st->q_head = (st->q_head + 1) % (DYN_MAX_L + 1);
+            st->q_count--;
+        }
         while(st->q_count > 0) {
             int back = (st->q_head + st->q_count - 1) % (DYN_MAX_L + 1);
             if(st->q_val[back] < req)
@@ -317,14 +331,10 @@ int vj_audio_dyn_process_s16(const int16_t *in,
             st->q_idx[slot] = st->n;
             st->q_count++;
         }
-        while(st->q_idx[st->q_head] < st->n - L) {
-            st->q_head = (st->q_head + 1) % (DYN_MAX_L + 1);
-            st->q_count--;
-        }
 
         {
             const double hold = (double)st->q_val[st->q_head];
-            if(hold < st->env)
+            if(hold < st->env || st->env - hold > -1e-9)
                 st->env = hold;
             else
                 st->env = hold + (st->env - hold) * st->rel_coef;

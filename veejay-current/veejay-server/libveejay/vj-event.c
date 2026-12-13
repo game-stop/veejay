@@ -963,9 +963,6 @@ extern int veejay_audio_sync_wav_profile_clear(veejay_t *info, int profile);
 extern int veejay_audio_sync_sample_profile_set(veejay_t *info, int sample_id, int source, int profile, int mode, long video_anchor, long wav_anchor_ms);
 extern int veejay_audio_sync_sample_profile_clear(veejay_t *info, int sample_id);
 extern int veejay_audio_sync_sample_profile_rearm(veejay_t *info, int sample_id);
-extern void veejay_audio_sync_default_capture(veejay_t *info);
-extern void veejay_audio_sync_route_lock(void);
-extern void veejay_audio_sync_route_unlock(void);
 extern int veejay_audio_sync_sample_apply_lock(veejay_t *info, int sample_id);
 extern char *veejay_audio_sync_wav_slot_info(veejay_t *info);
 extern void veejay_audio_sync_wav_slot_peaks(veejay_t *info, int profile, long long from_ms, long long to_ms, int buckets, vj_audio_peaks_result_t *res);
@@ -12290,11 +12287,7 @@ void vj_event_audio_sync_status(void *ptr, const char format[], va_list ap)
 
     P_A(args, sizeof(args), NULL, 0, format, ap);
 
-    veejay_audio_sync_route_lock();
-    rc = veejay_audio_sync_set_enabled(v, args[0] ? 1 : 0);
-    if(rc >= 0)
-        veejay_audio_sync_default_capture(v);
-    veejay_audio_sync_route_unlock();
+    rc = veejay_audio_sync_global_status(v, args[0] ? 1 : 0);
     if(rc < 0) {
         veejay_msg(VEEJAY_MSG_ERROR,
                    "[AUDIO-SYNC] Unable to %s audio sync",
@@ -12320,14 +12313,10 @@ void vj_event_audio_sync_mode(void *ptr, const char format[], va_list ap)
     P_A(args, sizeof(args), NULL, 0, format, ap);
     mode = vj_event_audio_sync_clamp_mode(args[0]);
 
-    veejay_audio_sync_route_lock();
-    if(veejay_audio_sync_set_mode_control(v, mode) < 0) {
-        veejay_audio_sync_route_unlock();
+    if(veejay_audio_sync_global_mode(v, mode) < 0) {
         veejay_msg(VEEJAY_MSG_ERROR, "[AUDIO-SYNC] Unable to set mode");
         return;
     }
-    veejay_audio_sync_default_capture(v);
-    veejay_audio_sync_route_unlock();
 
     veejay_msg(VEEJAY_MSG_INFO,
                "[AUDIO-SYNC] Mode set to %s(%d)",
@@ -12359,11 +12348,7 @@ void vj_event_audio_sync_jack(void *ptr, const char format[], va_list ap)
     else if(channels > 2)
         channels = 2;
 
-    veejay_audio_sync_route_lock();
-    rc = veejay_audio_sync_set_external_jack(v, mode, channels);
-    if(rc >= 0)
-        veejay_audio_sync_default_capture(v);
-    veejay_audio_sync_route_unlock();
+    rc = veejay_audio_sync_global_jack(v, mode, channels);
     if(rc < 0) {
         veejay_msg(VEEJAY_MSG_ERROR,
                    "[AUDIO-SYNC] Unable to enable JACK source");
@@ -12411,11 +12396,7 @@ void vj_event_audio_sync_wav(void *ptr, const char format[], va_list ap)
                loop,
                path);
 
-    veejay_audio_sync_route_lock();
-    rc = veejay_audio_sync_set_external_wav(v, path, loop, mode);
-    if(rc >= 0)
-        veejay_audio_sync_default_capture(v);
-    veejay_audio_sync_route_unlock();
+    rc = veejay_audio_sync_global_wav(v, path, loop, mode);
     if(rc < 0) {
         veejay_msg(VEEJAY_MSG_ERROR,
                    "[AUDIO-SYNC][VIMS-WAV] failed mode=%s(%d) loop=%d path='%s'",

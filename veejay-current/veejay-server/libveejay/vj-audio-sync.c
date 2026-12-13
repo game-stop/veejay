@@ -4452,6 +4452,7 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
     long long newest;
     long long latency_frames;
     long long guard_frames;
+    long long lo_guard;
     long long latency_ms;
     long long target_read;
 
@@ -4679,9 +4680,20 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
     if(guard_frames < 8)
         guard_frames = 8;
 
+    /* the writer overwrites the ring from write - ring_frames on: the
+       guard keeps the reader clear of that. A ring that is not full yet
+       has nothing overwritten, and a WAV stream starts at stream_start
+       (a re-seat to the start of a fresh stream reads from there). */
+    lo_guard = s->write_frame_abs - (long long)s->ring_frames + guard_frames;
+    if(lo_guard < oldest)
+        lo_guard = oldest;
+    if(sync_load_i(&s->source) == VJ_AUDIO_SYNC_SOURCE_WAV_FILE &&
+       lo_guard < s->stream_start_abs)
+        lo_guard = s->stream_start_abs;
+
     target_read = s->write_frame_abs - latency_frames;
-    if(target_read < oldest + guard_frames)
-        target_read = oldest + guard_frames;
+    if(target_read < lo_guard)
+        target_read = lo_guard;
     if(target_read > newest - guard_frames)
         target_read = newest - guard_frames;
 
@@ -4692,7 +4704,7 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
 
     read_pos = s->bridge_read_pos;
 
-    if(read_pos < (double)(oldest + guard_frames) ||
+    if(read_pos < (double)lo_guard ||
        read_pos > (double)(newest - guard_frames)) {
         read_pos = (double)target_read;
         sync_add_l(&s->underruns, 1);
@@ -4700,7 +4712,7 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
 
     {
         double max_end = (double)(newest - guard_frames);
-        double min_end = (double)(oldest + guard_frames);
+        double min_end = (double)lo_guard;
         double max_ratio = (max_end - read_pos) / (double)dst_frames;
 
         if(max_ratio < 0.25)
@@ -5274,6 +5286,7 @@ void *vj_audio_sync_thread(void *arg)
         int target_frames;
         int target_bytes;
         int wav_demand_fill = 0;
+        int wav_seek_burst = 0;
 
         if(sync_load_i(&s->enabled)) {
             int tq_ch = 0, tq_bits = 0, tq_rate = 0, tq_frame_bytes = 0;
@@ -5482,45 +5495,50 @@ void *vj_audio_sync_thread(void *arg)
                            sync_wav_start_ms_get(s));
             }
 
-            /* a renderer spliced the cue in: its reader is the stream now */
+            /* a renderer spliced the cue in: its reader is the stream now.
+               Keep the cue at the position the next seek will ask for.
+               Both are decided in one lock hold: once cue_ready is cleared
+               there no renderer can splice the cue this thread is about to
+               replace or close. */
             {
-                int sg;
+                int want = sync_load_i(&s->cue_urgent_ms);
+                int spliced;
+                int replace;
+
+                if(want < 0)
+                    want = sync_load_i(&s->cue_hint_ms);
+
                 sync_lock(s);
-                sg = s->stream_gen;
+                spliced = (cue_wav.fp &&
+                           s->stream_gen == cue_reader_gen &&
+                           s->stream_gen != main_gen);
+                replace = !spliced &&
+                          ((want >= 0 && (want != cue_prepared_ms || !cue_wav.fp)) ||
+                           (want < 0 && cue_wav.fp));
+                if(replace)
+                    s->cue_ready = 0;
                 sync_unlock(s);
-                if(cue_wav.fp && sg == cue_reader_gen && sg != main_gen) {
+
+                if(spliced) {
                     sync_wav_close(&wav);
                     wav = cue_wav;
                     memset(&cue_wav, 0, sizeof(cue_wav));
-                    main_gen = sg;
+                    main_gen = cue_reader_gen;
                     cue_reader_gen = -1;
                     cue_prepared_ms = -1;
                     wav_limit_frames = 0;
                     wav_read_frames_total = 0;
+                    /* the next pass prepares a new cue */
                 }
-            }
-
-            /* keep the cue at the position the next seek will ask for */
-            {
-                int want = sync_load_i(&s->cue_urgent_ms);
-                if(want < 0)
-                    want = sync_load_i(&s->cue_hint_ms);
-
-                if(want >= 0 && (want != cue_prepared_ms || !cue_wav.fp)) {
+                else if(replace && want >= 0) {
                     int g = ++gen_counter;
-                    if(sync_cue_prepare(s, &cue_wav, want, gen, g)) {
+                    if(sync_cue_prepare(s, &cue_wav, want, gen, g))
                         cue_reader_gen = g;
-                        cue_prepared_ms = want;
-                    }
-                    else {
+                    else
                         cue_reader_gen = -1;
-                        cue_prepared_ms = want;
-                    }
+                    cue_prepared_ms = want;
                 }
-                else if(want < 0 && cue_wav.fp) {
-                    sync_lock(s);
-                    s->cue_ready = 0;
-                    sync_unlock(s);
+                else if(replace) {
                     sync_wav_close(&cue_wav);
                     cue_reader_gen = -1;
                     cue_prepared_ms = -1;
@@ -5564,10 +5582,23 @@ void *vj_audio_sync_thread(void *arg)
 
             /* while the monitor renderer plays the WAV, keep the ring the
                lead it asks for ahead of its read position: the WAV is
-               clocked by the output. Otherwise pace by the wall clock. */
+               clocked by the output. Otherwise pace by the wall clock,
+               except while a seek waits (the bridge renderer, a fresh
+               stream): then read at four times the rate, or the seek
+               position, which runs on in real time, is never reached.
+               Faster would spend the ring's history before the renderer
+               serves the seek (once per output block). */
             {
                 long stamp = sync_load_l(&s->monitor_stamp_ms);
                 wav_demand_fill = (stamp > 0 && (sync_now_ms() - stamp) <= 250);
+                wav_seek_burst = 0;
+                if(!wav_demand_fill) {
+                    sync_lock(s);
+                    wav_seek_burst = sync_seek_requested(s) &&
+                                     (s->write_frame_abs - s->stream_start_abs) <
+                                        (long long)s->ring_frames / 2;
+                    sync_unlock(s);
+                }
             }
 
             if(wav_demand_fill) {
@@ -5606,7 +5637,8 @@ void *vj_audio_sync_thread(void *arg)
                 wav_read_frames_total += got / frame_bytes;
 
             if(!wav_demand_fill && rate > 0 && frame_bytes > 0)
-                sync_sleep_us(((long long)(got / frame_bytes) * 1000000LL) / rate);
+                sync_sleep_us(((long long)(got / frame_bytes) * 1000000LL) /
+                              ((long long)rate * (wav_seek_burst ? 4 : 1)));
         }
         else if(source == VJ_AUDIO_SYNC_SOURCE_PUSH) {
             sync_sleep_us(2000);

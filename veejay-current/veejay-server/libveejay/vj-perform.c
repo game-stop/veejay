@@ -10500,6 +10500,10 @@ static inline int vj_perform_current_sample_external_audio_binding_at(veejay_t *
     if(info->uc->sample_id <= 0)
         return 0;
 
+    /* audio sync was switched off while this sample plays: its own audio */
+    if(veejay_audio_sync_route_suspended(info, info->uc->sample_id))
+        return 0;
+
     if(!sample_get_audio_sync_profile(info->uc->sample_id,
                                       &source,
                                       &profile,
@@ -10571,6 +10575,10 @@ static inline int vj_perform_current_sample_external_audio_configured(veejay_t *
         return 0;
 
     if(info->uc->sample_id <= 0)
+        return 0;
+
+    /* audio sync was switched off while this sample plays: its own audio */
+    if(veejay_audio_sync_route_suspended(info, info->uc->sample_id))
         return 0;
 
     if(!sample_get_audio_sync_profile(info->uc->sample_id,
@@ -10772,10 +10780,12 @@ int vj_perform_queue_audio_chunk_ext(
                 settings->audio_sync_sample_bound_profile != sample_audio_profile ||
                 settings->audio_sync_sample_bound_mode != sample_audio_mode))
             {
-                int arm_rc = vj_perform_audio_sync_sample_seek_rearm(info,
-                                                                     info->uc->sample_id,
-                                                                     target_frame,
-                                                                     "sample-route-active");
+                /* never waits for the route lock: busy, it is tried
+                   again with the next block */
+                int arm_rc = vj_perform_audio_sync_sample_seek_rearm_try(info,
+                                                                         info->uc->sample_id,
+                                                                         target_frame,
+                                                                         "sample-route-active");
                 veejay_msg(VEEJAY_MSG_DEBUG,
                            "[AUDIO-ROUTE] sample=%d source=%s profile=%d mode=%d frame=%lld switch=%ld mix=%d arm=%d",
                            info->uc->sample_id,

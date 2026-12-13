@@ -177,9 +177,10 @@ int veejay_audio_sync_set_external_jack(veejay_t *info, int mode, int channels);
 int veejay_audio_sync_set_external_wav(veejay_t *info, const char *path, int loop, int mode);
 int veejay_audio_sync_set_target_clock(veejay_t *info, int bpm_x10, int phase_pct, int confidence_pct);
 #ifdef HAVE_JACK
-void veejay_audio_sync_default_capture(veejay_t *info);
-void veejay_audio_sync_route_lock(void);
-void veejay_audio_sync_route_unlock(void);
+int veejay_audio_sync_global_status(veejay_t *info, int enabled);
+int veejay_audio_sync_global_mode(veejay_t *info, int mode);
+int veejay_audio_sync_global_jack(veejay_t *info, int mode, int channels);
+int veejay_audio_sync_global_wav(veejay_t *info, const char *path, int loop, int mode);
 #endif
 
 #endif

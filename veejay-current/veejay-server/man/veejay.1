@@ -482,9 +482,16 @@ a multitrack program change) hands the audio back to the global default: the
 audio sync settings the global audio sync commands (status, mode, JACK
 source, WAV source) last made. A global WAV resumes where it would have been
 had it played on. Without a global source each sample plays its own audio. A
-sample with a route of its own takes the audio over again when selected, and
-reclaims it when a global audio sync command changes it while the sample
-plays.
+sample with a route of its own takes the audio over again when selected.
+
+While a sample with a WAV or JACK route plays, the global audio sync commands
+change only the global default, and only the settings they name: the route
+stays in force and the new default applies once the sample is left. Switching
+audio sync off (status 0 or mode off) is the exception: it switches the route
+of the playing sample off as well, and the sample plays its own audio until
+it is left or selected again, its route is set, re-armed or has a correction
+applied, or a global command switches audio sync on again, which gives the
+audio back to the route.
 
 The slot table and waveform peaks of a slot or of a sample's own audio can be
 queried by VIMS. Peaks are computed by a low priority worker thread and
