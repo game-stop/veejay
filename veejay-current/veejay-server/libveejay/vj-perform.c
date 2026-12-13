@@ -92,6 +92,7 @@
 #include <libveejay/vj-jack.h>
 #include <libveejay/vj-audio-sync.h>
 #include <libveejay/vj-audio-beat.h>
+#include <libveejay/vj-audio-dynamics.h>
 #ifndef VJ_AUDIO_BEAT_ACTION_BREAK_BEAT_AUTO_FX
 #define VJ_AUDIO_BEAT_ACTION_BREAK_BEAT_AUTO_FX 3
 #endif
@@ -1025,6 +1026,12 @@ static inline int vj_audio_mix_clamp_mode(int mode)
 #define VJ_AUDIO_MIX_ROUTE_SWITCH_GUARD_BLOCKS 1
 #endif
 
+/* -3 dB on the original + external blend between the end points of the
+   crossfade: the equal-power gains sum to at most sqrt(2), so the trimmed
+   sum never exceeds full scale and vj_audio_mix_sat never clips. Without
+   it the blend would be 3 dB louder and two hot sources would peak up to
+   3 dB over full scale, clipped here before the master dynamics
+   (vj-audio-dynamics.h) could shape them. */
 #ifndef VJ_AUDIO_MIX_HEADROOM_Q15
 #define VJ_AUDIO_MIX_HEADROOM_Q15 23170
 #endif
@@ -2188,93 +2195,6 @@ static inline int vj_perform_audio_source_transition_guard_consume_block(int fra
 
 
 
-#ifdef HAVE_JACK
-static int vj_perform_sample_external_audio_active(veejay_t *info)
-{
-    int source = SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL;
-    int profile = 0;
-    int mode = SAMPLE_AUDIO_SYNC_OFF;
-    long video_anchor = 0;
-    long wav_anchor_ms = 0;
-    int delta_frames = 0;
-    int confidence = 0;
-
-    if(!info->uc || info->uc->playback_mode != VJ_PLAYBACK_MODE_SAMPLE)
-        return 0;
-
-    if(info->uc->sample_id <= 0)
-        return 0;
-
-    if(!sample_get_audio_sync_profile(info->uc->sample_id,
-                                      &source,
-                                      &profile,
-                                      &mode,
-                                      &video_anchor,
-                                      &wav_anchor_ms,
-                                      &delta_frames,
-                                      &confidence))
-        return 0;
-
-    if(source == SAMPLE_AUDIO_SYNC_SOURCE_ORIGINAL || mode == SAMPLE_AUDIO_SYNC_OFF)
-        return 0;
-
-    if(source == SAMPLE_AUDIO_SYNC_SOURCE_JACK)
-        return 1;
-
-    if(source == SAMPLE_AUDIO_SYNC_SOURCE_SILENCE)
-        return 1;
-
-    return source == SAMPLE_AUDIO_SYNC_SOURCE_WAV && profile > 0;
-}
-#endif
-
-#ifdef HAVE_JACK
-static int vj_perform_sample_marker_loop_active(veejay_t *info, int *marker_start, int *marker_end)
-{
-    int start = 0;
-    int end = 0;
-
-    if(!info->uc || info->uc->playback_mode != VJ_PLAYBACK_MODE_SAMPLE)
-        return 0;
-
-    if(info->uc->sample_id <= 0)
-        return 0;
-
-    if(!sample_get_marker_range(info->uc->sample_id, &start, &end))
-        return 0;
-
-    if(marker_start)
-        *marker_start = start;
-    if(marker_end)
-        *marker_end = end;
-
-    return 1;
-}
-#endif
-
-#ifdef HAVE_JACK
-static void vj_perform_audio_handle_sample_loop_reset(veejay_t *info, long long target_frame)
-{
-    int marker_start = 0;
-    int marker_end = 0;
-
-    if(vj_perform_sample_marker_loop_active(info, &marker_start, &marker_end) &&
-       vj_perform_sample_external_audio_active(info))
-    {
-        vj_perform_audio_sync_sample_seek_rearm(info,
-                                                info->uc->sample_id,
-                                                (long)target_frame,
-                                                "marker-loop-reset");
-        veejay_msg(VEEJAY_MSG_DEBUG,
-                   "[AUDIO-SYNC][SAMPLE-SEEK] marker-loop sample=%d marker=%d..%d frame=%lld",
-                   info->uc->sample_id,
-                   marker_start,
-                   marker_end,
-                   target_frame);
-    }
-}
-#endif
-
 static inline int vj_perform_audio_source_transition_take_silence_bytes(int want_bytes)
 {
     int left = atomic_load_int(&vj_audio_source_transition_silence_bytes_);
@@ -2351,16 +2271,28 @@ static void vj_perform_audio_source_transition_apply_fade(uint8_t *source, int l
 
 
 /*
- * Output meter: every block that leaves the engine goes through
- * vj_perform_output_write(). The peak is the largest |sample| written since
- * the status line last took it, the clip count is the number of written
- * blocks with a sample at full scale. Both are taken before the master
- * gain, which bio2jack applies afterwards in the JACK callback.
+ * Output stage: every block that leaves the engine goes through
+ * vj_perform_output_write(), which applies the master volume and then the
+ * master dynamics (vj-audio-dynamics.h) before handing the block to JACK.
+ *
+ * Output meter, taken from the block as written, after the master volume
+ * and the dynamics: the peak is the largest |sample| written since the
+ * status line last took it, the clip count is the number of written blocks
+ * with a sample at full scale. With the soft clipper or the limiter and a
+ * ceiling below 0 dBFS nothing reaches full scale, so the count only grows
+ * in hard clip mode or with the ceiling at 0 dBFS. While JACK input
+ * passthrough replaces the engine's output, the device applies the master
+ * volume instead and the meter scales by it.
  */
 static volatile int vj_audio_output_peak_ = 0;
 static volatile long vj_audio_output_clip_blocks_ = 0;
 
-static void vj_perform_meter_output(const uint8_t *buf, int frames)
+#ifndef VJ_AUDIO_OUTPUT_STAGE_FRAMES
+#define VJ_AUDIO_OUTPUT_STAGE_FRAMES 8192
+#endif
+static int16_t vj_audio_output_stage_[VJ_AUDIO_OUTPUT_STAGE_FRAMES * 2];
+
+static void vj_perform_meter_output(const uint8_t *buf, int frames, int post_gain_pct)
 {
     int channels = vj_jack_get_output_channels();
     int frame_bytes = (int)vj_jack_get_bytes_per_frame();
@@ -2397,6 +2329,9 @@ static void vj_perform_meter_output(const uint8_t *buf, int frames)
         return;
     }
 
+    if(post_gain_pct < 100)
+        peak = (peak * post_gain_pct) / 100;
+
     {
         int old = __atomic_load_n(&vj_audio_output_peak_, __ATOMIC_RELAXED);
         while(peak > old &&
@@ -2420,12 +2355,50 @@ long vj_perform_audio_output_clip_blocks(void)
     return __atomic_load_n(&vj_audio_output_clip_blocks_, __ATOMIC_RELAXED);
 }
 
+/*
+ * JACK takes a block whole or not at all; a block it refused is offered
+ * again, so the dynamics state only advances once a block was written.
+ * Blocks longer than the stage are written in part; the caller writes the
+ * rest. The record tap takes the block as the engine made it, before the
+ * master volume and dynamics.
+ */
 static int vj_perform_output_write(veejay_t *info, uint8_t *buf, int len)
 {
-    int written = vj_jack_play(buf, len);
+    const int channels = vj_jack_get_output_channels();
+    const int frame_bytes = (int)vj_jack_get_bytes_per_frame();
+    /* input passthrough replaces what is written here: nothing to process */
+    const int stage = (buf != NULL && channels > 0 && channels <= 2 &&
+                       frame_bytes == channels * 2 && len >= frame_bytes &&
+                       !vj_jack_get_input_passthrough());
+    const int master = vj_jack_get_volume();
+    const int volume = vj_jack_engine_volume(stage);
+    uint8_t *out = buf;
+    int written;
+
+    if(!stage)
+        vj_audio_dyn_bypass();
+    else {
+        int frames = len / frame_bytes;
+        if(frames > VJ_AUDIO_OUTPUT_STAGE_FRAMES)
+            frames = VJ_AUDIO_OUTPUT_STAGE_FRAMES;
+        if(vj_audio_dyn_process_s16((const int16_t*)buf,
+                                    vj_audio_output_stage_,
+                                    frames,
+                                    channels,
+                                    vj_jack_get_client_samplerate(),
+                                    volume))
+        {
+            out = (uint8_t*)vj_audio_output_stage_;
+            len = frames * frame_bytes;
+        }
+    }
+
+    written = vj_jack_play(out, len);
 
     if(written > 0) {
-        vj_perform_meter_output(buf, written);
+        if(out != buf)
+            vj_audio_dyn_commit();
+        vj_perform_meter_output(out, written, (volume == 100) ? master : 100);
         vj_perform_record_output_audio_tap_write(info, buf, written);
     }
 
@@ -19007,9 +18980,6 @@ void vj_perform_inc_frame(veejay_t *info, int num)
     int edge_type = AUDIO_EDGE_NONE;
     int next_dir = cur_dir;
     int cycle_done = 0;
-#ifdef HAVE_JACK
-    int normal_loop_reset_edge = 0;
-#endif
 
     if (mode == VJ_PLAYBACK_MODE_SAMPLE && looptype == 3) {
         const int sample_id = info->uc->sample_id;
@@ -19111,10 +19081,6 @@ void vj_perform_inc_frame(veejay_t *info, int num)
                     next_dir = 1;
                     edge_type = AUDIO_EDGE_RESET;
                     cycle_done = 1;
-#ifdef HAVE_JACK
-                    if(mode == VJ_PLAYBACK_MODE_SAMPLE && cur_dir > 0)
-                        normal_loop_reset_edge = 1;
-#endif
                     break;
 
                 case 3:
@@ -19152,10 +19118,6 @@ void vj_perform_inc_frame(veejay_t *info, int num)
                     next_dir = -1;
                     edge_type = AUDIO_EDGE_JUMP;
                     cycle_done = 1;
-#ifdef HAVE_JACK
-                    if(mode == VJ_PLAYBACK_MODE_SAMPLE && cur_dir < 0)
-                        normal_loop_reset_edge = 1;
-#endif
                     break;
 
                 case 3:
@@ -19198,10 +19160,6 @@ void vj_perform_inc_frame(veejay_t *info, int num)
             veejay_transport_epoch_bump(info);
 
         vj_perform_initiate_edge_change_ex(info, edge_type, prev_dir, next_dir);
-#ifdef HAVE_JACK
-        if(normal_loop_reset_edge)
-            vj_perform_audio_handle_sample_loop_reset(info, next_frame);
-#endif
     }
 
     if (cycle_done)
@@ -19242,6 +19200,15 @@ void vj_perform_inc_frame(veejay_t *info, int num)
                                          transport_epoch_before);
 
     atomic_store_long_long(&settings->current_frame_num, next_frame);
+
+#ifdef HAVE_JACK
+    /* every edge of the sample loop re-seats a WAV route at the landing
+       frame (veejay_audio_sync_route_tick); after the frame is stored */
+    if (mode == VJ_PLAYBACK_MODE_SAMPLE &&
+        edge_type != AUDIO_EDGE_NONE &&
+        edge_type != AUDIO_EDGE_SILENCE)
+        atomic_add_fetch_old_int(&settings->audio_wav_reseat_seq, 1);
+#endif
 
     if (max_sfd > 1)
         atomic_store_int(&settings->audio_slice, 0);

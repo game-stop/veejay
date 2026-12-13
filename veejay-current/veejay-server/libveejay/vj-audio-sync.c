@@ -2160,6 +2160,9 @@ void vj_audio_sync_init(vj_audio_sync_shared_t *s, int input_channels)
     sync_store_i(&s->source, VJ_AUDIO_SYNC_SOURCE_JACK);
     sync_store_i(&s->target_mode, VJ_AUDIO_SYNC_TARGET_MANUAL);
     sync_store_i(&s->max_correction_pct, 4);
+    sync_store_i(&s->cue_hint_ms, -1);
+    sync_store_i(&s->cue_urgent_ms, -1);
+    s->stream_gen = -1;
     s->bridge_source_bpm_latched = 0.0;
     s->bridge_target_bpm_latched = 0.0;
     s->bridge_bpm_latch_valid = 0;
@@ -2181,6 +2184,14 @@ void vj_audio_sync_free(vj_audio_sync_shared_t *s)
         free(s->target_ring);
         s->target_ring = NULL;
     }
+    if(s->cue_buf) {
+        free(s->cue_buf);
+        s->cue_buf = NULL;
+    }
+    s->cue_buf_frames = 0;
+    s->cue_ready = 0;
+    s->seam_len = 0;
+    s->seam_pos = 0;
     s->target_ring_frames = 0;
     s->target_ring_write_frame = 0;
     s->target_write_frame_abs = 0;
@@ -2270,6 +2281,7 @@ static int sync_prepare_ring_locked(vj_audio_sync_shared_t *s,
     s->ring_frames = ring_frames;
     s->ring_write_frame = 0;
     s->write_frame_abs = 0;
+    s->stream_start_abs = 0;
     sync_wav_forget_audible_locked(s);
     s->analysis_read_frame = 0;
     s->beat_read_frame = 0;
@@ -2318,9 +2330,11 @@ static int sync_prepare_ring(vj_audio_sync_shared_t *s,
 
 /*
  * map_file_frame >= 0: the block comes from a WAV file and map_file_frame is
- * the file frame that follows its last frame. It is recorded with the ring
- * position under the same lock, so a ring frame can be traced back to the
- * WAV position it holds (see sync_wav_note_audible_locked).
+ * the unwrapped frame that follows its last frame. It is recorded with the
+ * ring position under the same lock, so a ring frame can be traced back to
+ * the WAV position it holds (see sync_wav_note_audible_locked).
+ * gen >= 0: the block was read by the reader of that stream generation; it
+ * is dropped when a seek has since put another stream into the ring.
  */
 static void sync_publish_audio_ex(vj_audio_sync_shared_t *s,
                                   const uint8_t *src,
@@ -2330,7 +2344,8 @@ static void sync_publish_audio_ex(vj_audio_sync_shared_t *s,
                                   int rate,
                                   long long map_file_frame,
                                   long long map_total_frames,
-                                  int map_loop)
+                                  int map_loop,
+                                  int gen)
 {
     int frame_bytes;
     int remaining;
@@ -2341,6 +2356,11 @@ static void sync_publish_audio_ex(vj_audio_sync_shared_t *s,
     /* prepare and copy under one lock: another publisher may otherwise
        resize the ring between the two */
     sync_lock(s);
+
+    if(gen >= 0 && gen != s->stream_gen) {
+        sync_unlock(s);
+        return;
+    }
 
     if(!sync_prepare_ring_locked(s, channels, bits, rate)) {
         sync_unlock(s);
@@ -2401,7 +2421,7 @@ static void sync_publish_audio(vj_audio_sync_shared_t *s,
                                int bits,
                                int rate)
 {
-    sync_publish_audio_ex(s, src, frames, channels, bits, rate, -1, 0, 0);
+    sync_publish_audio_ex(s, src, frames, channels, bits, rate, -1, 0, 0, -1);
 }
 
 /*
@@ -3149,6 +3169,8 @@ typedef struct
     long long data_bytes;
     long long data_pos;         /* byte offset into the data chunk */
     long long total_frames;
+    long long unwrapped_next;   /* frames from the file start to the next
+                                   frame read, counting on across a loop */
     int have_last_sample;
     int last_sample[2];
     int loop_fade_from[2];
@@ -3245,18 +3267,13 @@ static long sync_wav_start_ms_get(vj_audio_sync_shared_t *s)
     return s ? (long)sync_load_i(&s->wav_start_ms) : 0L;
 }
 
-static int sync_wav_seek_ms(sync_wav_t *w, long start_ms)
+static int sync_wav_seek_frame(sync_wav_t *w, long long start_frame)
 {
-    long long start_frame;
     long long offset;
 
     if(!w || !w->fp || w->sample_rate <= 0 || w->src_frame_bytes <= 0)
         return 0;
 
-    if(start_ms < 0)
-        start_ms = 0;
-
-    start_frame = ((long long)start_ms * (long long)w->sample_rate) / 1000LL;
     if(start_frame < 0)
         start_frame = 0;
     if(w->total_frames > 0 && start_frame >= w->total_frames)
@@ -3275,16 +3292,10 @@ static int sync_wav_seek_ms(sync_wav_t *w, long start_ms)
         return 0;
 
     w->data_pos = offset;
+    w->unwrapped_next = offset / (long long)w->src_frame_bytes;
     return 1;
 }
 
-/* file frame that the next sync_wav_read() starts with */
-static long long sync_wav_next_frame(const sync_wav_t *w)
-{
-    if(!w || w->src_frame_bytes <= 0)
-        return 0;
-    return w->data_pos / (long long)w->src_frame_bytes;
-}
 
 
 static void sync_wav_plain_lock_clear(vj_audio_sync_shared_t *s)
@@ -3463,6 +3474,7 @@ static int sync_wav_read(sync_wav_t *w, uint8_t *dst, int max_bytes, int loop)
 
         done += got;
         w->data_pos += (long long)got * (long long)w->src_frame_bytes;
+        w->unwrapped_next += got;
     }
 
     return done * w->frame_bytes;
@@ -3776,6 +3788,448 @@ static int sync_sample_at_locked(vj_audio_sync_shared_t *s,
     return sync_clip16((int)((double)a + ((double)b - (double)a) * frac));
 }
 
+/*
+ * WAV seeks inside the running stream.
+ *
+ * A seek (vj_audio_sync_wav_seek) names the WAV position the next output
+ * block of the monitor or bridge renderer starts at. The renderer serves it
+ * at the top of its next call, under the ring lock:
+ *
+ *  1. ring: the position is in the part of the ring the current stream
+ *     wrote; the read position moves there;
+ *  2. cue:  the sync thread has pre-read the position with a second reader;
+ *     the pre-read audio is copied into the ring at the read position, the
+ *     stream generation switches to the cue's and the sync thread continues
+ *     with that reader (sync_cue_splice_locked);
+ *  3. wait: neither holds it; the renderer asks the sync thread for a cue
+ *     there (cue_urgent_ms) and produces silence until it arrives, counting
+ *     the output frames meanwhile, so the WAV starts where it would have
+ *     been had the seek been served at once.
+ *
+ * In 1 and 2 the old position is rendered on past the seek point into the
+ * seam buffer and faded out while the new one fades in over
+ * VJ_AUDIO_SYNC_SEAM_MS, raised cosine gains that sum to one: the seam is
+ * never louder than the louder of the two, so it cannot clip. In 3 the old
+ * position fades out into the silence.
+ */
+#ifndef VJ_AUDIO_SYNC_SEAM_MS
+#define VJ_AUDIO_SYNC_SEAM_MS 8
+#endif
+
+#ifndef VJ_AUDIO_SYNC_CUE_PREROLL_MS
+#define VJ_AUDIO_SYNC_CUE_PREROLL_MS 250
+#endif
+
+enum {
+    SYNC_SEEK_NONE = 0,
+    SYNC_SEEK_DONE = 1,
+    SYNC_SEEK_WAIT = 2
+};
+
+void vj_audio_sync_wav_seek(vj_audio_sync_shared_t *s, long ms, int flags)
+{
+    if(!s)
+        return;
+    if(ms < 0)
+        ms = 0;
+    if(ms > 2147483647L)
+        ms = 2147483647L;
+    sync_store_i(&s->seek_req_ms, (int)ms);
+    sync_store_i(&s->seek_req_flags, flags);
+    atomic_add_fetch_old_int(&s->seek_req_seq, 1);
+}
+
+void vj_audio_sync_wav_cue(vj_audio_sync_shared_t *s, long ms)
+{
+    if(!s)
+        return;
+    if(ms < 0)
+        ms = -1;
+    if(ms > 2147483647L)
+        ms = 2147483647L;
+    if(sync_load_i(&s->cue_hint_ms) != (int)ms)
+        sync_store_i(&s->cue_hint_ms, (int)ms);
+}
+
+static inline int sync_seek_requested(vj_audio_sync_shared_t *s)
+{
+    return sync_load_i(&s->seek_req_seq) != s->seek_done_seq || s->seek_pending;
+}
+
+static int sync_seam_frames(int dst_rate)
+{
+    int n = (int)(((long long)dst_rate * VJ_AUDIO_SYNC_SEAM_MS) / 1000LL);
+    if(n < 16)
+        n = 16;
+    if(n > VJ_AUDIO_SYNC_SEAM_MAX_FRAMES)
+        n = VJ_AUDIO_SYNC_SEAM_MAX_FRAMES;
+    return n;
+}
+
+/* renders the old position on past the seek point into the seam buffer;
+   where the ring has no more of it, last_l/last_r is held and faded out */
+static void sync_seam_prepare_locked(vj_audio_sync_shared_t *s,
+                                     double old_pos,
+                                     int old_valid,
+                                     double ratio,
+                                     int dst_channels,
+                                     int dst_rate,
+                                     int last_l,
+                                     int last_r)
+{
+    const int n = sync_seam_frames(dst_rate);
+    long long oldest;
+    long long newest;
+    long long avail = 0;
+
+    if(s->ring && s->ring_frames > 0 && s->channels > 0 && ratio > 0.0) {
+        oldest = s->write_frame_abs - (long long)s->ring_frames;
+        if(oldest < s->stream_start_abs)
+            oldest = s->stream_start_abs;
+        if(oldest < 0)
+            oldest = 0;
+        newest = s->write_frame_abs - 2;
+        if(old_valid && old_pos >= (double)oldest && old_pos < (double)newest)
+            avail = (long long)(((double)newest - old_pos) / ratio);
+    }
+
+    for(int i = 0; i < n; i++) {
+        int l = last_l;
+        int r = last_r;
+
+        if(i < avail) {
+            double pos = old_pos + (double)i * ratio;
+            if(dst_channels == 1) {
+                l = sync_sample_at_locked(s, pos, 0, 1);
+                r = l;
+            } else {
+                l = sync_sample_at_locked(s, pos, 0, 2);
+                r = sync_sample_at_locked(s, pos, 1, 2);
+            }
+            last_l = l;
+            last_r = r;
+        }
+
+        s->seam_buf[i * 2] = (int16_t)l;
+        s->seam_buf[i * 2 + 1] = (int16_t)r;
+    }
+
+    s->seam_len = n;
+    s->seam_pos = 0;
+}
+
+static void sync_seam_mix_locked(vj_audio_sync_shared_t *s,
+                                 uint8_t *dst,
+                                 int dst_frames,
+                                 int dst_frame_bytes,
+                                 int dst_channels)
+{
+    for(int i = 0; i < dst_frames && s->seam_pos < s->seam_len; i++, s->seam_pos++) {
+        const double t = ((double)s->seam_pos + 0.5) / (double)s->seam_len;
+        const double gin = 0.5 - 0.5 * cos(t * M_PI);
+        const double gout = 1.0 - gin;
+        uint8_t *df = dst + ((size_t)i * (size_t)dst_frame_bytes);
+
+        for(int c = 0; c < dst_channels && c < 2; c++) {
+            int v = sync_read_sample(df + c * 2, 2);
+            double m = (double)v * gin + (double)s->seam_buf[s->seam_pos * 2 + c] * gout;
+            sync_write_sample(df + c * 2, 2, sync_clip16((int)lrint(m)));
+        }
+    }
+}
+
+/* ring frame of WAV frame `target` in the current stream, if it is there
+   with `need` frames after it */
+static int sync_seek_locate_ring_locked(vj_audio_sync_shared_t *s,
+                                        long long target,
+                                        double ref_pos,
+                                        long long need,
+                                        long long *ring_out)
+{
+    long long oldest;
+    long long lo;
+    long long hi;
+    long long total = s->wav_map_total_frames;
+    long long best = -1;
+    long long best_dist = 0;
+
+    if(!s->wav_map_valid || !s->ring || s->ring_frames <= 0)
+        return 0;
+
+    oldest = s->write_frame_abs - (long long)s->ring_frames;
+    if(oldest < 0)
+        oldest = 0;
+    lo = (oldest > s->stream_start_abs) ? oldest : s->stream_start_abs;
+    hi = s->write_frame_abs - 6 - need;
+    if(hi < lo)
+        return 0;
+
+    if(s->wav_map_loop && total > 0) {
+        long long u_ref = s->wav_map_file_frame - (s->wav_map_abs - (long long)floor(ref_pos));
+        long long k = (u_ref - target) / total;
+
+        for(long long kk = k - 1; kk <= k + 1; kk++) {
+            long long u = target + kk * total;
+            long long r = s->wav_map_abs - (s->wav_map_file_frame - u);
+            long long d = r - (long long)floor(ref_pos);
+
+            if(r < lo || r > hi)
+                continue;
+            if(d < 0)
+                d = -d;
+            if(best < 0 || d < best_dist) {
+                best = r;
+                best_dist = d;
+            }
+        }
+    }
+    else {
+        long long r = s->wav_map_abs - (s->wav_map_file_frame - target);
+        if(r >= lo && r <= hi)
+            best = r;
+    }
+
+    if(best < 0)
+        return 0;
+
+    *ring_out = best;
+    return 1;
+}
+
+/* copies the cue into the ring at the read position and makes it the
+   stream; returns the ring frame the cue starts at */
+static long long sync_cue_splice_locked(vj_audio_sync_shared_t *s,
+                                        double old_pos,
+                                        int old_valid)
+{
+    const int frame_bytes = s->bytes_per_frame;
+    long long oldest = s->write_frame_abs - (long long)s->ring_frames;
+    long long s0 = s->write_frame_abs;
+    int left = s->cue_frames;
+    const uint8_t *src = s->cue_buf;
+    long long pos;
+
+    if(oldest < 0)
+        oldest = 0;
+    if(old_valid && old_pos >= (double)oldest && old_pos <= (double)s->write_frame_abs)
+        s0 = (long long)floor(old_pos);
+
+    pos = s0;
+    while(left > 0) {
+        int ri = sync_ring_index(s, pos);
+        int room = s->ring_frames - ri;
+        int n = (left < room) ? left : room;
+
+        veejay_memcpy(s->ring + ((size_t)ri * (size_t)frame_bytes),
+                      src,
+                      (size_t)n * (size_t)frame_bytes);
+        src += (size_t)n * (size_t)frame_bytes;
+        pos += n;
+        left -= n;
+    }
+
+    s->write_frame_abs = s0 + s->cue_frames;
+    s->ring_write_frame = sync_ring_index(s, s->write_frame_abs);
+    s->stream_start_abs = s0;
+    s->stream_gen = s->cue_gen;
+
+    s->wav_map_abs = s->write_frame_abs;
+    s->wav_map_file_frame = s->cue_first + s->cue_frames;
+    s->wav_map_total_frames = s->cue_total_frames;
+    s->wav_map_loop = s->cue_loop;
+    s->wav_map_valid = 1;
+
+    if(s->analysis_read_frame > s->write_frame_abs)
+        s->analysis_read_frame = s->write_frame_abs;
+    if(s->beat_read_frame > s->write_frame_abs)
+        s->beat_read_frame = s->write_frame_abs;
+    if(s->record_read_frame > s->write_frame_abs)
+        s->record_read_frame = s->write_frame_abs;
+    if(s->monitor_read_pos > (double)s->write_frame_abs)
+        s->monitor_read_pos = (double)s->write_frame_abs;
+    if(s->bridge_read_pos > (double)s->write_frame_abs)
+        s->bridge_read_pos = (double)s->write_frame_abs;
+
+    s->cue_ready = 0;
+    sync_store_i(&s->open, s->cue_frames > 0 ? 1 : 0);
+    return s0;
+}
+
+/* WAV frame the pending seek asks for now, at the WAV's rate */
+static long long sync_seek_target_frame_locked(vj_audio_sync_shared_t *s, int rate)
+{
+    long long t = ((long long)s->seek_ms * (long long)rate) / 1000LL;
+
+    if(s->seek_dst_rate > 0 && s->seek_elapsed_dst > 0)
+        t += (s->seek_elapsed_dst * (long long)rate) / (long long)s->seek_dst_rate;
+    return t;
+}
+
+/*
+ * Serves a pending seek for a renderer whose read position is *read_pos.
+ * Returns SYNC_SEEK_NONE when there is none, SYNC_SEEK_DONE when *read_pos
+ * now points at the seek position, SYNC_SEEK_WAIT when the renderer must
+ * produce silence for this block.
+ */
+static int sync_seek_service_locked(vj_audio_sync_shared_t *s,
+                                    double *read_pos,
+                                    int *read_valid,
+                                    int dst_frames,
+                                    int dst_channels,
+                                    int dst_rate,
+                                    int last_l,
+                                    int last_r)
+{
+    const int seq = sync_load_i(&s->seek_req_seq);
+    int rate;
+    double ratio;
+    long long need;
+    long long target;
+    long long total;
+    int loop;
+    int old_valid;
+    long long ring_pos;
+
+    if(seq != s->seek_done_seq) {
+        s->seek_done_seq = seq;
+        s->seek_ms = sync_load_i(&s->seek_req_ms);
+        s->seek_flags = sync_load_i(&s->seek_req_flags);
+        s->seek_pending = 1;
+        s->seek_faded = 0;
+        s->seek_elapsed_dst = 0;
+        s->seek_dst_rate = dst_rate;
+    }
+
+    if(!s->seek_pending)
+        return SYNC_SEEK_NONE;
+
+    if(sync_load_i(&s->source) != VJ_AUDIO_SYNC_SOURCE_WAV_FILE) {
+        s->seek_pending = 0;
+        return SYNC_SEEK_NONE;
+    }
+
+    if(s->seek_dst_rate != dst_rate && s->seek_dst_rate > 0) {
+        s->seek_elapsed_dst = (s->seek_elapsed_dst * (long long)dst_rate) / (long long)s->seek_dst_rate;
+        s->seek_dst_rate = dst_rate;
+    }
+
+    old_valid = (*read_valid && !s->seek_faded);
+    rate = s->sample_rate;
+
+    if(s->ring && rate > 0 && s->bytes_per_frame > 0 && s->channels > 0) {
+        ratio = (double)rate / (double)dst_rate;
+        need = (long long)ceil((double)(dst_frames + sync_seam_frames(dst_rate)) * ratio) + 8;
+        target = sync_seek_target_frame_locked(s, rate);
+
+        if(s->wav_map_valid) {
+            total = s->wav_map_total_frames;
+            loop = s->wav_map_loop;
+        } else {
+            total = s->cue_total_frames;
+            loop = s->cue_loop;
+        }
+        if(loop && total > 0)
+            target %= total;
+
+        /* 1. already in the ring */
+        if(sync_seek_locate_ring_locked(s,
+                                        target,
+                                        *read_valid ? *read_pos : (double)s->write_frame_abs,
+                                        need,
+                                        &ring_pos))
+        {
+            sync_seam_prepare_locked(s, *read_pos, old_valid, ratio, dst_channels, dst_rate, last_l, last_r);
+            *read_pos = (double)ring_pos;
+            *read_valid = 1;
+            s->seek_pending = 0;
+            sync_store_i(&s->cue_urgent_ms, -1);
+            sync_add_l(&s->seeks_served, 1);
+            return SYNC_SEEK_DONE;
+        }
+
+        /* 2. pre-read by the cue */
+        if(s->cue_ready &&
+           s->cue_file_generation == sync_load_i(&s->file_generation) &&
+           s->cue_rate == rate &&
+           s->cue_channels == s->channels &&
+           s->cue_buf)
+        {
+            long long off = target - s->cue_first;
+
+            if(s->cue_loop && s->cue_total_frames > 0) {
+                off %= s->cue_total_frames;
+                if(off < 0)
+                    off += s->cue_total_frames;
+            }
+
+            /* a cue that runs into the end of a WAV that does not loop
+               serves any position from its start on: past its end the
+               WAV is over */
+            const int cue_to_end = (!s->cue_loop &&
+                                    s->cue_first + (long long)s->cue_frames >= s->cue_total_frames);
+
+            if(off >= 0 && (cue_to_end || off + need <= (long long)s->cue_frames))
+            {
+                long long s0;
+
+                if(off > (long long)s->cue_frames)
+                    off = s->cue_frames;
+
+                sync_seam_prepare_locked(s, *read_pos, old_valid, ratio, dst_channels, dst_rate, last_l, last_r);
+                s0 = sync_cue_splice_locked(s, *read_pos, *read_valid);
+                *read_pos = (double)(s0 + off);
+                *read_valid = 1;
+                s->seek_pending = 0;
+                sync_store_i(&s->cue_urgent_ms, -1);
+                sync_add_l(&s->seeks_served, 1);
+                return SYNC_SEEK_DONE;
+            }
+
+            /* the cue came too late for this seek: ask again from here */
+            if(!(s->seek_flags & VJ_AUDIO_SYNC_SEEK_FRESH) &&
+               s->cue_ms == sync_load_i(&s->cue_urgent_ms))
+                sync_store_i(&s->cue_urgent_ms, (int)((target * 1000LL) / (long long)rate));
+        }
+
+        /* 3. wait for the sync thread */
+        if(!(s->seek_flags & VJ_AUDIO_SYNC_SEEK_FRESH) &&
+           sync_load_i(&s->cue_urgent_ms) < 0)
+            sync_store_i(&s->cue_urgent_ms, (int)((target * 1000LL) / (long long)rate));
+    }
+    else if(!(s->seek_flags & VJ_AUDIO_SYNC_SEEK_FRESH) &&
+            sync_load_i(&s->cue_urgent_ms) < 0) {
+        sync_store_i(&s->cue_urgent_ms, s->seek_ms);
+    }
+
+    if(!s->seek_faded) {
+        sync_seam_prepare_locked(s,
+                                 *read_pos,
+                                 old_valid,
+                                 (rate > 0) ? (double)rate / (double)dst_rate : 1.0,
+                                 dst_channels,
+                                 dst_rate,
+                                 last_l,
+                                 last_r);
+        s->seek_faded = 1;
+        sync_add_l(&s->seeks_cold, 1);
+    }
+
+    s->seek_elapsed_dst += dst_frames;
+    return SYNC_SEEK_WAIT;
+}
+
+/* the block a renderer produces while a seek waits: the old position fades
+   out, then silence */
+static void sync_seek_wait_block_locked(vj_audio_sync_shared_t *s,
+                                        uint8_t *dst,
+                                        int dst_frames,
+                                        int dst_frame_bytes,
+                                        int dst_channels)
+{
+    veejay_memset(dst, 0, (size_t)dst_frames * (size_t)dst_frame_bytes);
+    sync_seam_mix_locked(s, dst, dst_frames, dst_frame_bytes, dst_channels);
+}
+
 static double sync_fold_bpm_near(double bpm, double ref)
 {
     if(bpm <= 0.0 || ref <= 0.0)
@@ -4006,7 +4460,8 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
         return 0;
 
     if(!sync_load_i(&s->enabled) ||
-       !sync_load_i(&s->open) ||
+       (!sync_load_i(&s->open) &&
+        !(sync_load_i(&s->source) == VJ_AUDIO_SYNC_SOURCE_WAV_FILE && sync_seek_requested(s))) ||
        sync_load_i(&s->mode) != VJ_AUDIO_SYNC_MODE_TEMPO_BRIDGE)
         return 0;
 
@@ -4030,6 +4485,25 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
         sync_store_i(&s->bridge_state, VJ_AUDIO_SYNC_BRIDGE_STATE_FALLBACK);
         sync_unlock(s);
         return 0;
+    }
+
+    if(sync_load_i(&s->source) == VJ_AUDIO_SYNC_SOURCE_WAV_FILE) {
+        int valid = s->bridge_read_valid;
+        int st = sync_seek_service_locked(s,
+                                          &s->bridge_read_pos,
+                                          &valid,
+                                          dst_frames,
+                                          dst_channels,
+                                          dst_sample_rate,
+                                          0,
+                                          0);
+        s->bridge_read_valid = valid;
+
+        if(st == SYNC_SEEK_WAIT) {
+            sync_seek_wait_block_locked(s, dst, dst_frames, dst_frame_bytes, dst_channels);
+            sync_unlock(s);
+            return dst_frames;
+        }
     }
 
     oldest = s->write_frame_abs - (long long)s->ring_frames;
@@ -4264,6 +4738,9 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
         read_pos += ratio;
     }
 
+    if(sync_load_i(&s->source) == VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
+        sync_seam_mix_locked(s, dst, dst_frames, dst_frame_bytes, dst_channels);
+
     s->bridge_read_pos = read_pos;
     s->bridge_ratio_smooth = ratio;
     s->bridge_last_correction = (rate_ratio > 0.0) ? (ratio / rate_ratio) : 1.0;
@@ -4279,6 +4756,79 @@ int vj_audio_sync_render_bridge_s16(vj_audio_sync_shared_t *s,
 #ifndef VJ_AUDIO_SYNC_MONITOR_LATENCY_MS
 #define VJ_AUDIO_SYNC_MONITOR_LATENCY_MS 70
 #endif
+
+/* WAV position a waiting seek stands for, as the audible position */
+static void sync_wav_note_seek_locked(vj_audio_sync_shared_t *s)
+{
+    long long ms = (long long)s->seek_ms;
+
+    if(s->seek_dst_rate > 0)
+        ms += (s->seek_elapsed_dst * 1000LL) / (long long)s->seek_dst_rate;
+    if(s->wav_map_valid && s->wav_map_loop && s->wav_map_total_frames > 0 && s->sample_rate > 0) {
+        long long len_ms = (s->wav_map_total_frames * 1000LL) / (long long)s->sample_rate;
+        if(len_ms > 0)
+            ms %= len_ms;
+    }
+    if(ms > 2147483647LL)
+        ms = 2147483647LL;
+    sync_store_i(&s->wav_audible_ms, (int)ms);
+    sync_store_l(&s->wav_audible_stamp_ms, sync_now_ms());
+}
+
+/* a WAV that does not loop ended: plays what is left in the ring at the
+   file's rate, then fades to silence */
+static void sync_render_wav_tail_locked(vj_audio_sync_shared_t *s,
+                                        uint8_t *dst,
+                                        int dst_frames,
+                                        int dst_frame_bytes,
+                                        int dst_channels,
+                                        int dst_rate,
+                                        long long newest)
+{
+    const double ratio = (double)s->sample_rate / (double)dst_rate;
+    double read_pos = s->monitor_read_pos;
+    int last_l = s->monitor_last_valid ? s->monitor_last_l : 0;
+    int last_r = s->monitor_last_valid ? s->monitor_last_r : 0;
+    int fade = 0;
+
+    sync_wav_note_audible_locked(s, read_pos);
+
+    for(int i = 0; i < dst_frames; i++) {
+        uint8_t *df = dst + ((size_t)i * (size_t)dst_frame_bytes);
+        int l;
+        int r;
+
+        if(read_pos < (double)newest) {
+            if(dst_channels == 1) {
+                l = sync_sample_at_locked(s, read_pos, 0, 1);
+                r = l;
+            } else {
+                l = sync_sample_at_locked(s, read_pos, 0, 2);
+                r = sync_sample_at_locked(s, read_pos, 1, 2);
+            }
+            last_l = l;
+            last_r = r;
+            read_pos += ratio;
+        }
+        else {
+            const int n = 64;
+            int k = (fade < n) ? (n - fade) : 0;
+            l = (last_l * k) / n;
+            r = (last_r * k) / n;
+            fade++;
+        }
+
+        sync_write_sample(df, 2, l);
+        if(dst_channels > 1)
+            sync_write_sample(df + 2, 2, r);
+        s->monitor_last_l = l;
+        s->monitor_last_r = r;
+    }
+
+    s->monitor_last_valid = 1;
+    s->monitor_read_pos = read_pos;
+    sync_seam_mix_locked(s, dst, dst_frames, dst_frame_bytes, dst_channels);
+}
 
 static int sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
                                            uint8_t *dst,
@@ -4303,15 +4853,21 @@ static int sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
     int old_last_l = 0;
     int old_last_r = 0;
     int have_old_last = 0;
+    int wav_source;
+    int wav_ended = 0;
 
     if(!s || !dst || dst_frames <= 0 || dst_frame_bytes <= 0 ||
        dst_channels <= 0 || dst_channels > 2 || dst_sample_rate <= 0)
         return 0;
 
+    wav_source = (sync_load_i(&s->source) == VJ_AUDIO_SYNC_SOURCE_WAV_FILE);
+
     {
         int mode = sync_load_i(&s->mode);
+        /* a WAV that ended plays out what is left in the ring and can be
+           sought back into */
         if(!sync_load_i(&s->enabled) ||
-           !sync_load_i(&s->open) ||
+           (!sync_load_i(&s->open) && !wav_source) ||
            (mode != VJ_AUDIO_SYNC_MODE_MONITOR &&
             mode != VJ_AUDIO_SYNC_MODE_MONITOR_TRICKPLAY &&
             mode != VJ_AUDIO_SYNC_MODE_TEMPO_BRIDGE &&
@@ -4319,10 +4875,48 @@ static int sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
             return 0;
     }
 
+    sync_store_l(&s->monitor_stamp_ms, sync_now_ms());
+
     if(!sync_try_lock_for_us(s, 3000)) {
         sync_add_l(&s->underruns, 1);
         sync_monitor_hold_last(s, dst, dst_frames, dst_frame_bytes, dst_channels);
         return dst_frames;
+    }
+
+    if(wav_source) {
+        int valid = s->monitor_read_valid;
+        int st = sync_seek_service_locked(s,
+                                          &s->monitor_read_pos,
+                                          &valid,
+                                          dst_frames,
+                                          dst_channels,
+                                          dst_sample_rate,
+                                          s->monitor_last_valid ? s->monitor_last_l : 0,
+                                          s->monitor_last_valid ? s->monitor_last_r : 0);
+        s->monitor_read_valid = valid;
+
+        if(st == SYNC_SEEK_WAIT) {
+            sync_seek_wait_block_locked(s, dst, dst_frames, dst_frame_bytes, dst_channels);
+            s->monitor_last_l = 0;
+            s->monitor_last_r = 0;
+            s->monitor_last_valid = 1;
+            if(s->sample_rate > 0)
+                sync_wav_note_seek_locked(s);
+            sync_unlock(s);
+            return dst_frames;
+        }
+
+        if(!sync_load_i(&s->open)) {
+            /* ended: nothing left to play once the read position reached
+               the end of the stream */
+            if(st != SYNC_SEEK_DONE &&
+               (!s->monitor_read_valid ||
+                s->monitor_read_pos >= (double)(s->write_frame_abs - 2))) {
+                sync_unlock(s);
+                return 0;
+            }
+            wav_ended = 1;
+        }
     }
 
     if(!s->ring || s->ring_frames <= 8 || s->channels <= 0 ||
@@ -4359,8 +4953,15 @@ static int sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
     oldest = s->write_frame_abs - (long long)s->ring_frames;
     if(oldest < 0)
         oldest = 0;
+    if(wav_source && oldest < s->stream_start_abs)
+        oldest = s->stream_start_abs;
 
     newest = s->write_frame_abs - 2;
+    if(wav_ended) {
+        sync_render_wav_tail_locked(s, dst, dst_frames, dst_frame_bytes, dst_channels, dst_sample_rate, newest);
+        sync_unlock(s);
+        return dst_frames;
+    }
     if(newest <= oldest + 4) {
         sync_add_l(&s->underruns, 1);
         sync_monitor_hold_last(s, dst, dst_frames, dst_frame_bytes, dst_channels);
@@ -4389,10 +4990,15 @@ static int sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
             latency_frames = 64;
         if(latency_frames > (long long)s->ring_frames / 2)
             latency_frames = (long long)s->ring_frames / 2;
+
+        sync_store_i(&s->monitor_want_lead, (int)(latency_frames + block_src_frames));
     }
 
-    if(force_retarget || !s->monitor_read_valid) {
+    if(force_retarget || !s->monitor_read_valid ||
+       (wav_source && s->monitor_read_pos < (double)oldest)) {
         s->monitor_read_pos = (double)(s->write_frame_abs - latency_frames);
+        if(s->monitor_read_pos < (double)oldest)
+            s->monitor_read_pos = (double)oldest;
         s->monitor_read_valid = 1;
     }
 
@@ -4431,7 +5037,10 @@ static int sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
             s->monitor_resyncs++;
             sync_add_l(&s->underruns, 1);
         }
-        else {
+        else if(!wav_source) {
+            /* a live input runs on its own clock: follow it. A WAV is
+               read ahead of this position by the sync thread and plays
+               at its exact rate. */
             double err = target - read_pos;
             double pull = err / ((double)latency_frames * 12.0);
             if(pull > 0.0025)
@@ -4478,6 +5087,8 @@ static int sync_render_monitor_s16_latency(vj_audio_sync_shared_t *s,
     }
 
     s->monitor_read_pos = read_pos;
+    if(wav_source)
+        sync_seam_mix_locked(s, dst, dst_frames, dst_frame_bytes, dst_channels);
     sync_unlock(s);
     return dst_frames;
 }
@@ -4530,6 +5141,95 @@ void vj_audio_sync_reset_monitor_transport(vj_audio_sync_shared_t *s)
 }
 
 
+/*
+ * Sync thread: opens the cue reader at want_ms and pre-reads
+ * VJ_AUDIO_SYNC_CUE_PREROLL_MS of it into s->cue_buf. The renderers only
+ * touch the cue buffer under the lock while cue_ready is set; it is cleared
+ * before the buffer is written.
+ */
+static int sync_cue_prepare(vj_audio_sync_shared_t *s,
+                            sync_wav_t *cue,
+                            int want_ms,
+                            int file_gen,
+                            int gen)
+{
+    char path[VJ_AUDIO_SYNC_PATH_MAX];
+    char reason[160];
+    long long start_frame;
+    int loop = sync_load_i(&s->wav_loop);
+    int frames = 0;
+    int preroll;
+
+    sync_lock(s);
+    s->cue_ready = 0;
+    strncpy(path, s->wav_path, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    sync_unlock(s);
+
+    if(!sync_wav_open(cue, path, reason, sizeof(reason)))
+        return 0;
+
+    if(cue->sample_rate <= 0 || cue->frame_bytes <= 0) {
+        sync_wav_close(cue);
+        return 0;
+    }
+
+    start_frame = ((long long)want_ms * (long long)cue->sample_rate) / 1000LL;
+    if(loop && cue->total_frames > 0)
+        start_frame %= cue->total_frames;
+
+    preroll = (int)(((long long)cue->sample_rate * VJ_AUDIO_SYNC_CUE_PREROLL_MS) / 1000LL);
+    if(preroll < 1024)
+        preroll = 1024;
+
+    if(s->cue_buf_frames < preroll || !s->cue_buf) {
+        /* cue_ready is 0: no renderer reads the buffer */
+        uint8_t *nb = (uint8_t*)vj_malloc((size_t)preroll * (size_t)cue->frame_bytes);
+        if(!nb) {
+            sync_wav_close(cue);
+            return 0;
+        }
+        sync_lock(s);
+        if(s->cue_buf)
+            free(s->cue_buf);
+        s->cue_buf = nb;
+        s->cue_buf_frames = preroll;
+        sync_unlock(s);
+    }
+
+    if(!loop && cue->total_frames > 0 && start_frame >= cue->total_frames) {
+        /* past the end of the WAV: an empty cue, the WAV is over there */
+        cue->unwrapped_next = start_frame;
+        frames = 0;
+    }
+    else {
+        if(!sync_wav_seek_frame(cue, start_frame)) {
+            sync_wav_close(cue);
+            return 0;
+        }
+        frames = sync_wav_read(cue, s->cue_buf, preroll * cue->frame_bytes, loop) / cue->frame_bytes;
+    }
+
+    sync_lock(s);
+    if(sync_load_i(&s->file_generation) != file_gen) {
+        sync_unlock(s);
+        sync_wav_close(cue);
+        return 0;
+    }
+    s->cue_first = cue->unwrapped_next - frames;
+    s->cue_frames = frames;
+    s->cue_total_frames = cue->total_frames;
+    s->cue_loop = loop ? 1 : 0;
+    s->cue_rate = cue->sample_rate;
+    s->cue_channels = cue->channels;
+    s->cue_gen = gen;
+    s->cue_file_generation = file_gen;
+    s->cue_ms = want_ms;
+    s->cue_ready = 1;
+    sync_unlock(s);
+    return 1;
+}
+
 void *vj_audio_sync_thread(void *arg)
 {
     vj_audio_sync_shared_t *s = (vj_audio_sync_shared_t*)arg;
@@ -4544,8 +5244,14 @@ void *vj_audio_sync_thread(void *arg)
     long long wav_limit_frames = 0;
     long long wav_read_frames_total = 0;
     sync_wav_t wav;
+    sync_wav_t cue_wav;
+    int gen_counter = 0;
+    int main_gen = -1;
+    int cue_reader_gen = -1;
+    int cue_prepared_ms = -1;
 
     memset(&wav, 0, sizeof(wav));
+    memset(&cue_wav, 0, sizeof(cue_wav));
 
     if(!s)
         return NULL;
@@ -4567,6 +5273,7 @@ void *vj_audio_sync_thread(void *arg)
         int frame_bytes = 0;
         int target_frames;
         int target_bytes;
+        int wav_demand_fill = 0;
 
         if(sync_load_i(&s->enabled)) {
             int tq_ch = 0, tq_bits = 0, tq_rate = 0, tq_frame_bytes = 0;
@@ -4624,11 +5331,18 @@ void *vj_audio_sync_thread(void *arg)
             sync_store_i(&s->bridge_state, VJ_AUDIO_SYNC_BRIDGE_STATE_WAIT_SOURCE);
             s->write_frame_abs = 0;
             s->ring_write_frame = 0;
+            s->stream_start_abs = 0;
+            s->stream_gen = -1;
+            s->cue_ready = 0;
             sync_wav_forget_audible_locked(s);
             sync_clear_clock(s);
             sync_clear_target_queue_locked(s);
             sync_unlock(s);
             sync_wav_close(&wav);
+            sync_wav_close(&cue_wav);
+            main_gen = -1;
+            cue_reader_gen = -1;
+            cue_prepared_ms = -1;
             wav_limit_frames = 0;
             wav_read_frames_total = 0;
             last_wav_limit_ms = 0;
@@ -4705,6 +5419,7 @@ void *vj_audio_sync_thread(void *arg)
                 char path[VJ_AUDIO_SYNC_PATH_MAX];
                 char reason[160];
                 char format_name[64];
+                int seek_ok;
                 sync_lock(s);
                 strncpy(path, s->wav_path, sizeof(path) - 1);
                 path[sizeof(path) - 1] = '\0';
@@ -4720,7 +5435,13 @@ void *vj_audio_sync_thread(void *arg)
                     sync_sleep_us(1000000);
                     continue;
                 }
-                if(!sync_wav_seek_ms(&wav, sync_wav_start_ms_get(s))) {
+                {
+                    long long start_frame = ((long long)sync_wav_start_ms_get(s) * (long long)wav.sample_rate) / 1000LL;
+                    if(sync_load_i(&s->wav_loop) && wav.total_frames > 0)
+                        start_frame %= wav.total_frames;
+                    seek_ok = sync_wav_seek_frame(&wav, start_frame);
+                }
+                if(!seek_ok) {
                     veejay_msg(VEEJAY_MSG_WARNING,
                                "[AUDIO-SYNC] unable to seek WAV source '%s' to %ldms",
                                path,
@@ -4734,6 +5455,15 @@ void *vj_audio_sync_thread(void *arg)
                 last_wav_limit_ms = sync_wav_limit_get(s);
                 wav_limit_frames = 0;
                 wav_read_frames_total = 0;
+                main_gen = ++gen_counter;
+                sync_wav_close(&cue_wav);
+                cue_reader_gen = -1;
+                cue_prepared_ms = -1;
+                sync_lock(s);
+                s->stream_gen = main_gen;
+                s->stream_start_abs = s->write_frame_abs;
+                s->cue_ready = 0;
+                sync_unlock(s);
                 if(last_wav_limit_ms > 0 && wav.sample_rate > 0)
                     wav_limit_frames = ((long long)wav.sample_rate * (long long)last_wav_limit_ms) / 1000LL;
                 if(!sync_prepare_ring(s, wav.channels, wav.bits, wav.sample_rate)) {
@@ -4750,6 +5480,51 @@ void *vj_audio_sync_thread(void *arg)
                            path,
                            vj_audio_wav_format_name(&wav.info, format_name, sizeof(format_name)),
                            sync_wav_start_ms_get(s));
+            }
+
+            /* a renderer spliced the cue in: its reader is the stream now */
+            {
+                int sg;
+                sync_lock(s);
+                sg = s->stream_gen;
+                sync_unlock(s);
+                if(cue_wav.fp && sg == cue_reader_gen && sg != main_gen) {
+                    sync_wav_close(&wav);
+                    wav = cue_wav;
+                    memset(&cue_wav, 0, sizeof(cue_wav));
+                    main_gen = sg;
+                    cue_reader_gen = -1;
+                    cue_prepared_ms = -1;
+                    wav_limit_frames = 0;
+                    wav_read_frames_total = 0;
+                }
+            }
+
+            /* keep the cue at the position the next seek will ask for */
+            {
+                int want = sync_load_i(&s->cue_urgent_ms);
+                if(want < 0)
+                    want = sync_load_i(&s->cue_hint_ms);
+
+                if(want >= 0 && (want != cue_prepared_ms || !cue_wav.fp)) {
+                    int g = ++gen_counter;
+                    if(sync_cue_prepare(s, &cue_wav, want, gen, g)) {
+                        cue_reader_gen = g;
+                        cue_prepared_ms = want;
+                    }
+                    else {
+                        cue_reader_gen = -1;
+                        cue_prepared_ms = want;
+                    }
+                }
+                else if(want < 0 && cue_wav.fp) {
+                    sync_lock(s);
+                    s->cue_ready = 0;
+                    sync_unlock(s);
+                    sync_wav_close(&cue_wav);
+                    cue_reader_gen = -1;
+                    cue_prepared_ms = -1;
+                }
             }
 
             ch = wav.channels;
@@ -4787,17 +5562,50 @@ void *vj_audio_sync_thread(void *arg)
                     target_bytes = (int)(remaining_frames * (long long)frame_bytes);
             }
 
+            /* while the monitor renderer plays the WAV, keep the ring the
+               lead it asks for ahead of its read position: the WAV is
+               clocked by the output. Otherwise pace by the wall clock. */
+            {
+                long stamp = sync_load_l(&s->monitor_stamp_ms);
+                wav_demand_fill = (stamp > 0 && (sync_now_ms() - stamp) <= 250);
+            }
+
+            if(wav_demand_fill) {
+                long long lead;
+                long long want_lead = sync_load_i(&s->monitor_want_lead);
+
+                if(want_lead <= 0)
+                    want_lead = rate / 10;
+
+                sync_lock(s);
+                if(sync_seek_requested(s)) {
+                    /* a seek waits for this stream to reach its position */
+                    lead = s->write_frame_abs - s->stream_start_abs;
+                    want_lead = (long long)s->ring_frames / 2;
+                }
+                else if(s->monitor_read_valid && s->monitor_read_pos >= (double)s->stream_start_abs)
+                    lead = s->write_frame_abs - (long long)floor(s->monitor_read_pos);
+                else
+                    lead = s->write_frame_abs - s->stream_start_abs;
+                sync_unlock(s);
+
+                if(lead >= want_lead + target_frames) {
+                    sync_sleep_us(2000);
+                    continue;
+                }
+            }
+
             got = sync_wav_read(&wav, buffer, target_bytes, sync_load_i(&s->wav_loop));
             if(got <= 0) {
                 sync_store_i(&s->open, 0);
-                sync_sleep_us(20000);
+                sync_sleep_us(5000);
                 continue;
             }
 
             if(frame_bytes > 0)
                 wav_read_frames_total += got / frame_bytes;
 
-            if(rate > 0 && frame_bytes > 0)
+            if(!wav_demand_fill && rate > 0 && frame_bytes > 0)
                 sync_sleep_us(((long long)(got / frame_bytes) * 1000000LL) / rate);
         }
         else if(source == VJ_AUDIO_SYNC_SOURCE_PUSH) {
@@ -4814,9 +5622,10 @@ void *vj_audio_sync_thread(void *arg)
             int frames = got / frame_bytes;
             if(source == VJ_AUDIO_SYNC_SOURCE_WAV_FILE)
                 sync_publish_audio_ex(s, buffer, frames, ch, bits, rate,
-                                      sync_wav_next_frame(&wav),
+                                      wav.unwrapped_next,
                                       wav.total_frames,
-                                      sync_load_i(&s->wav_loop));
+                                      sync_load_i(&s->wav_loop),
+                                      main_gen);
             else
                 sync_publish_audio(s, buffer, frames, ch, bits, rate);
             sync_update_clock_from_block(s, buffer, frames, frame_bytes, ch, bits, rate);
@@ -4831,6 +5640,7 @@ void *vj_audio_sync_thread(void *arg)
     }
 
     sync_wav_close(&wav);
+    sync_wav_close(&cue_wav);
     if(buffer)
         free(buffer);
     if(target_buffer)
@@ -5159,6 +5969,12 @@ int vj_audio_sync_set_source_wav_limited_at(vj_audio_sync_shared_t *s,
     sync_store_i(&s->source, VJ_AUDIO_SYNC_SOURCE_WAV_FILE);
     sync_store_i(&s->file_generation, sync_load_i(&s->file_generation) + 1);
     sync_store_i(&s->reset_seq, sync_load_i(&s->reset_seq) + 1);
+    /* blocks the old reader still publishes are dropped */
+    s->stream_gen = -1;
+    s->cue_ready = 0;
+    s->seam_len = 0;
+    s->seam_pos = 0;
+    sync_store_i(&s->cue_urgent_ms, -1);
 
     s->analysis_read_frame = 0;
     s->beat_read_frame = 0;
@@ -5187,6 +6003,11 @@ void vj_audio_sync_wav_restart(vj_audio_sync_shared_t *s)
     sync_lock(s);
     sync_store_i(&s->file_generation, sync_load_i(&s->file_generation) + 1);
     sync_store_i(&s->reset_seq, sync_load_i(&s->reset_seq) + 1);
+    s->stream_gen = -1;
+    s->cue_ready = 0;
+    s->seam_len = 0;
+    s->seam_pos = 0;
+    sync_store_i(&s->cue_urgent_ms, -1);
     s->analysis_read_frame = 0;
     s->beat_read_frame = 0;
     s->record_read_frame = 0;

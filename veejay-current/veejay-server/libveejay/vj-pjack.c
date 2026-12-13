@@ -27,6 +27,7 @@
 #include <veejaycore/vj-msg.h>
 #include <veejaycore/atomic.h>
 #include "vj-jack.h"
+#include <libveejay/vj-audio-dynamics.h>
 
 #include <time.h>
 #include <pthread.h>
@@ -116,6 +117,14 @@ static volatile int driver_output_channels = 0;
    survives a reopen of the JACK output and can be reported in status */
 static volatile int master_volume = 100;
 
+/* The engine applies the master volume to the blocks it writes, ahead of
+   the master dynamics (vj_jack_engine_volume). bio2jack applies the gain
+   set on the device in its process callback; that stays at 100 except
+   while input passthrough replaces the engine's blocks, or the engine
+   cannot process the output format: then the device applies the master
+   volume. -1: not set since the device opened. */
+static volatile int device_volume = -1;
+
 /* device id when open, -1 otherwise */
 static inline int _vj_jack_dev(void)
 {
@@ -157,6 +166,7 @@ static void _vj_jack_clear_open_state(void)
     atomic_store_int(&driver, -1);
     atomic_store_int(&driver_input_channels, 0);
     atomic_store_int(&driver_output_channels, 0);
+    atomic_store_int(&device_volume, -1);
 }
 
 static void _vj_jack_set_open_state(int dev, int input_channels, int output_channels)
@@ -278,8 +288,10 @@ static int _vj_jack_start_ex(int bytes_per_frame,
         return 0;
     }
 
-    if(output_channels > 0)
-        JACK_SetAllVolume(dev, (unsigned int)atomic_load_int(&master_volume));
+    if(output_channels > 0) {
+        JACK_SetAllVolume(dev, 100);
+        atomic_store_int(&device_volume, 100);
+    }
 
     _vj_jack_set_open_state(dev, input_channels, output_channels);
     return 1;
@@ -630,7 +642,34 @@ int vj_jack_set_volume(int volume)
     dev = _vj_jack_out_dev();
     if(dev < 0)
         return 0;
-    return JACK_SetAllVolume(dev, (unsigned int)volume) == 0 ? 1 : 0;
+
+    /* the engine picks the new volume up with its next block */
+    if(atomic_load_int(&device_volume) == 100)
+        return 1;
+    if(JACK_SetAllVolume(dev, (unsigned int)volume) != 0)
+        return 0;
+    atomic_store_int(&device_volume, volume);
+    return 1;
+}
+
+int vj_jack_engine_volume(int engine_can_apply)
+{
+    const int dev = _vj_jack_out_dev();
+    const int master = atomic_load_int(&master_volume);
+    int engine_applies;
+    int want;
+
+    if(dev < 0)
+        return master;
+
+    engine_applies = engine_can_apply && !JACK_GetInputPassthrough(dev);
+    want = engine_applies ? 100 : master;
+
+    if(atomic_load_int(&device_volume) != want &&
+       JACK_SetAllVolume(dev, (unsigned int)want) == 0)
+        atomic_store_int(&device_volume, want);
+
+    return engine_applies ? master : 100;
 }
 
 int vj_jack_get_volume(void)
@@ -856,7 +895,8 @@ double vj_jack_get_total_latency(void)
     int dev = _vj_jack_out_dev();
     if(dev < 0)
         return 0.0;
-    return JACK_GetTotalLatency(dev);
+    /* plus the master limiter's look-ahead */
+    return JACK_GetTotalLatency(dev) + vj_audio_dyn_latency_s();
 }
 
 void vj_jack_set_input_passthrough(int enabled)

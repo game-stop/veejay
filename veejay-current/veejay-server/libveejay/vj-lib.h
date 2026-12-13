@@ -63,6 +63,30 @@ typedef struct {
     char path[4096];
 } vj_audio_sync_wav_profile_t;
 
+/* the audio sync engine as the global audio commands left it, restored
+   when a sample route that borrowed the engine stops applying */
+typedef struct {
+    int valid;
+    int enabled;
+    int mode;
+    int source;
+    int target_mode;
+    int channels;
+    int loop;
+    long wav_ms;        /* WAV position at stamp_ms */
+    long stamp_ms;
+    char path[4096];
+} vj_audio_sync_default_t;
+
+/* per output block state of the WAV route, audio producer thread only */
+typedef struct {
+    int sample_id;
+    int audible;
+    int reseat_seq;
+    int arm_seq;
+    long reclaim_ms;
+} vj_audio_sync_route_state_t;
+
 #define AUDIO_MODE_SILENCE_FILL 0
 #define AUDIO_MODE_CONTENT 1
 
@@ -464,6 +488,16 @@ typedef struct {
     int audio_sync_sample_bound_source;
     int audio_sync_sample_bound_profile;
     int audio_sync_sample_bound_mode;
+    vj_audio_sync_default_t audio_sync_default;
+    vj_audio_sync_route_state_t audio_sync_route;
+    /* bumped by every edge or seek of the sample transport and by every
+       arm of a WAV route; the producer re-seats the WAV on a change */
+    volatile int audio_wav_reseat_seq;
+    volatile int audio_wav_arm_seq;
+    /* 1 while the bound WAV route is what the output plays */
+    volatile int audio_wav_route_audible;
+    /* the frame of the output block rendered last */
+    volatile long long audio_wav_route_frame;
 #endif
 	vj_audio_beat_shared_t audio_beat;
 	vj_scene_detect_t scene_detect;

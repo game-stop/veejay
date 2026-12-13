@@ -141,6 +141,7 @@ void vj_event_audio_beat_monitor_latency(void *ptr, const char format[], va_list
 void vj_event_audio_beat_fx_param(void *ptr, const char format[], va_list ap);
 void vj_event_audio_mix_mode(void *ptr, const char format[], va_list ap);
 void vj_event_audio_mix_crossfade(void *ptr, const char format[], va_list ap);
+void vj_event_audio_master_dynamics(void *ptr, const char format[], va_list ap);
 void vj_event_play_sync_start(void *ptr, const char format[], va_list ap);
 void vj_event_multitrack_transition_take(void *ptr, const char format[], va_list ap);
 void vj_event_play_sync_adjust(void *ptr, const char format[], va_list ap);
@@ -2971,6 +2972,21 @@ index_map_[VIMS_AUDIO_SYNC_STATUS] = _new_event(
 				VIMS_ALLOW_ANY,
 				"Crossfade 0=original, 50=equal-power blend, 100=external provider",
 				0,
+				NULL );
+
+	index_map_[VIMS_AUDIO_MASTER_DYNAMICS]	=	_new_event(
+				"%d %d %d",
+				VIMS_AUDIO_MASTER_DYNAMICS,
+				"Set the master dynamics of the audio output (after the master volume)",
+				vj_event_audio_master_dynamics,
+				3,
+				VIMS_ALLOW_ANY,
+				"Mode: 0=hard clip at full scale, 1=soft clip, 2=soft clip and look-ahead limiter (3 ms latency)",
+				1,
+				"Ceiling in 0.1 dBFS (-120..0)",
+				-10,
+				"Limiter release in ms (10..2000)",
+				120,
 				NULL );
 
 	index_map_[VIMS_AUDIO_BEAT_STATE]		=	_new_event(

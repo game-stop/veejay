@@ -451,26 +451,95 @@ the file, into a later switch frame) and clears it, so the mapping holds in
 every mode. In other modes the stored correction is not applied, and applying
 the lock leaves the sample unchanged.
 
+Frame F of the sample plays the WAV at the WAV anchor plus the time from the
+switch frame to F at the sample's frame rate. The WAV streams forward at its
+own rate from where it was put and is put back on this mapping, re-seated,
+at every jump of the sample transport: at every loop edge (a normal loop
+wrapping forward or in reverse, a marker loop, a ping-pong bounce, a random
+loop jump) the output block of the frame the loop lands on starts at that
+frame's WAV position, and so does the block after a seek (set frame, skip, go
+to start or end, restarting or selecting the sample, editing the route or its
+anchors). Frame repeat does not move the frame and re-seats nothing. Between
+jumps the WAV runs at its own rate: at speed 1 it stays on the mapping; at
+other speeds, in reverse and with frame repeat, clean monitor and track align
+let it run on and it drifts until the next jump, while trick-play monitor
+reshapes the stream with the transport. Track align corrections that move the
+picture do not re-seat the WAV. Before the switch frame the sample plays its
+own audio and the WAV waits at the switch frame's position.
+
+A re-seat is served from audio already read or from a position the reader
+prepared ahead of time (the loop start, or the loop end in reverse), so a loop
+wraps on the sample; the old position fades out over 8 ms while the new one
+fades in. A jump the reader could not prepare (a random loop, a seek) waits
+for the disk and is silent for that time, then starts where the WAV would
+have been. The loop flag of the slot only decides what happens at the end of
+the WAV file: with it the WAV wraps to its start, without it the WAV ends and
+is silent until the next re-seat.
+
+A sample route is in force only while its sample plays. Selecting another
+sample, a stream or plain mode (by VIMS, the sequencer, a sequence pattern or
+a multitrack program change) hands the audio back to the global default: the
+audio sync settings the global audio sync commands (status, mode, JACK
+source, WAV source) last made. A global WAV resumes where it would have been
+had it played on. Without a global source each sample plays its own audio. A
+sample with a route of its own takes the audio over again when selected, and
+reclaims it when a global audio sync command changes it while the sample
+plays.
+
 The slot table and waveform peaks of a slot or of a sample's own audio can be
 queried by VIMS. Peaks are computed by a low priority worker thread and
 cached; a request that is not ready yet answers pending and is asked again.
 Peaks of a sample use the frame numbers of the sample start and end points.
 
-.SS Master volume and output status
+.SS Master volume, master dynamics and output status
 
-The JACK volume is the master volume. It is applied to the final JACK output,
-so it covers original audio, generated silence, monitor passthrough, tempo
-bridge, track align, WAV playback and transition audio. It can be set while
-audio playback is not running and applies when the JACK output opens.
+The JACK volume is the master volume. It is applied to the final output, so it
+covers original audio, generated silence, tempo bridge, track align, WAV
+playback and transition audio, ahead of the master dynamics. While monitor
+passthrough sends the JACK input straight to the output, JACK applies it to
+the passthrough instead. It can be set while audio playback is not running and
+applies when the JACK output opens.
+
+The master dynamics are the last stage of the output, after the master
+volume. VIMS_AUDIO_MASTER_DYNAMICS (284) takes a mode, a ceiling in 0.1 dBFS
+(-120..0) and a limiter release in milliseconds (10..2000); values outside
+the ranges are clamped. The modes are:
+.RS
+.IP 0 3
+Hard clip at full scale: samples past full scale are clipped.
+.IP 1 3
+Soft clip (the default): below a knee 2 dB under the ceiling the signal is
+unchanged; above it peaks bend smoothly towards the ceiling, which they never
+reach. No latency.
+.IP 2 3
+Soft clip and look-ahead limiter: a soft clipper rounds peaks off above the
+ceiling, then a peak limiter with 3 ms look-ahead, linked over both channels,
+brings what remains down to the ceiling. No sample leaves above the ceiling;
+the gain falls ahead of a peak and recovers with the release time. The
+look-ahead delays the output by 3 ms; the video clock, the beat detector's
+heard latency and track align account for it.
+.RE
+
+The defaults are soft clip, a ceiling of -1.0 dBFS and a release of 120 ms.
+Changes of the ceiling and the master volume are ramped, and a mode change
+crossfades over 20 ms. The settings are not saved. With original plus external
+audio mixed, the mixer keeps the blend 3 dB below full scale between the end
+points of the crossfade, so the sum never exceeds full scale ahead of the
+dynamics. While monitor passthrough sends the JACK input straight to the
+output, the master dynamics do not apply to it.
 
 The status line reports, in tokens 185 to 191: the position in milliseconds of
 the WAV that is audible (-1 when none plays), the drift in milliseconds of that
-position from the position the playing sample's anchors expect (positive when
-the audio is ahead of the picture, 0 when no anchor applies), the output peak
-since the previous status line in permille of full scale after the master
-volume, the number of output blocks that contained a sample at full scale,
+position from the position the anchors of the playing sample give for the
+frame of that output block (positive when the audio is ahead of the picture,
+0 when no anchor applies), the output peak since the previous status line in
+permille of full scale after the master volume and the master dynamics, the
+number of output blocks that left the master dynamics with a sample at full
+scale (with soft clip or the limiter and a ceiling below 0 dBFS none does),
 the number of output xruns and underruns, the master volume (0..100), and a
-bit mask of the WAV profile slots in use (bit 0 is slot 1).
+bit mask of the WAV profile slots in use (bit 0 is slot 1). Tokens 192 to 195
+report the master dynamics mode, ceiling and release, and the largest gain
+reduction since the previous status line in 0.1 dB.
 
 .SS JACK beat detector and beat-driven FX
 
