@@ -58,6 +58,7 @@
 #include <string.h>
 #include <cairo.h>
 #include <veejaycore/vj-msg.h>
+#include "common.h"
 #include "gtktimeselection.h"
 #include "utils-gtk.h"
 
@@ -1639,7 +1640,7 @@ void timeline_set_audio_lane_loop(GtkWidget *widget, gboolean loop)
   TimelineSelection *te = TIMELINE_SELECTION(widget);
   gboolean next = loop ? TRUE : FALSE;
 
-  if (!te || !te->audio_lane_active || te->audio_lane_source != 1)
+  if (!te || !te->audio_lane_active || te->audio_lane_source != SAMPLE_AUDIO_SYNC_SOURCE_WAV)
       return;
 
   te->audio_lane_loop_override_active = TRUE;
@@ -1732,7 +1733,7 @@ void timeline_set_audio_lane(GtkWidget *widget,
                   mode == te->audio_lane_mode;
 
   if (te->audio_lane_loop_override_active) {
-      if (!same_identity || source != 1)
+      if (!same_identity || source != SAMPLE_AUDIO_SYNC_SOURCE_WAV)
           te->audio_lane_loop_override_active = FALSE;
       else
           incoming_loop = te->audio_lane_loop;
@@ -3305,7 +3306,7 @@ static gboolean timeline_draw(GtkWidget *widget, cairo_t *cr)
       gint remaining_wav_ms = 0;
       gboolean wav_has_finite_end = FALSE;
 
-      if (te->audio_lane_source == 1 && te->audio_lane_length_ms > 0) {
+      if (te->audio_lane_source == SAMPLE_AUDIO_SYNC_SOURCE_WAV && te->audio_lane_length_ms > 0) {
           remaining_wav_ms = te->audio_lane_length_ms - display_wav_ms;
           if (remaining_wav_ms < 0)
               remaining_wav_ms = 0;
@@ -3347,7 +3348,7 @@ static gboolean timeline_draw(GtkWidget *widget, cairo_t *cr)
           cairo_stroke(cr);
       }
 
-      if (te->audio_lane_source == 1) {
+      if (te->audio_lane_source == SAMPLE_AUDIO_SYNC_SOURCE_WAV) {
           gint wav_len_ms = te->audio_lane_length_ms;
           gint step_ms = 1000;
           gint max_ticks = 220;
@@ -3697,7 +3698,7 @@ static gboolean timeline_draw(GtkWidget *widget, cairo_t *cr)
       gint display_start_frame = timeline_clamp_frame_i(te, te->audio_lane_video_anchor);
       gint display_wav_ms = MAX(0, te->audio_lane_wav_anchor_ms);
       gchar wav_tc[32];
-      const gchar *mode_name = te->audio_lane_mode == 2 ? "Track Align seed" : "Queue/Follow";
+      const gchar *mode_name = te->audio_lane_mode == SAMPLE_AUDIO_SYNC_TRACK_ALIGN ? "Track Align seed" : "Queue/Follow";
       const gchar *edit_hint = NULL;
 
       timeline_format_ms(display_wav_ms, wav_tc, sizeof(wav_tc));
@@ -3709,7 +3710,7 @@ static gboolean timeline_draw(GtkWidget *widget, cairo_t *cr)
       else
           edit_hint = "drag switch | Shift-drag/wheel WAV time";
 
-      if (te->audio_lane_source == 1) {
+      if (te->audio_lane_source == SAMPLE_AUDIO_SYNC_SOURCE_WAV) {
           if (te->audio_lane_length_ms > 0) {
               gchar len_tc[32];
               timeline_format_ms(te->audio_lane_length_ms, len_tc, sizeof(len_tc));

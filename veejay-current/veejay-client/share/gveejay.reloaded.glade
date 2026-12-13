@@ -11992,7 +11992,7 @@
                                         <property name="can-focus">True</property>
                                         <property name="receives-default">False</property>
                                         <property name="has-tooltip">True</property>
-                                        <property name="tooltip-text" translatable="yes">Print the current Audio Sync backend state and refresh visible status values.</property>
+                                        <property name="tooltip-text" translatable="yes">Read the WAV profile slots from the engine again and list what each one holds.</property>
                                         <signal name="clicked" handler="on_audio_sync_refresh_button_clicked" swapped="no"/>
                                       </object>
                                       <packing>
@@ -12029,6 +12029,7 @@
                                             <property name="can-focus">True</property>
                                             <property name="placeholder-text" translatable="yes">/path/to/master.wav</property>
                                             <property name="hexpand">True</property>
+                                            <property name="tooltip-text" translatable="yes">WAV file on the veejay host. With WAV file as the audio source, Enter plays it; otherwise it is the file the Store button puts in a slot.</property>
                                             <signal name="activate" handler="on_audio_sync_wav_path_activate" swapped="no"/>
                                           </object>
                                           <packing>
@@ -12089,7 +12090,7 @@
                                           <object class="GtkLabel" id="audio_sync_wav_profile_label">
                                             <property name="visible">True</property>
                                             <property name="can-focus">False</property>
-                                            <property name="label" translatable="yes">WAV profile</property>
+                                            <property name="label" translatable="yes">WAV profile slot</property>
                                             <property name="xalign">0</property>
                                           </object>
                                           <packing>
@@ -12110,6 +12111,8 @@
                                               <item translatable="yes">Slot 3</item>
                                               <item translatable="yes">Slot 4</item>
                                             </items>
+                                            <property name="tooltip-text" translatable="yes">WAV profile slot to store into or clear. Choosing a slot that holds a file loads its path.</property>
+                                            <signal name="changed" handler="on_audio_sync_wav_profile_combo_changed" swapped="no"/>
                                           </object>
                                           <packing>
                                             <property name="left-attach">1</property>
@@ -12130,6 +12133,7 @@
                                                 <property name="visible">True</property>
                                                 <property name="can-focus">True</property>
                                                 <property name="receives-default">True</property>
+                                                <property name="tooltip-text" translatable="yes">Store the WAV path and the loop setting in the selected slot. The engine checks the file and the slot list shows whether it can play it.</property>
                                                 <signal name="clicked" handler="on_audio_sync_wav_profile_store_button_clicked" swapped="no"/>
                                               </object>
                                               <packing>
@@ -12144,6 +12148,7 @@
                                                 <property name="visible">True</property>
                                                 <property name="can-focus">True</property>
                                                 <property name="receives-default">True</property>
+                                                <property name="tooltip-text" translatable="yes">Empty the selected slot.</property>
                                                 <signal name="clicked" handler="on_audio_sync_wav_profile_clear_button_clicked" swapped="no"/>
                                               </object>
                                               <packing>
@@ -12163,7 +12168,7 @@
                                       </object>
                                       <packing>
                                         <property name="left-attach">0</property>
-                                        <property name="top-attach">1</property>
+                                        <property name="top-attach">2</property>
                                         <property name="width">3</property>
                                         <property name="height">1</property>
                                       </packing>
@@ -12276,8 +12281,8 @@
                                           <object class="GtkLabel" id="audio_master_jack_volume_label">
                                             <property name="visible">True</property>
                                             <property name="can-focus">False</property>
-                                            <property name="label" translatable="yes">JACK volume</property>
-                                            <property name="tooltip-text" translatable="yes">Output volume for JACK external audio playback.</property>
+                                            <property name="label" translatable="yes">Master volume</property>
+                                            <property name="tooltip-text" translatable="yes">Master output volume of everything veejay plays, whatever the audio source.</property>
                                             <property name="xalign">0</property>
                                           </object>
                                           <packing>
@@ -12291,7 +12296,7 @@
                                           <object class="GtkScale" id="audio_master_jack_volume_scale">
                                             <property name="visible">True</property>
                                             <property name="can-focus">True</property>
-                                            <property name="tooltip-text" translatable="yes">Set JACK external audio volume, from muted to full level.</property>
+                                            <property name="tooltip-text" translatable="yes">Master output volume, from muted to full level. It applies to original audio, JACK and WAV alike.</property>
                                             <property name="hexpand">True</property>
                                             <property name="adjustment">audio_master_jack_volume_adj</property>
                                             <property name="round-digits">0</property>
@@ -12310,7 +12315,7 @@
                                           <object class="GtkSpinButton" id="audio_master_jack_volume_spin">
                                             <property name="visible">True</property>
                                             <property name="can-focus">True</property>
-                                            <property name="tooltip-text" translatable="yes">Set JACK external audio volume, from muted to full level.</property>
+                                            <property name="tooltip-text" translatable="yes">Master output volume, from muted to full level. It applies to original audio, JACK and WAV alike.</property>
                                             <property name="adjustment">audio_master_jack_volume_adj</property>
                                             <property name="numeric">True</property>
                                             <property name="width-chars">6</property>
@@ -12319,6 +12324,35 @@
                                             <property name="left-attach">2</property>
                                             <property name="top-attach">3</property>
                                             <property name="width">1</property>
+                                            <property name="height">1</property>
+                                          </packing>
+                                        </child>
+                                        <child>
+                                          <object class="GtkLabel" id="audio_output_meter_label">
+                                            <property name="visible">True</property>
+                                            <property name="can-focus">False</property>
+                                            <property name="label" translatable="yes">Output level</property>
+                                            <property name="tooltip-text" translatable="yes">Peak level of the final mix leaving veejay, with clip and xrun indicators.</property>
+                                            <property name="xalign">0</property>
+                                          </object>
+                                          <packing>
+                                            <property name="left-attach">0</property>
+                                            <property name="top-attach">4</property>
+                                            <property name="width">1</property>
+                                            <property name="height">1</property>
+                                          </packing>
+                                        </child>
+                                        <child>
+                                          <object class="GtkBox" id="audio_output_meter_box">
+                                            <property name="visible">True</property>
+                                            <property name="can-focus">False</property>
+                                            <property name="orientation">horizontal</property>
+                                            <property name="hexpand">True</property>
+                                          </object>
+                                          <packing>
+                                            <property name="left-attach">1</property>
+                                            <property name="top-attach">4</property>
+                                            <property name="width">2</property>
                                             <property name="height">1</property>
                                           </packing>
                                         </child>
@@ -12332,7 +12366,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">0</property>
-                                            <property name="top-attach">4</property>
+                                            <property name="top-attach">5</property>
                                             <property name="width">1</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -12425,7 +12459,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">1</property>
-                                            <property name="top-attach">4</property>
+                                            <property name="top-attach">5</property>
                                             <property name="width">2</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -12441,7 +12475,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">0</property>
-                                            <property name="top-attach">5</property>
+                                            <property name="top-attach">6</property>
                                             <property name="width">1</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -12461,7 +12495,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">1</property>
-                                            <property name="top-attach">5</property>
+                                            <property name="top-attach">6</property>
                                             <property name="width">1</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -12479,7 +12513,7 @@
                                           </object>
                                           <packing>
                                             <property name="left-attach">2</property>
-                                            <property name="top-attach">5</property>
+                                            <property name="top-attach">6</property>
                                             <property name="width">1</property>
                                             <property name="height">1</property>
                                           </packing>
@@ -15133,10 +15167,10 @@
                                 <property name="margin-right">6</property>
                                 <property name="margin-top">8</property>
                                 <property name="margin-bottom">6</property>
-                                <property name="halign">start</property>
-                                <property name="valign">start</property>
-                                <property name="hexpand">False</property>
-                                <property name="vexpand">False</property>
+                                <property name="halign">fill</property>
+                                <property name="valign">fill</property>
+                                <property name="hexpand">True</property>
+                                <property name="vexpand">True</property>
                                 <child>
                                   <object class="GtkFrame" id="sample_audio_sync_frame">
                                     <property name="visible">True</property>
@@ -15188,7 +15222,7 @@
                                                   <item translatable="yes">Slot 3</item>
                                                   <item translatable="yes">Slot 4</item>
                                                 </items>
-                                                <property name="tooltip-text" translatable="yes">Stored WAV profile used by this sample. Choose the slot first, then select WAV profile as the sample source, or change the slot while WAV profile is selected.</property>
+                                                <property name="tooltip-text" translatable="yes">WAV profile slot this sample plays. Pick a slot that holds a playable file, then choose WAV profile as the sample source; with WAV profile selected, a new slot applies at once.</property>
                                                 <signal name="changed" handler="on_sample_audio_sync_profile_combo_changed" swapped="no"/>
                                               </object>
                                               <packing>
@@ -15256,7 +15290,8 @@
                                                 <property name="can-focus">True</property>
                                                 <property name="adjustment">sample_audio_sync_wav_anchor_ms_adj</property>
                                                 <property name="numeric">True</property>
-                                                <property name="tooltip-text" translatable="yes">WAV time, in milliseconds, heard at the sample timeline switch frame.</property>
+                                                <property name="tooltip-text" translatable="yes">WAV time, in milliseconds, heard at the switch frame. A change is sent to the engine a moment after you stop typing or stepping.</property>
+                                                <signal name="value-changed" handler="on_sample_audio_sync_wav_anchor_ms_value_changed" swapped="no"/>
                                               </object>
                                               <packing>
                                                 <property name="left-attach">1</property>
@@ -15322,6 +15357,35 @@
                                               </packing>
                                             </child>
                                             <child>
+                                              <object class="GtkLabel" id="sample_audio_sync_lock_label">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="label" translatable="yes">Track Align lock</property>
+                                                <property name="xalign">0</property>
+                                              </object>
+                                              <packing>
+                                                <property name="left-attach">2</property>
+                                                <property name="top-attach">0</property>
+                                                <property name="width">1</property>
+                                                <property name="height">1</property>
+                                              </packing>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="sample_audio_sync_lock_value">
+                                                <property name="visible">True</property>
+                                                <property name="can-focus">False</property>
+                                                <property name="label">none</property>
+                                                <property name="xalign">0</property>
+                                                <property name="tooltip-text" translatable="yes">Offset and confidence Track Align stored for this sample. Apply lock under the waveform folds it into the anchor pair.</property>
+                                              </object>
+                                              <packing>
+                                                <property name="left-attach">3</property>
+                                                <property name="top-attach">0</property>
+                                                <property name="width">1</property>
+                                                <property name="height">1</property>
+                                              </packing>
+                                            </child>
+                                            <child>
                                               <object class="GtkLabel" id="sample_audio_sync_source_label">
                                                 <property name="visible">True</property>
                                                 <property name="can-focus">False</property>
@@ -15373,6 +15437,20 @@
                                     <property name="expand">False</property>
                                     <property name="fill">False</property>
                                     <property name="position">0</property>
+                                  </packing>
+                                </child>
+                                <child>
+                                  <object class="GtkBox" id="sample_audio_sync_view_box">
+                                    <property name="visible">True</property>
+                                    <property name="can-focus">False</property>
+                                    <property name="orientation">vertical</property>
+                                    <property name="hexpand">True</property>
+                                    <property name="vexpand">True</property>
+                                  </object>
+                                  <packing>
+                                    <property name="expand">True</property>
+                                    <property name="fill">True</property>
+                                    <property name="position">1</property>
                                   </packing>
                                 </child>
                               </object>
