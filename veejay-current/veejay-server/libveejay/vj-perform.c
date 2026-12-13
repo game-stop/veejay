@@ -19225,6 +19225,10 @@ void vj_perform_inc_frame(veejay_t *info, int num)
         edge_type != AUDIO_EDGE_SILENCE)
         atomic_add_fetch_old_int(&settings->audio_wav_reseat_seq, 1);
 #endif
+    vj_audio_mux_note_advance(next_frame,
+                              mode == VJ_PLAYBACK_MODE_SAMPLE &&
+                              edge_type != AUDIO_EDGE_NONE &&
+                              edge_type != AUDIO_EDGE_SILENCE);
 
     if (max_sfd > 1)
         atomic_store_int(&settings->audio_slice, 0);

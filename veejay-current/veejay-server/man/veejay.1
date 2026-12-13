@@ -592,12 +592,15 @@ written frame, and every frame the route re-seated on (a loop edge, a
 ping-pong bounce, a random loop jump, a seek, arming the route), starts the
 WAV at the position the anchor pair assigns to its source frame, in whole
 milliseconds and with the Track Align correction in force when the recording
-started. From there the WAV streams forward at its own rate, whatever the
+started. When the picture rendered after a loop edge already shows a later
+frame than the one the loop landed on, the WAV starts at the position of the
+landing frame plus the frames the transport moved on since, as it played
+live. From there the WAV streams forward at its own rate, whatever the
 speed, direction and frame repeat of the sample, until the next re-seat, as
-clean monitor and track align play it; the reshaping trick-play monitor
-applies live is not reproduced. At a
-re-seat the old position fades out over 8 ms while the new one fades in, with
-the gains of the live seam. Frames that showed a source frame before the
+clean monitor and track align play it; the reshaping trick-play monitor (the
+mode a queue route plays in) applies live, which pitches the WAV down with
+frame repeat, is not reproduced. At a re-seat the old position fades out over
+8 ms while the new one fades in, with the gains of the live seam. Frames that showed a source frame before the
 switch frame keep their recorded audio, and the WAV starts again at the first
 frame that reaches the switch frame. A jump the live reader had to wait for
 the disk on starts in the muxed file at once, without the silence heard

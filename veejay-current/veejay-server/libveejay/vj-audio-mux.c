@@ -76,7 +76,10 @@
 #define MUX_SOFT_KNEE     0.75f
 
 /* a map entry: the source frame, and the flag that the WAV re-seats there */
-#define MUX_MAP_FRAME     0x3fffffff
+#define MUX_MAP_FRAME     0x0fffffff
+#define MUX_MAP_LATE      0x30000000
+#define MUX_MAP_LATE_SHIFT 28
+#define MUX_MAP_LATE_MAX  3
 #define MUX_MAP_SEAT      0x40000000
 
 /* the engine's re-seat seam (VJ_AUDIO_SYNC_SEAM_MS, sync_seam_frames) */
@@ -178,12 +181,23 @@ static struct
     long corr_ms;
     int last_reseat;        /* re-seat and arm counters at the last frame */
     int last_arm;
+    long long last_tick;    /* cursor moves at the last frame */
 } mux_cap;
 
 /* the engine's re-seat and arm counters, read on the producer thread just
    before it reads the frame it renders (vj_audio_mux_note_transport) */
 static int mux_note_reseat = 0;
 static int mux_note_arm = 0;
+
+/* every move of the transport cursor, and the frame and move a loop edge
+   landed on (vj_audio_mux_note_advance, on the thread that advances the
+   transport), with their values when the producer read the frame */
+static volatile long long mux_adv_tick = 0;
+static volatile long long mux_edge_tick = 0;
+static volatile long long mux_edge_frame = -1;
+static long long mux_note_tick = 0;
+static long long mux_note_edge_tick = 0;
+static long long mux_note_edge_frame = -1;
 
 static float mux_kernel[MUX_KERNEL_ZEROS * MUX_KERNEL_STEPS + 2];
 static pthread_once_t mux_kernel_once = PTHREAD_ONCE_INIT;
@@ -677,15 +691,26 @@ static long mux_map_ms(const mux_request_t *rq, long long f)
 }
 
 /* source frame of output frame n, and whether the WAV re-seats there; past
-   the map the last run goes on */
-static long long mux_map_frame(const mux_request_t *rq, long n, int *seat)
+   the map the last run goes on. A re-seat whose landing frame was not
+   presented carries the landing frame and how many cursor moves later the
+   frame was rendered (late) */
+static long long mux_map_frame_late(const mux_request_t *rq, long n, int *seat, int *late)
 {
+    *late = 0;
     if(n < rq->map_len) {
         *seat = (rq->map[n] & MUX_MAP_SEAT) ? 1 : 0;
+        if(*seat)
+            *late = (rq->map[n] & MUX_MAP_LATE) >> MUX_MAP_LATE_SHIFT;
         return (long long)(rq->map[n] & MUX_MAP_FRAME);
     }
     *seat = 0;
     return (long long)(rq->map[rq->map_len - 1] & MUX_MAP_FRAME) + (n - rq->map_len + 1);
+}
+
+static long long mux_map_frame(const mux_request_t *rq, long n, int *seat)
+{
+    int late;
+    return mux_map_frame_late(rq, n, seat, &late);
 }
 
 static int mux_cancelled(void)
@@ -732,6 +757,7 @@ static int mux_run(mux_job_t *job)
     long long seam_j0 = 0;
     int prev_wav = 0;
     long seats = 0;
+    long lates = 0;
     double wav_len_ms;
     long written = 0;
     int ok = 0;
@@ -949,11 +975,17 @@ static int mux_run(mux_job_t *job)
                reaches it and re-seats where the transport jumped, the old
                run fading out while the new one fades in */
             int seat_flag = 0;
-            long long src = mux_map_frame(&job->rq, n, &seat_flag);
+            int late = 0;
+            long long src = mux_map_frame_late(&job->rq, n, &seat_flag, &late);
 
             use_wav = (src >= (long long)job->rq.video_anchor);
             if(use_wav && (!prev_wav || seat_flag)) {
-                const double pos = (double)mux_map_ms(&job->rq, src) * (double)wav.info.sample_rate / 1000.0;
+                /* a landing frame rendered late: the WAV was seated at it
+                   that many frames before this one */
+                const double pos = ((double)mux_map_ms(&job->rq, src) + (double)late * 1000.0 / job->rq.map_fps) *
+                                   (double)wav.info.sample_rate / 1000.0;
+                if(late > 0)
+                    lates++;
 
                 seam_len = 0;
                 if(prev_wav) {
@@ -1136,7 +1168,8 @@ static int mux_run(mux_job_t *job)
     veejay_msg(VEEJAY_MSG_INFO, "%s wrote %s: %ld frames, %lld audio samples",
                MUX_LOG, job->out_path, frames, ((long long)frames * rate * fps_den) / fps_num);
     if(job->rq.map)
-        veejay_msg(VEEJAY_MSG_INFO, "%s the WAV was placed %ld times", MUX_LOG, seats);
+        veejay_msg(VEEJAY_MSG_INFO, "%s the WAV was placed %ld times (%ld at a landing frame that was not presented)",
+                   MUX_LOG, seats, lates);
     ok = 1;
 
 done:
@@ -1567,6 +1600,7 @@ static void mux_capture_first(veejay_t *info, int sample_id)
     mux_cap.map_len = 0;
     mux_cap.last_reseat = mux_note_reseat;
     mux_cap.last_arm = mux_note_arm;
+    mux_cap.last_tick = mux_note_tick;
     mux_cap.active = 1;
 }
 
@@ -1596,10 +1630,30 @@ static void mux_capture_map(veejay_t *info, int sample_id)
         frame = MUX_MAP_FRAME;
     entry = (int)frame;
     if(mux_cap.map_len > 0 &&
-       (mux_note_reseat != mux_cap.last_reseat || mux_note_arm != mux_cap.last_arm))
+       (mux_note_reseat != mux_cap.last_reseat || mux_note_arm != mux_cap.last_arm)) {
+        /* A loop edge since the last frame whose landing frame this render
+           did not show: the producer read the cursor one or more moves
+           after it landed. Seat at the landing frame, that many frames
+           back, when the cursor can have got here from it. */
+        const long long late = mux_note_tick - mux_note_edge_tick;
+        const long long dist = frame > mux_note_edge_frame ? frame - mux_note_edge_frame
+                                                            : mux_note_edge_frame - frame;
+        int speed = 1;
+        if(info->recording && atomic_load_int(&info->recording->video.valid))
+            speed = abs(atomic_load_int(&info->recording->video.playback_speed));
+        if(speed < 1)
+            speed = 1;
+
         entry |= MUX_MAP_SEAT;
+        if(mux_note_edge_frame >= 0 && mux_note_edge_frame <= MUX_MAP_FRAME &&
+           mux_note_edge_tick > mux_cap.last_tick &&
+           late >= 1 && late <= MUX_MAP_LATE_MAX &&
+           dist >= 1 && dist <= late * speed)
+            entry = (int)mux_note_edge_frame | MUX_MAP_SEAT | (int)(late << MUX_MAP_LATE_SHIFT);
+    }
     mux_cap.last_reseat = mux_note_reseat;
     mux_cap.last_arm = mux_note_arm;
+    mux_cap.last_tick = mux_note_tick;
     mux_cap.map[mux_cap.map_len++] = entry;
 }
 
@@ -1610,9 +1664,23 @@ void vj_audio_mux_note_transport(veejay_t *info)
         return;
     mux_note_reseat = atomic_load_int(&info->settings->audio_wav_reseat_seq);
     mux_note_arm = atomic_load_int(&info->settings->audio_wav_arm_seq);
+    mux_note_tick = atomic_load_long_long(&mux_adv_tick);
+    mux_note_edge_tick = atomic_load_long_long(&mux_edge_tick);
+    mux_note_edge_frame = atomic_load_long_long(&mux_edge_frame);
 #else
     (void)info;
 #endif
+}
+
+void vj_audio_mux_note_advance(long long frame, int edge)
+{
+    if(!atomic_load_int(&mux_auto))
+        return;
+    if(edge) {
+        atomic_store_long_long(&mux_edge_frame, frame);
+        atomic_store_long_long(&mux_edge_tick, atomic_load_long_long(&mux_adv_tick) + 1);
+    }
+    atomic_add_fetch_old_long_long(&mux_adv_tick, 1);
 }
 
 void vj_audio_mux_record_frame(veejay_t *info, int sample_id)

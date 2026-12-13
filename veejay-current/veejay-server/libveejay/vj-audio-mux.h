@@ -50,7 +50,8 @@
  *    frame it showed and whether the engine re-seated the WAV there (loop
  *    edge, ping-pong bounce, random jump, seek, arming), and places the WAV
  *    as the engine played it: each run starts at the anchor mapping of its
- *    first frame and streams on at 1x, a re-seat crossfades the old run
+ *    first frame (of the landing frame, plus the cursor moves since, when
+ *    the render after a loop edge no longer showed it) and streams on at 1x, a re-seat crossfades the old run
  *    into the new one over 8 ms with the engine's raised cosine gains, and
  *    frames showing a source frame before the switch frame keep their
  *    original audio.
@@ -95,6 +96,9 @@ void vj_audio_mux_poll(veejay_t *info);
  * finished file was added as new_sample_id (0 or less when adding failed,
  * or the id the commit returned, which is checked to be that file). */
 void vj_audio_mux_note_transport(veejay_t *info);
+/* on the thread that advances the transport, after each move of the cursor
+ * to frame; edge: a loop edge of the playing sample landed there */
+void vj_audio_mux_note_advance(long long frame, int edge);
 void vj_audio_mux_record_frame(veejay_t *info, int sample_id);
 void vj_audio_mux_record_committed(veejay_t *info, int sample_id, int new_sample_id);
 
